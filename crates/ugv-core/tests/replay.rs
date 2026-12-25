@@ -394,30 +394,127 @@ fn a_live_run_can_be_recorded_and_replayed() {
     .unwrap();
 }
 
-/// Two command lists that are submitted together are finished together, although the live
-/// run hands them to the GPU one after the other.
+/// A request for memory was granted less than a millisecond after another one was refused,
+/// and between two that were. The refusals alone do not show that.
 #[test]
-fn lists_that_are_submitted_together_have_one_completion() {
+fn requests_for_heaps_can_be_answered_as_they_were() {
+    let text = r#"{"ugv":1}
+        {"t":0,"type":"resource-created","id":1,"desc":{"bytes":4096}}
+        {"t":0,"type":"resource-created","id":2,"desc":{"bytes":4096}}
+        {"t":0,"type":"resource-created","id":3,"desc":{"bytes":4096}}
+        {"t":10000000,"type":"first-use","id":1,"queue":0,"kind":"view"}
+        {"t":10000000,"type":"out-of-memory","pool":0,"requested_bytes":4096}
+        {"t":10300000,"type":"first-use","id":2,"queue":0,"kind":"view"}
+        {"t":20000000,"type":"first-use","id":3,"queue":0,"kind":"view"}
+        {"t":20000000,"type":"out-of-memory","pool":0,"requested_bytes":4096}
+        {"t":50000000,"type":"submitted","queue":0,"submission":1}"#;
+    let inputs = Recording::read(text.as_bytes()).unwrap().inputs;
+    let request = |seq, refused| HeapRequest {
+        seq,
+        pool: PoolId(0),
+        bytes: 4096,
+        refused,
+    };
+    let recorded = vec![request(4, true), request(5, false), request(7, true)];
+    #[derive(Default)]
+    struct Created(Mutex<Vec<Nanos>>);
+    impl Observer for Created {
+        fn observe(&self, event: &Event) {
+            if let Observed::Op(BackendOp::HeapCreated { .. }) = event.what {
+                self.0.lock().unwrap().push(event.at_ns);
+            }
+        }
+    }
+    let created = |heap_requests| {
+        let created = Arc::new(Created::default());
+        let watch: [Arc<dyn Observer>; 1] = [created.clone()];
+        let config = ReplayConfig {
+            heap_requests,
+            ..ReplayConfig::default()
+        };
+        replay(&inputs, &config, &Naive::build, &watch).unwrap();
+        created.0.lock().unwrap().clone()
+    };
+    assert_eq!(created(Some(recorded)), [10_300_000]);
+    // Other code can ask at any time, so the refusals make a period.
+    assert!(created(None).is_empty());
+}
+
+/// A live run hands command lists that are submitted together to the GPU one after the
+/// other. If a thread is held in between, the first one is finished long before the second
+/// one, and the recording and its replay show that.
+#[test]
+fn lists_that_are_submitted_together_can_be_finished_one_by_one() {
+    struct Held(Harness);
+    impl Subject for Held {
+        fn input(&self, input: &Input) {
+            if let Input::Submitted { queue, list, .. } = *input {
+                let list = list.map_or(0, ListId::number);
+                if list == 2 {
+                    let clock = &self.0.clock;
+                    clock.sleep_until(clock.now() + 50 * MS);
+                }
+                let work = Work {
+                    accesses: &[],
+                    token: 0,
+                };
+                self.0.backend.submit(queue, &work).unwrap();
+                self.0.backend.signal(queue, list).unwrap();
+            }
+        }
+        fn maintain(&self) {
+            let _ = self.0.backend.completed(QueueId(0));
+        }
+        fn memory(&self) -> MemoryReport {
+            MemoryReport::default()
+        }
+        fn finish(&self) {}
+    }
+    /// When fences are reached.
+    #[derive(Default)]
+    struct Reached(Mutex<Vec<(u64, Nanos)>>);
+    impl Observer for Reached {
+        fn observe(&self, event: &Event) {
+            if let Observed::Op(BackendOp::FenceReached { value, at_ns, .. }) = event.what {
+                self.0.lock().unwrap().push((value, at_ns));
+            }
+        }
+    }
+
     let text = r#"{"ugv":1}
         {"t":0,"type":"resource-created","id":1,"desc":{"bytes":4096}}
         {"t":0,"type":"first-use","id":1,"queue":0,"kind":"view","list":1}
         {"t":0,"type":"first-use","id":1,"queue":0,"kind":"view","list":2}
         {"t":0,"type":"submitted","queue":0,"submission":7,"list":1}
         {"t":0,"type":"submitted","queue":0,"submission":7,"list":2}
-        {"t":100000000,"type":"fence-completed","queue":0,"submission":7,"delay_ns":100000000}
+        {"t":10000000,"type":"fence-completed","queue":0,"submission":7,"delay_ns":10000000}
         {"t":200000000,"type":"released","id":1}"#;
     let script = Recording::read(text.as_bytes()).unwrap().inputs;
     let recorder =
         Arc::new(Recorder::new(Vec::new(), &settings(&script), DEFAULT_MEMORY_BYTES).unwrap());
-    run_and_record(&script, LiveConfig::default(), &Naive::build, &recorder).unwrap();
+    let build = |harness: Harness| -> Box<dyn Subject> { Box::new(Held(harness)) };
+    run_and_record(&script, LiveConfig::default(), &build, &recorder).unwrap();
     let file = recorder.finish().unwrap().unwrap();
     let recorded = Recording::read(&file[..]).unwrap().inputs;
-    let ours = recorded.records().iter().filter_map(|r| match r.what {
-        Input::Submitted { list, .. } => Some(list.map_or(0, ListId::number)),
-        Input::FenceCompleted { submission, .. } => Some(submission.0),
+    let finished = recorded.records().iter().filter_map(|r| match r.what {
+        Input::FenceCompleted { submission, .. } => Some((submission.0, r.at_ns)),
         _ => None,
     });
-    assert_eq!(ours.collect::<Vec<_>>(), [1, 2, 7]);
+    let finished: Vec<_> = finished.collect();
+    let [(7, first), (7, second)] = finished[..] else {
+        panic!("{finished:?}");
+    };
+    assert!(second > first + 30 * MS, "{finished:?}");
+
+    // Without the pause, but with the times of the recording.
+    let unheld = |mut harness: Harness| -> Box<dyn Subject> {
+        harness.clock = Arc::new(VirtualClock::new());
+        Box::new(Held(harness))
+    };
+    let reached = Arc::new(Reached::default());
+    let watch: [Arc<dyn Observer>; 1] = [reached.clone()];
+    replay(&recorded, &ReplayConfig::default(), &unheld, &watch).unwrap();
+    assert_eq!(*reached.0.lock().unwrap(), [(1, first), (2, second)]);
 }
 
 #[test]

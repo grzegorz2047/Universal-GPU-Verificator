@@ -126,7 +126,9 @@ name it with `list` in every record that has this field.
 * Numbers count for each queue separately and begin at 1. It is best to use a new one for
   each list that you record, also if the object in your program is the same.
 * If several lists go to the queue at once, write one `submitted` for each, in their order
-  and with the same `submission`. One `fence-completed` is enough for all of them.
+  and with the same `submission`. One `fence-completed` is enough for all of them,
+  measured from the last one. If you know when each list was finished, you can record one for
+  each, in this order, with `delay_ns` from its own `submitted`.
 * A list can be submitted again, with a new `submission`. It does the same work again, in
   the same slots. So these must still exist then. In between, the list does not keep them.
 * Write `discarded` when you reset a list, also after it was submitted. If you record a

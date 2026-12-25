@@ -417,6 +417,11 @@ pub fn streaming(settings: Streaming) -> InputTrace {
         }
         world.frame(small, large);
     }
+    for (queue, lists) in std::mem::take(&mut world.lists) {
+        for list in lists.open.into_iter().chain(lists.slow) {
+            world.throw_away(queue, list);
+        }
+    }
     world.tape.finish(settings.layout)
 }
 

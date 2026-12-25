@@ -128,6 +128,9 @@ pub fn sharing(settings: Sharing) -> InputTrace {
         }
         world.frame(frame, QueueId(late));
     }
+    for (_, queue, list) in world.held {
+        world.tape.discard(queue, list);
+    }
     world.tape.finish(settings.layout)
 }
 
@@ -193,7 +196,8 @@ impl World {
         for (due, queue, list) in held {
             // Nothing goes to a queue that has the long job.
             if due <= frame && Some(queue) != busy {
-                self.submit(queue, &[list], false);
+                // Only once, because what it uses may be gone.
+                self.tape.submit(queue, &[list], 4 * MS);
             } else {
                 self.held.push((due, queue, list));
             }

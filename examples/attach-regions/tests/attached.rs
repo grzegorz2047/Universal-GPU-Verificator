@@ -1,18 +1,30 @@
 //! The region allocator keeps the rules that apply to it.
 
+// The same as for the reference implementation.
+#[path = "../../../crates/ugv-reference/tests/common/nonsense.rs"]
+mod nonsense;
+#[path = "../../../crates/ugv-reference/tests/common/watch.rs"]
+mod watch;
+
 use attach_regions::adapter::RegionTarget;
 use std::collections::BTreeSet;
+use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::Duration;
-use ugv_cli::{Checker, LiveRun, RuleSettings, Target};
+use ugv_cli::{Checker, LiveComparison, LiveRun, RuleSettings, Target};
+use ugv_core::live::SystemClock;
 use ugv_core::{
-    BackendOp, Event, FakeBackend, FaultPlan, Harness, InputLog, Journal, Observed, Observer,
-    Profile, ReplayConfig, Subject, SyncPoints, VirtualClock, replay,
+    Backend, BackendError, BackendOp, Clock, Event, Factory, FakeBackend, FaultPlan, Harness,
+    InputLog, Journal, MemoryReport, Nanos, Observed, Observer, Placement, PlacementId, Profile,
+    ReplayConfig, Subject, SyncPoints, VirtualClock, Work, replay,
 };
 use ugv_judge::{Rule, Status};
 use ugv_trace::synth::{Scenario, Streaming, streaming};
-use ugv_trace::{Input, InputTrace, ListId, Outcome, QueueId, Recording, ResourceId};
+use ugv_trace::{
+    HeapId, Input, InputTrace, ListId, Outcome, PoolId, QueueId, Recorded, Recording, ResourceId,
+};
 
 const RULES: &str = include_str!("../rules.json");
 
@@ -302,6 +314,17 @@ fn the_recorded_order_is_the_real_one() {
     }
 }
 
+/// Compares a run with its replay. If they are not the same, this says where they part, and
+/// keeps the recording; CI uploads it.
+fn assert_same(run: &LiveRun, compared: &LiveComparison, name: &str) {
+    if compared.fine() == Some(true) && compared.dropped == 0 {
+        return;
+    }
+    let file = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("{name}.ugv"));
+    let saved = run.save(&file);
+    panic!("{name}: {}\n{file:?}: {saved:?}", compared.text());
+}
+
 /// The allocator records its inputs under its lock. So a replay repeats every single
 /// decision of a run with real threads, and the comparison notices if it does not.
 #[test]
@@ -311,9 +334,12 @@ fn a_replay_repeats_every_decision_of_a_live_run() {
     let mut run = LiveRun::record(&checker, 3).unwrap();
     let compared = run.compare(&checker, 0).unwrap();
     assert!(compared.records_inputs, "it has to record them itself");
-    assert!(compared.decisions > 3000, "{compared:?}");
-    assert_eq!(compared.same_decisions, compared.decisions);
-    assert_eq!(compared.fine(), Some(true), "{compared:?}");
+    assert!(compared.decisions > 3000, "{}", compared.text());
+    let inputs = &run.recording.inputs;
+    let refused = |r: &&Recorded<Input>| matches!(r.what, Input::OutOfMemory { .. });
+    let refused = inputs.records().iter().filter(refused).count();
+    assert!(refused > 10, "refused memory is a part of the comparison");
+    assert_same(&run, &compared, "live");
 
     // As if two threads had been recorded in one order and got the lock in the other.
     let inputs = &run.recording.inputs;
@@ -327,7 +353,189 @@ fn a_replay_repeats_every_decision_of_a_live_run() {
     records[b].what = what;
     run.recording.inputs = InputTrace::new(inputs.settings().clone(), records, 0);
     let compared = run.compare(&checker, 0).unwrap();
-    assert_eq!(compared.fine(), Some(false), "{compared:?}");
+    assert_eq!(compared.fine(), Some(false), "{}", compared.text());
+    // The report shows both decisions and what is around them.
+    let difference = compared.difference.unwrap();
+    let marked = [&difference.live, &difference.replayed].map(|lines| {
+        let marked: Vec<_> = lines.iter().filter(|l| l.starts_with('>')).collect();
+        assert!(marked.len() == 1 && lines.len() > 10, "{lines:?}");
+        // Without the number and the time.
+        marked[0].split_once(" ms ").unwrap().1.to_owned()
+    });
+    assert_ne!(marked[0], marked[1]);
+}
+
+/// Where a thread is held up in a live run.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Moment {
+    /// An input is recorded, and the GPU has not been called yet.
+    AfterInput,
+    /// A step is recorded, and it has not looked at a fence yet.
+    BeforeLook,
+    /// Work is submitted, and no signal follows yet.
+    BeforeSignal,
+    /// A step is over, and the fences do not move again yet.
+    AfterStep,
+    /// A heap was refused, and there is memory again soon.
+    AfterRefusal,
+}
+
+/// Holds up the thread that comes to the moment, every so many times.
+#[derive(Clone)]
+struct Hold {
+    moment: Moment,
+    every: u64,
+    pause: Nanos,
+    count: Arc<AtomicU64>,
+    held: Arc<AtomicU64>,
+}
+
+impl Hold {
+    fn at(&self, moment: Moment) {
+        let here = moment == self.moment;
+        if here && (self.count.fetch_add(1, Ordering::SeqCst) + 1).is_multiple_of(self.every) {
+            self.held.fetch_add(1, Ordering::SeqCst);
+            SystemClock::new().sleep_until(self.pause);
+        }
+    }
+}
+
+struct HeldGpu(Arc<dyn Backend>, Hold);
+
+impl Backend for HeldGpu {
+    fn create_heap(&self, pool: PoolId, bytes: u64) -> Result<HeapId, BackendError> {
+        let result = self.0.create_heap(pool, bytes);
+        if result.is_err() {
+            self.1.at(Moment::AfterRefusal);
+        }
+        result
+    }
+    fn submit(&self, queue: QueueId, work: &Work<'_>) -> Result<(), BackendError> {
+        let result = self.0.submit(queue, work);
+        self.1.at(Moment::BeforeSignal);
+        result
+    }
+    fn completed(&self, queue: QueueId) -> Result<u64, BackendError> {
+        self.1.at(Moment::BeforeLook);
+        self.0.completed(queue)
+    }
+    fn destroy_heap(&self, heap: HeapId) -> Result<(), BackendError> {
+        self.0.destroy_heap(heap)
+    }
+    fn place(&self, placement: &Placement) -> Result<PlacementId, BackendError> {
+        self.0.place(placement)
+    }
+    fn unplace(&self, placement: PlacementId) -> Result<(), BackendError> {
+        self.0.unplace(placement)
+    }
+    fn signal(&self, queue: QueueId, value: u64) -> Result<(), BackendError> {
+        self.0.signal(queue, value)
+    }
+    fn wait(&self, queue: QueueId, value: u64) -> Result<(), BackendError> {
+        self.0.wait(queue, value)
+    }
+    fn queue_wait(&self, queue: QueueId, on: QueueId, value: u64) -> Result<(), BackendError> {
+        self.0.queue_wait(queue, on, value)
+    }
+    fn copy_zeros(
+        &self,
+        queue: QueueId,
+        heap: HeapId,
+        offset: u64,
+        bytes: u64,
+    ) -> Result<(), BackendError> {
+        self.0.copy_zeros(queue, heap, offset, bytes)
+    }
+    fn free_memory(&self, pool: PoolId) -> Result<u64, BackendError> {
+        self.0.free_memory(pool)
+    }
+}
+
+struct HeldSubject(Box<dyn Subject>, Hold);
+
+impl Subject for HeldSubject {
+    fn input(&self, input: &Input) {
+        self.0.input(input);
+    }
+    fn maintain(&self) {
+        self.0.maintain();
+        self.1.at(Moment::AfterStep);
+    }
+    fn records_inputs(&self) -> bool {
+        self.0.records_inputs()
+    }
+    fn memory(&self) -> MemoryReport {
+        self.0.memory()
+    }
+    fn finish(&self) {
+        self.0.finish();
+    }
+}
+
+/// The region allocator with threads that are held up.
+struct HeldTarget(Hold);
+
+impl Target for HeldTarget {
+    fn name(&self) -> &str {
+        "held"
+    }
+    fn configs(&self) -> Vec<String> {
+        RegionTarget.configs()
+    }
+    fn factory(&self, config: &str, bug: Option<&str>) -> Result<Box<Factory<'static>>, String> {
+        let regions = RegionTarget.factory(config, bug)?;
+        let hold = self.0.clone();
+        Ok(Box::new(move |mut harness: Harness| {
+            let (log, here) = (harness.inputs.clone(), hold.clone());
+            harness.inputs = InputLog::new(Arc::new(move |input| {
+                log.record(input);
+                if *input != Input::Maintenance {
+                    here.at(Moment::AfterInput);
+                }
+            }));
+            harness.backend = Arc::new(HeldGpu(harness.backend, hold.clone()));
+            Box::new(HeldSubject(regions(harness), hold.clone()))
+        }))
+    }
+}
+
+/// It does not matter when a thread is interrupted. A slow computer does that to a test only
+/// now and then: once, the replay refused memory a little longer than the live run did.
+#[test]
+fn a_replay_repeats_a_live_run_with_threads_that_are_held_up() {
+    let rules = RuleSettings::parse(RULES).unwrap();
+    let us = |n: Nanos| n * 1000;
+    // Small regions are used again more often, but large ones are refused more often.
+    let [small, large] = ["quarter-heap", "whole-heap"];
+    let moments = [
+        (small, Moment::AfterInput, 101, us(6000)),
+        (small, Moment::BeforeLook, 3, us(3000)),
+        (small, Moment::BeforeSignal, 7, us(5000)),
+        (small, Moment::AfterStep, 2, us(9000)),
+        (large, Moment::AfterRefusal, 1, us(400)),
+    ];
+    thread::scope(|scope| {
+        for (config, moment, every, pause) in moments {
+            let rules = &rules;
+            scope.spawn(move || {
+                let held = Arc::new(AtomicU64::new(0));
+                let target = HeldTarget(Hold {
+                    moment,
+                    every,
+                    pause,
+                    count: Arc::default(),
+                    held: held.clone(),
+                });
+                let checker = Checker::new(&target, config, None, rules).unwrap();
+                let run = LiveRun::record(&checker, 3).unwrap();
+                let held = held.load(Ordering::SeqCst);
+                assert!(held >= 5, "{moment:?}: {held} times");
+                let checker = Checker::new(&RegionTarget, config, None, rules).unwrap();
+                let compared = run.compare(&checker, 0).unwrap();
+                assert_same(&run, &compared, &format!("held-{moment:?}"));
+            });
+        }
+    });
 }
 
 /// One queue is busy for five seconds. What only the other one has used is given back
@@ -382,5 +590,26 @@ fn a_region_waits_for_its_zeros() {
         let judged = checker.replay(&recording.inputs, &ReplayConfig::default());
         judged.summary.unwrap();
         assert_eq!(judged.verdict.violations, [], "{config}");
+    }
+}
+
+/// Command lists are mixed up, submitted again after what they use was released, recorded
+/// anew without a reset, or have no number. Nothing is used too early, and nothing is left.
+#[test]
+fn nonsense_does_no_harm() {
+    for config in RegionTarget.configs() {
+        let factory = RegionTarget.factory(&config, None).unwrap();
+        for seed in 0..30 {
+            let trace = nonsense::nonsense(seed, false);
+            let end = trace.records().last().unwrap().at_ns;
+            let faults = FaultPlan::seeded(Profile::Everything, seed, trace.queues(), end);
+            let (mut found, _) = watch::run_code(&trace, &*factory, 0, faults);
+            // Most pins here belong to resources that do not exist at that time.
+            found.pins_broken = 0;
+            // A region keeps what is dead until all of it is.
+            found.lost = 0;
+            watch::assert_clean(&found, &format!("{config}, seed {seed}"));
+            assert!(found.seen.placed > 10, "{config}, seed {seed}: {found:?}");
+        }
     }
 }

@@ -38,11 +38,12 @@ jobs:
       - name: Build
         run: cargo build --release --workspace --locked
       - name: Calibrate the harness with the reference implementation
-        run: ./target/release/ugv calibrate --json calibrate.json
+        run: ./target/release/ugv calibrate --json calibrate.json --live-recording live-reference.ugv
       - name: Check the two attached examples
         run: |
-          ./target/release/attach-gpu-alloc calibrate --clean-seeds 20
-          ./target/release/attach-regions calibrate --clean-seeds 20 --rules examples/attach-regions/rules.json
+          ./target/release/attach-gpu-alloc calibrate --clean-seeds 20 --live-recording live-cache.ugv
+          ./target/release/attach-regions calibrate --clean-seeds 20 --live-recording live-regions.ugv \
+            --rules examples/attach-regions/rules.json
       - name: Judge recordings of a program in C
         run: |
           gcc -std=c99 -Wall -Wextra -Werror -o pool examples/c-writer/pool.c
@@ -60,6 +61,15 @@ jobs:
             calibrate.json
             compare.json
             compare.html
+      - name: Keep the recordings of live runs if something failed
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: live-recordings-${{ matrix.os }}
+          path: |
+            live-*.ugv
+            target/tmp/*.ugv
+          if-no-files-found: ignore
 
   same-results:
     name: Same results on Linux and Windows

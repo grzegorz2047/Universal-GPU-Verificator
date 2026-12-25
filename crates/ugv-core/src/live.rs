@@ -5,7 +5,7 @@
 //! else in this crate reads the wall clock.
 #![allow(clippy::disallowed_methods)] // see above
 
-use crate::replay::{delays, refusals};
+use crate::replay::{Delays, delays, refusals};
 use crate::{
     BackendError, BackendOp, Call, Clock, Event, Factory, FakeBackend, FaultPlan, Harness,
     InputLog, Journal, Nanos, Observed, Observer, Subject, SyncPoints,
@@ -211,11 +211,6 @@ impl<W: Write + Send + 'static> Observer for Tap<W> {
                     let Some((_, submission, since)) = list.running.pop_front() else {
                         break;
                     };
-                    // Several lists that went there together are finished together.
-                    let next = list.running.front();
-                    if next.is_some_and(|(_, next, _)| *next == submission) {
-                        continue;
-                    }
                     let completed = Input::FenceCompleted {
                         queue,
                         submission,
@@ -242,9 +237,9 @@ struct Task {
 /// queue. What happens to one resource keeps its order across threads.
 fn split(script: &InputTrace, queues: u32) -> Vec<Vec<Task>> {
     let mut threads: Vec<Vec<Task>> = (0..queues.max(1)).map(|_| Vec::new()).collect();
-    // For each resource, where its last use happens. A use counts as done when
-    // the submission that contains it is.
-    let mut last: BTreeMap<ResourceId, (usize, u64)> = BTreeMap::new();
+    // For each resource and thread, the last thing that happens to it there. A use counts
+    // as done when the submission that contains it is.
+    let mut last: BTreeMap<ResourceId, BTreeMap<usize, u64>> = BTreeMap::new();
     // What each command list uses, and whether it was submitted.
     let mut lists: BTreeMap<(QueueId, Option<ListId>), (Vec<ResourceId>, bool)> = BTreeMap::new();
     for (position, r) in (0u64..).zip(script.records()) {
@@ -273,10 +268,14 @@ fn split(script: &InputTrace, queues: u32) -> Vec<Vec<Task>> {
             _ => continue,
         };
         let thread = queue.map_or(0, |q| q.0 as usize);
-        let after = ids.iter().filter_map(|id| last.get(id).copied());
-        let after = after.filter(|(t, _)| *t != thread).collect();
+        let mut after: BTreeMap<usize, u64> = BTreeMap::new();
         for id in ids {
-            last.insert(id, (thread, position));
+            let last = last.entry(id).or_default();
+            for (&other, &position) in last.iter().filter(|(t, _)| **t != thread) {
+                let latest = after.entry(other).or_default();
+                *latest = position.max(*latest);
+            }
+            last.insert(thread, position);
         }
         let used = match r.what {
             Input::Submitted { queue, list, .. } => lists.get_mut(&(queue, list)).map(|list| {
@@ -287,12 +286,12 @@ fn split(script: &InputTrace, queues: u32) -> Vec<Vec<Task>> {
             _ => None,
         };
         for id in used.unwrap_or_default() {
-            last.insert(id, (thread, position));
+            last.entry(id).or_default().insert(thread, position);
         }
         threads[thread].push(Task {
             at_ns: r.at_ns,
             input: r.what,
-            after,
+            after: after.into_iter().collect(),
             position,
         });
     }
@@ -400,7 +399,7 @@ struct Live<'a, W: Write + Send + 'static> {
     journal: &'a Journal,
     subject: &'a dyn Subject,
     tap: &'a Tap<W>,
-    delays: BTreeMap<(QueueId, SubmissionId), Nanos>,
+    delays: Delays,
     /// How far each thread has come in the script.
     progress: Vec<AtomicU64>,
     streamed_bytes: AtomicU64,
@@ -429,19 +428,20 @@ impl<W: Write + Send + 'static> Live<'_, W> {
                     thread::sleep(POLL);
                 }
             }
-            self.input(&task.input);
+            self.input(task.at_ns, &task.input);
             self.progress[thread].store(task.position + 1, Ordering::SeqCst);
         }
     }
 
-    fn input(&self, input: &Input) {
+    /// `at_ns` is its time in the script.
+    fn input(&self, at_ns: Nanos, input: &Input) {
         if let Input::ResourceCreated { desc, .. } = input {
             self.streamed_bytes.fetch_add(desc.bytes, Ordering::SeqCst);
         }
         if let Input::Submitted {
             queue, submission, ..
         } = *input
-            && let Some(&delay) = self.delays.get(&(queue, submission))
+            && let Some(&delay) = self.delays.get(&(queue, submission, at_ns))
         {
             self.backend.set_latency(queue, delay);
         }
@@ -479,6 +479,53 @@ impl<W: Write + Send + 'static> Live<'_, W> {
             }
             // A step that took too long is not made up for.
             step = (step + 1).max(self.clock.now() / config.step_ns);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ugv_trace::synth::Scenario;
+
+    /// Whoever lets go of a resource waits for all threads that used it before, and for
+    /// what they submitted.
+    #[test]
+    fn what_happens_to_a_resource_keeps_its_order() {
+        for (seed, scenario) in (0..6).flat_map(|s| Scenario::ALL.map(|w| (s, w))) {
+            let script = scenario.quick(seed);
+            let threads = split(&script, script.queues());
+            let mut tasks: Vec<(usize, &Task)> = Vec::new();
+            for (thread, own) in threads.iter().enumerate() {
+                tasks.extend(own.iter().map(|task| (thread, task)));
+            }
+            tasks.sort_by_key(|(_, task)| task.position);
+            let mut uses: BTreeMap<ResourceId, Vec<(usize, u64)>> = BTreeMap::new();
+            let mut lists: BTreeMap<Option<ListId>, Vec<ResourceId>> = BTreeMap::new();
+            let mut across = 0;
+            for (thread, task) in tasks {
+                match task.input {
+                    Input::FirstUse { id, list, .. } | Input::WholeUpload { id, list, .. } => {
+                        uses.entry(id).or_default().push((thread, task.position));
+                        lists.entry(list).or_default().push(id);
+                    }
+                    Input::Submitted { list, .. } => {
+                        for id in lists.get(&list).into_iter().flatten() {
+                            uses.entry(*id).or_default().push((thread, task.position));
+                        }
+                    }
+                    Input::Covered { id, .. } | Input::Released { id } => {
+                        for (other, position) in uses.get(&id).into_iter().flatten() {
+                            let waits = |(t, p): &(usize, u64)| t == other && p >= position;
+                            let fine = *other == thread || task.after.iter().any(waits);
+                            assert!(fine, "{scenario:?}, seed {seed}, {:?}", task.input);
+                            across += u32::from(*other != thread);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            assert!(across > 50 || script.queues() == 1, "{across}");
         }
     }
 }
