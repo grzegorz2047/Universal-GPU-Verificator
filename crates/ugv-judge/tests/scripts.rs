@@ -1667,6 +1667,117 @@ fn rule_3_waits_for_the_submission_of_recorded_work() {
     }
 }
 
+fn failed(s: &Script, call: Call) {
+    s.op(BackendOp::Failed {
+        call,
+        error: BackendError::Failed,
+        why: "",
+        pool: None,
+        bytes: 0,
+    });
+}
+
+/// Resource 1 dies and is kept. Rule 3 is silent until `end`, and then the time starts.
+#[track_caller]
+fn kept_until(s: &Script, end: impl FnOnce(&Script)) {
+    let covered = Input::Covered {
+        id: ResourceId(1),
+        by: ResourceId(2),
+    };
+    s.told(covered, |s| s.ended(1));
+    s.idle(500);
+    s.clean();
+    end(s);
+    s.idle(90);
+    s.clean();
+    s.idle(120);
+    assert_eq!(s.times(Rule::ReclaimInTime), 1);
+    assert_eq!(s.verdict().violations.len(), 1);
+}
+
+fn slot_and_place(s: &Script) {
+    s.slot(1, 0, 4096);
+    s.place(1, 0, 4096);
+}
+
+#[test]
+fn rule_3_waits_for_a_use_that_the_code_may_have_recorded() {
+    let uses: [fn(&Script); 5] = [
+        // A call fails and is tried again.
+        |s| {
+            s.told(viewed(1), |s| {
+                failed(s, Call::Place);
+                slot_and_place(s);
+            });
+        },
+        // The memory comes later, after a failure or without one.
+        |s| {
+            s.told(viewed(1), |s| failed(s, Call::CreateHeap));
+            s.stage(Stage::Maintain, slot_and_place);
+        },
+        |s| {
+            s.told(viewed(1), |_| {});
+            s.stage(Stage::Maintain, slot_and_place);
+        },
+        // A slot in which nothing is placed.
+        |s| {
+            s.told(viewed(1), |s| {
+                s.slot(1, 0, 4096);
+                failed(s, Call::Place);
+            });
+        },
+        |s| s.told(viewed(1), |s| s.slot(1, 0, 4096)),
+    ];
+    for record in uses {
+        let s = Script::new();
+        record(&s);
+        kept_until(&s, |s| s.told(Input::Discarded { queue: Q0 }, |_| {}));
+        let s = Script::new();
+        record(&s);
+        kept_until(&s, |s| s.told(submitted(Q0), submit_other));
+    }
+}
+
+#[test]
+fn an_unsure_use_does_not_replace_a_sure_one() {
+    // Nothing is known about the second use, but the first one still counts.
+    let s = one_recorded();
+    s.told(viewed(1), |s| failed(s, Call::CopyZeros));
+    s.stage(Stage::Maintain, free_one);
+    s.told(submitted(Q0), submit_other);
+    assert_eq!(s.times(Rule::ReuseAfterFence), 1);
+    // The other way round, the second one counts.
+    let s = one_in_use();
+    s.told(viewed(1), |s| failed(s, Call::CopyZeros));
+    s.told(viewed(1), |_| {});
+    s.stage(Stage::Maintain, free_one);
+    s.told(submitted(Q0), submit_other);
+    assert_eq!(s.times(Rule::ReuseAfterFence), 1);
+}
+
+#[test]
+fn rule_3_waits_for_work_whose_submission_failed() {
+    let try_again = |s: &Script| {
+        s.submit(Q0, 2, 1, AccessKind::Read, [0, 0]);
+        s.reached(Q0, 2);
+    };
+    // The code tries again on its own, or with the next submission.
+    let s = one_recorded();
+    s.told(submitted(Q0), |s| failed(s, Call::Submit));
+    kept_until(&s, |s| s.stage(Stage::Maintain, try_again));
+    let s = one_recorded();
+    s.told(submitted(Q0), |s| failed(s, Call::Submit));
+    kept_until(&s, |s| s.told(submitted(Q0), try_again));
+    // Work on another queue says nothing about it.
+    let s = one_recorded();
+    s.told(submitted(Q0), |s| failed(s, Call::Submit));
+    s.told(submitted(Q1), |s| {
+        s.place(9, 1 << 19, 4096);
+        s.submit(Q1, 1, 9, AccessKind::WriteAll, [0, 0]);
+    });
+    kept_until(&s, |s| s.told(submitted(Q0), try_again));
+}
+
 // Rule 1, writes that do not wait for reads
 
 fn unordered(s: &Script, writer: (QueueId, u64), reader: (QueueId, u64)) {

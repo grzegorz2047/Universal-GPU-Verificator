@@ -9,8 +9,10 @@ use ugv_trace::{Content, HeapId, Input, QueueId, ResourceId};
 
 /// An open use of a resource.
 struct Use {
-    /// What the resource had when the code was done with the use. Not known in a
-    /// recording, where [`play_back`](ugv_core::play_back) finds it.
+    /// What the resource had when the code was done with the use, and must keep. Not
+    /// known in a recording, where [`play_back`](ugv_core::play_back) finds it. Also
+    /// not known if the code may have left the use out. Then the use only explains why
+    /// a dead resource is still there.
     placement: Option<PlacementId>,
     /// It was destroyed. A mistake if the work is submitted without anything else in
     /// its place.
@@ -93,11 +95,18 @@ impl State {
                     self.open_use(queue, id, index);
                 }
                 Input::Submitted { queue, .. } => {
-                    // A submission that names a destroyed resource is refused.
                     let last = self.uses.submitted_at.get(&queue).copied().unwrap_or(0);
-                    self.end_uses(queue, last.max(self.uses.refused_at) > index);
+                    // A submission that names a destroyed resource is refused.
+                    if last.max(self.uses.refused_at) > index {
+                        self.blame_losses(queue);
+                    }
+                    if last > index || self.config.recorded {
+                        self.end_uses(queue);
+                    } else {
+                        self.keep_uses(queue);
+                    }
                 }
-                Input::Discarded { queue } => self.end_uses(queue, false),
+                Input::Discarded { queue } => self.end_uses(queue),
                 _ => {}
             }
         }
@@ -105,21 +114,17 @@ impl State {
 
     fn open_use(&mut self, queue: QueueId, id: ResourceId, since: u64) {
         let mut placement = None;
-        if !self.config.recorded {
-            // After a failed call, nobody knows if the code has recorded the use.
-            if self.uses.failed_at > since {
-                return;
-            }
+        // After a failed call, nobody knows if the code has recorded the use.
+        if !self.config.recorded && self.uses.failed_at <= since {
             placement = self.newest_placement(id);
-            let Some(p) = placement.and_then(|p| self.placements.get_mut(&p)) else {
-                return;
-            };
-            p.recorded_for = Some(id);
+            if let Some(p) = placement.and_then(|p| self.placements.get_mut(&p)) {
+                p.recorded_for = Some(id);
+            }
         }
         let uses = self.uses.open.entry(queue).or_default();
         if let Some(open) = uses.get_mut(&id) {
             if open.lost.is_none() {
-                open.placement = placement;
+                open.placement = placement.or(open.placement);
             }
             return;
         }
@@ -138,13 +143,40 @@ impl State {
         })
     }
 
+    /// The code submitted work for a queue without what it had destroyed.
+    fn blame_losses(&mut self, queue: QueueId) {
+        let uses = self.uses.open.get_mut(&queue).into_iter().flatten();
+        let lost: Vec<Violation> = uses.filter_map(|(_, open)| open.lost.take()).collect();
+        for violation in lost {
+            self.blame(violation);
+        }
+    }
+
     /// All open uses of a queue end, because they were submitted or thrown away.
-    fn end_uses(&mut self, queue: QueueId, submitted: bool) {
-        for (id, open) in self.uses.open.remove(&queue).unwrap_or_default() {
-            if let Some(violation) = open.lost.filter(|_| submitted) {
-                self.blame(violation);
-            }
+    fn end_uses(&mut self, queue: QueueId) {
+        for id in self
+            .uses
+            .open
+            .remove(&queue)
+            .unwrap_or_default()
+            .into_keys()
+        {
             self.use_ended(id);
+        }
+    }
+
+    /// Nothing reached the queue. The code may have given the work up or may still try
+    /// again, so it neither has to keep the memory nor to free it.
+    fn keep_uses(&mut self, queue: QueueId) {
+        for open in self
+            .uses
+            .open
+            .get_mut(&queue)
+            .into_iter()
+            .flat_map(|u| u.values_mut())
+        {
+            open.placement = None;
+            open.lost = None;
         }
     }
 
