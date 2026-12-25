@@ -103,6 +103,10 @@ pub trait Subject: Send + Sync {
     /// threads come within microseconds, the recording can then have them in another
     /// order than the lock of the code. A replay of code that depends on the order
     /// differs from the live run after that.
+    ///
+    /// A replay shows the recorded time. Code that reads the clock after it has recorded an
+    /// input saw a slightly later one in the live run, so what it decides by the time can
+    /// differ.
     fn records_inputs(&self) -> bool {
         false
     }

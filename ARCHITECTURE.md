@@ -156,7 +156,10 @@ Three things are easily overlooked:
   `WholeUpload`, `Submitted` and `Discarded` say which one is meant (`list`, or `None` in
   recordings of programs that have only one). Keep the uses of each list apart, and submit
   only those of the list that is named. A list can be submitted again: the same uses, in
-  the same slots. The generated workloads do all of this.
+  the same slots. The first use that comes after a submission begins the list anew. Empty
+  it at that moment, before you ask for memory: if there is none, the next submission would
+  otherwise repeat the old work, such as an old upload over newer contents. The generated
+  workloads do all of this.
 * **`Discarded` means that a list was reset.** If it was not submitted, the GPU never sees
   its work. So let go of every slot that your code keeps for this list, but not of those
   that other lists use as well, and do not take an upload in it for done. A resource whose
@@ -185,7 +188,9 @@ Then the replay has to make every decision of the run in the same order, and the
 may not differ at all. For that, call
 `Harness::inputs.record(input)` right after taking the lock, the same with
 `Input::Maintenance` in `maintain`, and return true from `Subject::records_inputs`. The
-region example does this ([`adapter.rs`](examples/attach-regions/src/adapter.rs)); the
+region example does this ([`adapter.rs`](examples/attach-regions/src/adapter.rs)). If your
+code reads the clock after that, a live run is already a little later than the recorded
+time, which is all that the replay knows; so a decision by the time can differ. The
 measurements are in [`docs/CALIBRATION.md`](docs/CALIBRATION.md).
 
 ### 6. Mark the dangerous moments (optional)
