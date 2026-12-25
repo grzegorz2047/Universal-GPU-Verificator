@@ -1,0 +1,736 @@
+//! Works out which slots the work in a recording uses.
+//!
+//! Some of that is only known later in the recording: which slot a use means, whether
+//! the slot is freed before the submission, and whether anything is submitted after
+//! something was thrown away. So this happens before the observers see anything.
+
+use crate::{Access, AccessKind, BackendOp, PlacementId, Unclear};
+use std::collections::{BTreeMap, BTreeSet};
+use ugv_trace::{HeapId, Input, ListId, Outcome, QueueId, Record, Recorded, ResourceId, UseKind};
+
+/// Later than every record.
+const NEVER: usize = usize::MAX;
+
+/// A command list of a queue, or everything without a list.
+type List = (QueueId, Option<ListId>);
+
+/// What to show at which record, by the position of the record.
+#[derive(Default)]
+pub(super) struct Plan {
+    /// What a submission uses for certain, in slots that exist then.
+    pub accesses: BTreeMap<usize, Vec<Access>>,
+    /// To be shown after everything else that belongs to the record.
+    pub ops: BTreeMap<usize, Vec<BackendOp>>,
+}
+
+/// A slot. Its placement is its position in the order of all allocations, from 1.
+struct Slot {
+    resource: ResourceId,
+    /// How many others had the id of the resource before.
+    creation: u64,
+    heap: HeapId,
+    offset: u64,
+    bytes: u64,
+    /// The records at which it was allocated and freed.
+    since: usize,
+    freed: usize,
+    /// The first record since then that reports the resource as dead.
+    ended: usize,
+    /// The last submission after the release that uses it.
+    needed: usize,
+    /// Who got the memory after the release, and at which record.
+    taken: Option<(usize, ResourceId)>,
+    /// The record at which the heap was destroyed with nobody else in the slot.
+    heap_gone: usize,
+}
+
+impl Slot {
+    fn overlaps(&self, other: &Self) -> bool {
+        self.offset < other.offset.saturating_add(other.bytes)
+            && other.offset < self.offset.saturating_add(self.bytes)
+    }
+}
+
+/// A use of a resource by a command list.
+struct Use {
+    resource: ResourceId,
+    kind: AccessKind,
+    batch: usize,
+    begin: usize,
+    /// The record at which the list was first submitted, or thrown away.
+    end: usize,
+    /// If it was perhaps not thrown away: the submission that it can belong to.
+    perhaps_until: usize,
+    /// The slots that it can mean if nothing names one.
+    slots: Vec<PlacementId>,
+    /// The next slot of the resource is one of them.
+    waiting: bool,
+    /// The record since which it is not certain that it means all of them.
+    unclear_since: usize,
+    /// Slots that the recording names, and where. The first one counts from the
+    /// beginning, each other one from its record.
+    named: Vec<(usize, PlacementId)>,
+}
+
+/// The uses of a command list, from its first record to its last.
+struct Batch {
+    list: List,
+    uses: Vec<usize>,
+    submitted: bool,
+}
+
+struct Submission {
+    at: usize,
+    queue: QueueId,
+    point: u64,
+    uses: Vec<(usize, Option<Unclear>)>,
+}
+
+/// Goes through the records once and notes everything about uses and slots.
+#[derive(Default)]
+struct Notes {
+    /// Queues of which some records name a list and some do not.
+    mixed: BTreeSet<QueueId>,
+    /// The recording has records of the type `slot-used`.
+    names_slots: bool,
+    /// The recording is cut off, or records are missing.
+    unfinished: bool,
+    slots: Vec<Slot>,
+    /// Slots that exist, by place and by the id of the resource, the newest last.
+    placed: BTreeMap<(HeapId, u64), PlacementId>,
+    slots_of: BTreeMap<ResourceId, Vec<PlacementId>>,
+    /// Resources whose creation was seen, with the number of others that had the id.
+    created: BTreeMap<ResourceId, u64>,
+    /// Resources that the code reported as dead.
+    ended: BTreeSet<ResourceId>,
+    /// Resources that the application covered or, if true, released, and where.
+    gone: BTreeMap<ResourceId, (usize, bool)>,
+    uses: Vec<Use>,
+    batches: Vec<Batch>,
+    /// The current batch of every list. If it was submitted, it can be submitted again.
+    lists: BTreeMap<List, usize>,
+    /// Uses for which it matters what else happens to their resource.
+    open: BTreeMap<ResourceId, Vec<usize>>,
+    /// Those that have no slot, until memory is refused.
+    without_slot: Vec<usize>,
+    /// Uses that perhaps belong to the next submission of the queue.
+    perhaps: BTreeMap<QueueId, Vec<usize>>,
+    /// Uses for which nothing has named a slot, and the slot that was named last.
+    unnamed: BTreeMap<(List, ResourceId), Vec<usize>>,
+    last_named: BTreeMap<(List, ResourceId), PlacementId>,
+    points: BTreeMap<QueueId, u64>,
+    submissions: Vec<Submission>,
+}
+
+impl Plan {
+    pub fn new(records: &[Recorded<Record>], unfinished: bool) -> Self {
+        let mut notes = Notes {
+            unfinished,
+            ..Notes::default()
+        };
+        notes.look_ahead(records);
+        for (at, record) in records.iter().enumerate() {
+            match &record.what {
+                Record::Input(input) => notes.input(at, input),
+                Record::Outcome(outcome) => notes.outcome(at, outcome),
+                Record::Other(_) => {}
+            }
+        }
+        notes.add_uses_of_mixed_lists();
+        let mut plan = Self::default();
+        let elsewhere = notes.certain_uses(&mut plan);
+        notes.who_took_the_memory(records);
+        notes.uses_elsewhere(elsewhere, &mut plan);
+        notes.recorded_uses(&mut plan);
+        plan
+    }
+
+    fn add(&mut self, at: usize, op: BackendOp) {
+        self.ops.entry(at).or_default().push(op);
+    }
+}
+
+fn index(placement: PlacementId) -> usize {
+    placement.0 as usize - 1
+}
+
+impl Notes {
+    fn look_ahead(&mut self, records: &[Recorded<Record>]) {
+        let mut seen: [BTreeSet<QueueId>; 2] = Default::default();
+        for record in records {
+            let (queue, list) = match record.what {
+                Record::Input(
+                    Input::FirstUse { queue, list, .. }
+                    | Input::WholeUpload { queue, list, .. }
+                    | Input::Submitted { queue, list, .. }
+                    | Input::Discarded { queue, list },
+                ) => (queue, list),
+                Record::Outcome(Outcome::SlotUsed { queue, list, .. }) => {
+                    self.names_slots = true;
+                    (queue, list)
+                }
+                _ => continue,
+            };
+            seen[usize::from(list.is_some())].insert(queue);
+        }
+        self.mixed = seen[0].intersection(&seen[1]).copied().collect();
+    }
+
+    fn input(&mut self, at: usize, input: &Input) {
+        match *input {
+            Input::FirstUse {
+                id,
+                queue,
+                kind,
+                list,
+            } => {
+                let kind = match kind {
+                    UseKind::Upload => AccessKind::WritePart,
+                    UseKind::View | UseKind::Copy => AccessKind::Read,
+                    UseKind::Barrier => AccessKind::Touch,
+                };
+                self.uses(at, (queue, list), id, kind);
+            }
+            Input::WholeUpload { id, queue, list } => {
+                self.uses(at, (queue, list), id, AccessKind::WriteAll);
+            }
+            Input::Submitted { queue, list, .. } => self.submitted(at, (queue, list)),
+            Input::Discarded { queue, list } => self.discarded(at, (queue, list)),
+            Input::ResourceCreated { id, .. } => {
+                self.something_about(at, id);
+                let released = self.gone.get(&id).is_some_and(|(_, released)| *released);
+                let creation = match self.created.get(&id) {
+                    Some(before) => before + 1,
+                    None => u64::from(released),
+                };
+                self.created.insert(id, creation);
+                // If this is another resource, the slots and uses of the old one are
+                // not its own.
+                if creation > 0 {
+                    self.open.remove(&id);
+                    self.wanted(id);
+                }
+            }
+            Input::Covered { id, .. } => {
+                self.something_about(at, id);
+                self.gone.entry(id).or_insert((at, false));
+            }
+            Input::Released { id } => {
+                self.something_about(at, id);
+                self.gone.insert(id, (at, true));
+            }
+            Input::Uncovered { id, .. } => {
+                self.something_about(at, id);
+                self.gone.remove(&id);
+            }
+            Input::RangeAssigned { id, .. } | Input::Pinned { id } | Input::Unpinned { id } => {
+                self.something_about(at, id);
+            }
+            Input::OutOfMemory { .. } => {
+                for i in std::mem::take(&mut self.without_slot) {
+                    if self.uses[i].slots.is_empty() {
+                        self.uses[i].doubt_since(at);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// The code had time to give the resource memory, and did not. So it may have left
+    /// out the uses that were recorded before this.
+    fn something_about(&mut self, at: usize, id: ResourceId) {
+        for &i in self.open.get(&id).into_iter().flatten() {
+            if self.uses[i].slots.is_empty() {
+                self.uses[i].doubt_since(at);
+            }
+        }
+    }
+
+    /// Something shows that the resource is not given up any more.
+    fn wanted(&mut self, id: ResourceId) {
+        self.ended.remove(&id);
+        self.gone.remove(&id);
+    }
+
+    /// The newest slot of the resource that has an id now.
+    fn newest(&self, id: ResourceId) -> Option<PlacementId> {
+        let newest = *self.slots_of.get(&id)?.last()?;
+        let creation = self.created.get(&id).copied().unwrap_or(0);
+        (self.slots[index(newest)].creation == creation).then_some(newest)
+    }
+
+    fn uses(&mut self, at: usize, list: List, resource: ResourceId, kind: AccessKind) {
+        self.something_about(at, resource);
+        let current = self.lists.get(&list).copied();
+        let current = current.filter(|batch| !self.batches[*batch].submitted);
+        let batch = current.unwrap_or_else(|| {
+            self.batches.push(Batch {
+                list,
+                uses: Vec::new(),
+                submitted: false,
+            });
+            self.batches.len() - 1
+        });
+        self.lists.insert(list, batch);
+        let slot = self.newest(resource);
+        // Then the code may not have heard of the use when it frees this slot.
+        let given_up = self.ended.contains(&resource) || self.gone.contains_key(&resource);
+        let i = self.uses.len();
+        self.uses.push(Use {
+            resource,
+            kind,
+            batch,
+            begin: at,
+            end: NEVER,
+            perhaps_until: 0,
+            slots: slot.into_iter().collect(),
+            waiting: slot.is_none() || given_up,
+            unclear_since: if slot.is_some() && given_up {
+                at
+            } else {
+                NEVER
+            },
+            named: Vec::new(),
+        });
+        self.batches[batch].uses.push(i);
+        let uses = &self.uses;
+        let open = self.open.entry(resource).or_default();
+        if open.len() >= 64 {
+            // Submitted long ago, so the memory for it will not come any more.
+            open.retain(|other| uses[*other].end == NEVER);
+        }
+        open.push(i);
+        if slot.is_none() {
+            self.without_slot.push(i);
+        }
+        if self.names_slots {
+            let unnamed = self.unnamed.entry((list, resource)).or_default();
+            if unnamed.len() >= 64 {
+                unnamed.retain(|other| uses[*other].batch == batch);
+            }
+            unnamed.push(i);
+        }
+    }
+
+    fn submitted(&mut self, at: usize, list: List) {
+        let (queue, number) = list;
+        let point = self.points.entry(queue).or_default();
+        *point += 1;
+        let point = *point;
+        let mixed = self.mixed.contains(&queue);
+        let mut uses = Vec::new();
+        if number.is_none() || mixed {
+            let why = if mixed {
+                Unclear::MixedLists
+            } else {
+                Unclear::Discarded
+            };
+            for i in self.perhaps.remove(&queue).unwrap_or_default() {
+                self.uses[i].perhaps_until = at;
+                uses.push((i, Some(why)));
+            }
+        }
+        if let Some(batch) = self.lists.get(&list).copied() {
+            let again = std::mem::replace(&mut self.batches[batch].submitted, true);
+            let why = mixed.then_some(Unclear::MixedLists);
+            uses.extend(self.batches[batch].uses.iter().map(|i| (*i, why)));
+            if !again {
+                self.end(at, batch, mixed);
+            }
+            if number.is_none() {
+                self.lists.remove(&list);
+            }
+        }
+        self.submissions.push(Submission {
+            at,
+            queue,
+            point,
+            uses,
+        });
+    }
+
+    fn discarded(&mut self, at: usize, list: List) {
+        let Some(batch) = self.lists.remove(&list) else {
+            return;
+        };
+        if self.batches[batch].submitted {
+            return;
+        }
+        let (queue, number) = list;
+        let mixed = self.mixed.contains(&queue);
+        for &i in &self.batches[batch].uses {
+            // It is over, also if the resource gets a slot later.
+            self.uses[i].waiting = false;
+        }
+        self.end(at, batch, number.is_none() || mixed);
+    }
+
+    /// The first submission of a batch, or its end without one. If something is not
+    /// certain about that, the uses can belong to the `next` submission.
+    fn end(&mut self, at: usize, batch: usize, next: bool) {
+        let submitted = self.batches[batch].submitted;
+        let queue = self.batches[batch].list.0;
+        let certain = submitted && !next;
+        for i in self.batches[batch].uses.clone() {
+            let open = &mut self.uses[i];
+            open.end = at;
+            if next {
+                self.perhaps.entry(queue).or_default().push(i);
+                open.perhaps_until = if self.unfinished { NEVER } else { 0 };
+            }
+            if open.waiting {
+                // The code may look for memory only now.
+                open.doubt_since(at);
+            } else if let Some(others) = self.open.get_mut(&open.resource) {
+                others.retain(|other| *other != i);
+            }
+            // The code has recorded the use, so it knows that the resource is wanted.
+            let gone = self.gone.get(&open.resource);
+            if certain && gone.is_some_and(|(since, _)| *since < open.begin) {
+                self.gone.remove(&open.resource);
+            }
+        }
+    }
+
+    fn outcome(&mut self, at: usize, outcome: &Outcome) {
+        match *outcome {
+            Outcome::SlotAllocated {
+                resource,
+                heap,
+                offset,
+                bytes,
+            } => {
+                let first = self.newest(resource).is_none();
+                self.slots.push(Slot {
+                    resource,
+                    creation: self.created.get(&resource).copied().unwrap_or(0),
+                    heap,
+                    offset,
+                    bytes: bytes.max(1),
+                    since: at,
+                    freed: NEVER,
+                    ended: NEVER,
+                    needed: 0,
+                    taken: None,
+                    heap_gone: NEVER,
+                });
+                let slot = PlacementId(self.slots.len() as u64);
+                self.placed.insert((heap, offset), slot);
+                self.slots_of.entry(resource).or_default().push(slot);
+                self.another_slot(resource, slot, first);
+            }
+            Outcome::SlotFreed { heap, offset, .. } => {
+                if let Some(slot) = self.placed.remove(&(heap, offset)) {
+                    let freed = &mut self.slots[index(slot)];
+                    freed.freed = at;
+                    if let Some(slots) = self.slots_of.get_mut(&freed.resource) {
+                        slots.retain(|other| *other != slot);
+                    }
+                }
+            }
+            Outcome::ResourceEnded { resource } => {
+                self.something_about(at, resource);
+                self.ended.insert(resource);
+                for slot in self.slots_of.get(&resource).into_iter().flatten() {
+                    let ended = &mut self.slots[index(*slot)].ended;
+                    *ended = at.min(*ended);
+                }
+            }
+            Outcome::ResourceRevived { resource } => {
+                self.something_about(at, resource);
+                self.wanted(resource);
+                let newest = self.newest(resource);
+                for &i in self.open.get(&resource).into_iter().flatten() {
+                    let open = &mut self.uses[i];
+                    // The code keeps the slot for the use, or had not given it up.
+                    if open.waiting && newest.is_some() && open.slots.last() == newest.as_ref() {
+                        open.waiting = false;
+                        if open.slots.len() == 1 {
+                            open.unclear_since = NEVER;
+                        }
+                    }
+                }
+            }
+            Outcome::SlotUsed {
+                resource,
+                queue,
+                list,
+                heap,
+                offset,
+            } => self.slot_named(at, (queue, list), resource, (heap, offset)),
+            _ => {}
+        }
+    }
+
+    fn another_slot(&mut self, resource: ResourceId, slot: PlacementId, first: bool) {
+        let at = self.slots[index(slot)].since;
+        let mut wanted = first;
+        if let Some(open) = self.open.get_mut(&resource) {
+            open.retain(|i| {
+                let open = &mut self.uses[*i];
+                let submitted = open.end != NEVER;
+                if std::mem::take(&mut open.waiting) {
+                    wanted = true;
+                } else if submitted {
+                    return false;
+                } else {
+                    // The code may have changed the recorded work, or not.
+                    open.doubt_since(at);
+                }
+                open.slots.push(slot);
+                !submitted
+            });
+        }
+        // Otherwise it was only moved. That happens to dead ones, too.
+        if wanted {
+            self.wanted(resource);
+        }
+    }
+
+    /// The recording says which slot a list uses.
+    fn slot_named(&mut self, at: usize, list: List, resource: ResourceId, place: (HeapId, u64)) {
+        let Some(&slot) = self.placed.get(&place) else {
+            return;
+        };
+        if self.slots[index(slot)].resource != resource {
+            return;
+        }
+        let current = self.lists.get(&list).copied();
+        let uses = &self.uses;
+        let unnamed = self.unnamed.entry((list, resource)).or_default();
+        let newest = unnamed.last().map(|i| uses[*i].batch);
+        let mut meant = Vec::new();
+        unnamed.retain(|i| {
+            let open = &uses[*i];
+            // Work without a list that was submitted already must fit otherwise.
+            let mine = Some(open.batch) == newest
+                && (newest == current || open.waiting || open.slots.contains(&slot));
+            if mine {
+                meant.push(*i);
+            }
+            !mine
+        });
+        if meant.is_empty() {
+            // The program has changed the recorded work.
+            let last = self.last_named.get(&(list, resource)).copied();
+            let recorded = current.map(|batch| &self.batches[batch].uses);
+            meant.extend(recorded.into_iter().flatten().filter(|i| {
+                let open = &uses[**i];
+                open.resource == resource && open.named.last().map(|(_, s)| *s) == last
+            }));
+        }
+        for i in meant {
+            self.uses[i].named.push((at, slot));
+        }
+        self.last_named.insert((list, resource), slot);
+    }
+
+    /// Where lists are mixed, a use can also be part of the submissions between its
+    /// record and that of its own list. That matters only if a slot is freed before.
+    fn add_uses_of_mixed_lists(&mut self) {
+        if self.mixed.is_empty() {
+            return;
+        }
+        let mut of_queue: BTreeMap<QueueId, Vec<usize>> = BTreeMap::new();
+        for (i, submission) in self.submissions.iter().enumerate() {
+            of_queue.entry(submission.queue).or_default().push(i);
+        }
+        for (i, open) in self.uses.iter().enumerate() {
+            let queue = self.batches[open.batch].list.0;
+            if !self.mixed.contains(&queue) {
+                continue;
+            }
+            let submissions = of_queue.get(&queue).map_or(&[][..], Vec::as_slice);
+            for (slot, _) in open.meant_at(NEVER) {
+                let freed = self.slots[index(slot)].freed;
+                if freed >= open.end {
+                    continue;
+                }
+                let next = submissions.partition_point(|s| self.submissions[*s].at < freed);
+                let around = next.saturating_sub(1)..submissions.len().min(next + 1);
+                for &s in &submissions[around] {
+                    let submission = &mut self.submissions[s];
+                    if (open.begin..open.end).contains(&submission.at) {
+                        submission.uses.push((i, Some(Unclear::MixedLists)));
+                    }
+                }
+            }
+        }
+    }
+
+    /// Notes what each submission uses for certain, and returns the rest: the
+    /// submission and the slot.
+    fn certain_uses(&mut self, plan: &mut Plan) -> Vec<(usize, PlacementId, Option<Unclear>)> {
+        let mut rest = Vec::new();
+        for (s, submission) in self.submissions.iter().enumerate() {
+            let at = submission.at;
+            let mut accesses: Vec<Access> = Vec::new();
+            let mut elsewhere: BTreeMap<PlacementId, Option<Unclear>> = BTreeMap::new();
+            for &(i, why) in &submission.uses {
+                let open = &self.uses[i];
+                let kind = open.kind;
+                let no_list = self.batches[open.batch].list.1.is_none();
+                for (placement, certain) in open.meant_at(at) {
+                    let slot = &self.slots[index(placement)];
+                    let freed = slot.freed < at;
+                    let unclear = why
+                        .or((!certain).then_some(Unclear::Slot))
+                        .or((no_list && freed).then_some(Unclear::NoList));
+                    if unclear.is_none() && !freed && slot.since < at {
+                        accesses.push(Access { placement, kind });
+                        continue;
+                    }
+                    let before = elsewhere.entry(placement).or_insert(unclear);
+                    // One certain use is enough.
+                    *before = before.and(unclear);
+                }
+            }
+            for access in &accesses {
+                elsewhere.remove(&access.placement);
+            }
+            for (placement, unclear) in elsewhere {
+                let slot = &mut self.slots[index(placement)];
+                if slot.freed < at {
+                    slot.needed = at;
+                }
+                rest.push((s, placement, unclear));
+            }
+            if !accesses.is_empty() {
+                plan.accesses.insert(at, accesses);
+            }
+        }
+        rest
+    }
+
+    /// For slots that are used after their release: finds out who got the memory.
+    fn who_took_the_memory(&mut self, records: &[Recorded<Record>]) {
+        let freed = self.slots.iter().enumerate();
+        let freed = freed.filter(|(_, slot)| slot.needed > slot.freed);
+        let freed: BTreeMap<usize, usize> = freed.map(|(i, slot)| (slot.freed, i)).collect();
+        let Some(first) = freed.keys().next().copied() else {
+            return;
+        };
+        let mut next = self.slots.partition_point(|slot| slot.since < first);
+        let mut free: BTreeMap<HeapId, Vec<usize>> = BTreeMap::new();
+        for (at, record) in records.iter().enumerate().skip(first) {
+            match record.what {
+                Record::Outcome(Outcome::SlotFreed { heap, .. }) => {
+                    if let Some(i) = freed.get(&at) {
+                        free.entry(heap).or_default().push(*i);
+                    }
+                }
+                Record::Outcome(Outcome::SlotAllocated { heap, .. }) => {
+                    let new = next;
+                    next += 1;
+                    let Some(free) = free.get_mut(&heap) else {
+                        continue;
+                    };
+                    free.retain(|&i| {
+                        let (old, new) = (&self.slots[i], &self.slots[new]);
+                        let same = (old.resource, old.creation) == (new.resource, new.creation);
+                        let taken = old.overlaps(new) && !same;
+                        let (needed, by) = (old.needed, new.resource);
+                        if taken {
+                            self.slots[i].taken = Some((at, by));
+                        }
+                        !taken && needed > at
+                    });
+                }
+                Record::Outcome(Outcome::HeapDestroyed { heap, .. }) => {
+                    for i in free.remove(&heap).unwrap_or_default() {
+                        self.slots[i].heap_gone = at;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn uses_elsewhere(&self, uses: Vec<(usize, PlacementId, Option<Unclear>)>, plan: &mut Plan) {
+        for (s, placement, unclear) in uses {
+            let submission = &self.submissions[s];
+            let at = submission.at;
+            let slot = &self.slots[index(placement)];
+            // If nobody got the memory before the heap was destroyed, nobody will.
+            if slot.heap_gone < at {
+                continue;
+            }
+            let taken_by = slot.taken.filter(|(when, _)| *when < at);
+            let op = BackendOp::UsesSlot {
+                queue: submission.queue,
+                point: submission.point,
+                placement,
+                resource: slot.resource,
+                heap: slot.heap,
+                offset: slot.offset,
+                bytes: slot.bytes,
+                taken_by: taken_by.map(|(_, by)| by),
+                unclear,
+            };
+            plan.add(at.max(slot.since), op);
+        }
+    }
+
+    /// Notes which slots have to stay for work that is not submitted. That is needed
+    /// only for those that are reported dead before the submission.
+    fn recorded_uses(&self, plan: &mut Plan) {
+        type Until = (usize, PlacementId, Option<Unclear>, usize);
+        let mut recorded: BTreeMap<Until, usize> = BTreeMap::new();
+        let mut add = |batch: usize, placement: PlacementId, unclear, from: usize, to: usize| {
+            let slot = &self.slots[index(placement)];
+            let from = from.max(slot.since);
+            if from < to && from < slot.freed && slot.ended < to {
+                let begin = recorded.entry((batch, placement, unclear, to));
+                let begin = begin.or_insert(from);
+                *begin = from.min(*begin);
+            }
+        };
+        for open in &self.uses {
+            let batch = open.batch;
+            let mixed = self.mixed.contains(&self.batches[batch].list.0);
+            let mixed = mixed.then_some(Unclear::MixedLists);
+            if open.named.is_empty() {
+                let unclear = mixed.or(Some(Unclear::Slot));
+                let doubt = open.unclear_since.min(open.end);
+                for slot in &open.slots {
+                    add(batch, *slot, mixed, open.begin, doubt);
+                    add(batch, *slot, unclear, doubt.max(open.begin), open.end);
+                }
+            }
+            for (n, (at, slot)) in open.named.iter().enumerate() {
+                let from = if n == 0 { open.begin } else { *at };
+                let next = open.named.get(n + 1).map_or(NEVER, |(at, _)| *at);
+                add(batch, *slot, mixed, from, open.end.min(next));
+            }
+            let why = mixed.or(Some(Unclear::Discarded));
+            for (slot, _) in open.meant_at(NEVER) {
+                add(batch, slot, why, open.end, open.perhaps_until);
+            }
+        }
+        for ((_, placement, unclear, to), from) in recorded {
+            plan.add(from, BackendOp::Recorded { placement, unclear });
+            if to < self.slots[index(placement)].freed {
+                plan.add(to, BackendOp::RecordedOver { placement, unclear });
+            }
+        }
+    }
+}
+
+impl Use {
+    /// The slots that it means in a submission, and whether that is certain.
+    fn meant_at(&self, at: usize) -> Vec<(PlacementId, bool)> {
+        let before = self.named.iter().rev().find(|(when, _)| *when < at);
+        match before.or(self.named.first()) {
+            Some((_, slot)) => vec![(*slot, true)],
+            None => {
+                let certain = self.unclear_since == NEVER;
+                self.slots.iter().map(|slot| (*slot, certain)).collect()
+            }
+        }
+    }
+
+    fn doubt_since(&mut self, at: usize) {
+        self.unclear_since = self.unclear_since.min(at);
+    }
+}

@@ -255,5 +255,6 @@ pub fn judge_work(samples: &[WorkSample], config: &WorkConfig) -> Verdict {
     Verdict {
         rules: Rule::ALL.into_iter().map(status_of).collect(),
         violations,
+        ..Verdict::default()
     }
 }

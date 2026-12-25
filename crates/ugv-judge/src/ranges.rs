@@ -1,6 +1,5 @@
 //! Values attached to byte ranges that do not overlap.
 
-use crate::points::Points;
 use std::collections::BTreeMap;
 
 /// A map from ranges to values. Ranges in it never overlap: whoever adds one has
@@ -112,20 +111,20 @@ impl<T: Clone> RangeMap<T> {
     }
 }
 
-impl RangeMap<Points> {
-    /// Adds work to `start..end`, to whatever is there already.
-    pub fn join(&mut self, start: u64, end: u64, work: &Points) {
+impl<T: Clone> RangeMap<T> {
+    /// Adds `more` to `start..end`, to whatever is there already.
+    pub fn join(&mut self, start: u64, end: u64, more: &T, add: impl Fn(&mut T, &T)) {
         let mut at = start;
         for (s, e, mut both) in self.cut(start, end) {
             if at < s {
-                self.insert(at, s, work.clone());
+                self.insert(at, s, more.clone());
             }
-            both.join(work);
+            add(&mut both, more);
             self.insert(s, e, both);
             at = e;
         }
         if at < end {
-            self.insert(at, end, work.clone());
+            self.insert(at, end, more.clone());
         }
     }
 }
@@ -144,6 +143,7 @@ impl RangeMap<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::points::Points;
     use ugv_trace::QueueId;
 
     fn all<T: Copy>(map: &RangeMap<T>) -> Vec<(u64, u64, T)> {
@@ -173,9 +173,9 @@ mod tests {
             work
         };
         let mut map = RangeMap::default();
-        map.join(10, 20, &work(5));
-        map.join(15, 30, &work(3));
-        map.join(0, 12, &work(7));
+        map.join(10, 20, &work(5), Points::join);
+        map.join(15, 30, &work(3), Points::join);
+        map.join(0, 12, &work(7), Points::join);
         let all = map.iter();
         let all: Vec<_> = all.map(|(s, e, w)| (s, e, w.get(QueueId(0)))).collect();
         assert_eq!(

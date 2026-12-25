@@ -2078,16 +2078,20 @@ fn each_resource_that_is_lost_with_a_buffer_counts() {
     }
 }
 
-// Rule 1, writes that do not wait for reads
+// Rule 1, writes that do not wait for reads or writes
 
 fn unordered(s: &Script, writer: (QueueId, u64), reader: (QueueId, u64)) {
+    unordered_after(s, writer, reader, Earlier::Reads);
+}
+
+fn unordered_after(s: &Script, writer: (QueueId, u64), other: (QueueId, u64), earlier: Earlier) {
     s.op(BackendOp::UnorderedWrite {
         queue: writer.0,
         point: writer.1,
         placement: PlacementId(1),
-        other: reader.0,
-        other_at: reader.1,
-        earlier: Earlier::Reads,
+        other: other.0,
+        other_at: other.1,
+        earlier,
     });
 }
 
@@ -2129,6 +2133,91 @@ fn a_write_that_does_not_wait_for_a_read_is_reported_once_for_each_read() {
         unordered(s, (Q0, 4), (Q1, 2));
     });
     assert_eq!(s.times(Rule::ReuseAfterFence), 2);
+}
+
+#[test]
+fn a_write_that_does_not_wait_for_a_write_is_reported_once() {
+    let s = Script::new();
+    s.call(|s| {
+        s.slot(1, 0, 4096);
+        s.place(1, 0, 4096);
+        s.submit(Q1, 1, 1, AccessKind::WriteAll, [0, 0]);
+        for point in [1, 2] {
+            s.submit(Q0, point, 1, AccessKind::WriteAll, [0, 0]);
+            unordered_after(s, (Q0, point), (Q1, 1), Earlier::Writes);
+        }
+    });
+    assert_eq!(s.times(Rule::ReuseAfterFence), 1);
+    let message = &s.verdict().violations[0].message;
+    assert_eq!(
+        message,
+        "q0 #1 writes r1 (p1) while q1 #1 may still write it; q0 has to wait for the fence of \
+         q1 first"
+    );
+    // The code learns that it is over.
+    let s = Script::new();
+    s.call(|s| {
+        s.place(1, 0, 4096);
+        s.submit(Q1, 1, 1, AccessKind::WriteAll, [0, 0]);
+        s.known(Q1, [0, 1]);
+        unordered_after(s, (Q0, 1), (Q1, 1), Earlier::Writes);
+    });
+    s.clean();
+}
+
+#[test]
+fn a_read_and_a_write_of_one_queue_do_not_hide_each_other() {
+    // Queue 1 reads and then writes, and queue 0 writes without waiting.
+    for (read, write) in [(2, 3), (3, 2), (2, 2)] {
+        let s = Script::new();
+        s.call(|s| {
+            s.slot(1, 0, 4096);
+            s.place(1, 0, 4096);
+            unordered_after(s, (Q0, 1), (Q1, read), Earlier::Reads);
+            unordered_after(s, (Q0, 1), (Q1, write), Earlier::Writes);
+            unordered_after(s, (Q0, 2), (Q1, read), Earlier::Reads);
+            unordered_after(s, (Q0, 2), (Q1, write), Earlier::Writes);
+        });
+        assert_eq!(s.times(Rule::ReuseAfterFence), 2);
+        let violations = s.verdict().violations;
+        assert!(violations[0].message.contains("may still read"));
+        assert!(violations[1].message.contains("may still write"));
+    }
+}
+
+#[test]
+fn a_report_of_a_death_and_a_revival_mean_the_newest_slot() {
+    // The resource has moved, and both slots are dead. It comes back in the new one.
+    let s = Script::new();
+    s.call(|s| {
+        s.slot(1, 0, 4096);
+        s.ended(1);
+        s.slot(1, 8192, 4096);
+        s.ended(1);
+        s.revived(1);
+    });
+    s.figures(1 << 20, 4096, (1 << 20) - 8192);
+    s.clean();
+    s.idle(120);
+    // The old one still has to go.
+    assert_eq!(s.times(Rule::ReclaimInTime), 1);
+}
+
+#[test]
+fn a_late_report_of_a_death_does_not_count_for_the_figures() {
+    // Nobody knows if the old or the new resource with this id is meant.
+    for dead in [4096, 8192] {
+        let s = Script::new();
+        s.told(created(1), |s| s.slot(1, 0, 4096));
+        s.told(released(1), |_| {});
+        s.told(created(1), |s| s.slot(1, 8192, 8192));
+        s.call(|s| s.ended(1));
+        s.figures(1 << 20, dead, (1 << 20) - 12288);
+        s.clean();
+        s.call(|s| s.ended(1));
+        s.figures(1 << 20, dead, (1 << 20) - 12288);
+        assert_eq!(s.times(Rule::BooksBalance), 1);
+    }
 }
 
 #[test]

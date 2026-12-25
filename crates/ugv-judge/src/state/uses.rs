@@ -1,12 +1,10 @@
-//! Uses that are recorded for a queue but not submitted yet.
+//! In a replay: uses that are recorded in a command list and not submitted yet.
 
-use super::{About, Owner, Placed, Slot, State, Work};
-use crate::points::Points;
+use super::{About, Owner, Placed, Slot, State};
 use crate::{Rule, Violation};
 use std::collections::BTreeMap;
-use std::sync::Arc;
-use ugv_core::{Access, Event, PlacementId};
-use ugv_trace::{Content, HeapId, Input, ListId, QueueId};
+use ugv_core::PlacementId;
+use ugv_trace::{Content, Input, ListId, QueueId};
 
 /// An open use of a resource.
 struct Use {
@@ -14,25 +12,12 @@ struct Use {
     /// resource may move, so later slots are needed, too, but earlier ones are not.
     from: u64,
     /// What the resource had when the code was done with the use, and must keep. Not
-    /// known in a recording, where [`play_back`](ugv_core::play_back) finds it. Also
-    /// not known if the code may have left the use out. Then the use only explains why
-    /// a dead resource is still there.
+    /// known if the code may have left the use out. Then the use only explains why a
+    /// dead resource is still there.
     placement: Option<PlacementId>,
     /// It was destroyed. A mistake if the work is submitted without anything else in
     /// its place.
     lost: Option<(PlacementId, Violation)>,
-}
-
-/// A slot in a recording that was freed while open uses needed it.
-struct Freed {
-    owner: Owner,
-    number: u64,
-    heap: HeapId,
-    start: u64,
-    end: u64,
-    /// The resource that got the memory next.
-    taken_by: Option<Owner>,
-    blamed: bool,
 }
 
 /// Where uses are recorded: a command list of a queue, or everything without a list.
@@ -54,7 +39,6 @@ pub(super) struct Uses {
     failed_at: u64,
     refused_at: u64,
     submitted_at: BTreeMap<QueueId, u64>,
-    freed: BTreeMap<PlacementId, Freed>,
 }
 
 impl Uses {
@@ -91,6 +75,9 @@ impl Uses {
 impl State {
     /// An input that opens or ends uses. That happens when the call returns.
     pub(super) fn hear_of_use(&mut self, input: &Input) {
+        if self.config.recorded {
+            return;
+        }
         let owner = match *input {
             Input::FirstUse { id, .. } | Input::WholeUpload { id, .. } => Some(self.owner(id)),
             Input::Submitted { .. } | Input::Discarded { .. } => None,
@@ -122,7 +109,7 @@ impl State {
                     if last.max(self.uses.refused_at) > index {
                         self.blame_losses(list);
                     }
-                    if last > index || self.config.recorded {
+                    if last > index {
                         self.end_uses(list, true);
                     } else {
                         self.keep_uses(list);
@@ -139,7 +126,7 @@ impl State {
     fn open_use(&mut self, list: List, owner: Owner, since: u64) {
         let (from, mut placement) = self.memory_of(owner);
         // After a failed call, nobody knows if the code has recorded the use.
-        if self.config.recorded || self.uses.failed_at > since {
+        if self.uses.failed_at > since {
             placement = None;
         }
         if let Some(p) = placement.and_then(|p| self.placements.get_mut(&p)) {
@@ -212,9 +199,6 @@ impl State {
         for (owner, open) in ended.into_iter().flatten() {
             self.restart_time(owner, open.from);
         }
-        let mut freed = std::mem::take(&mut self.uses.freed);
-        freed.retain(|_, freed| self.uses.need(freed.owner, freed.number));
-        self.uses.freed = freed;
     }
 
     /// Nothing reached the queue. The code may have given the work up or may still try
@@ -239,7 +223,7 @@ impl State {
     /// `submitted`, this is the list that was named or a late one. At other times it can
     /// be any list.
     pub(super) fn use_submitted(&mut self, queue: QueueId, id: PlacementId) {
-        if self.config.recorded || self.uses.open.is_empty() && self.uses.late.is_empty() {
+        if self.uses.open.is_empty() && self.uses.late.is_empty() {
             return;
         }
         for (list, owner) in self.uses_meant(queue, id) {
@@ -296,22 +280,6 @@ impl State {
     /// `p` was destroyed and is not in the books any more.
     pub(super) fn unplaced_while_recorded(&mut self, id: PlacementId, p: &Placed) {
         let (heap, start, end) = (p.heap, p.start, p.end);
-        if self.config.recorded {
-            let slot = self.heaps.get(&heap).and_then(|h| h.slots.get(start));
-            if let Some((_, slot)) = slot.filter(|(_, slot)| self.uses.hold(slot)) {
-                let freed = Freed {
-                    owner: slot.owner(),
-                    number: slot.number,
-                    start,
-                    end,
-                    heap,
-                    taken_by: None,
-                    blamed: false,
-                };
-                self.uses.freed.insert(id, freed);
-            }
-            return;
-        }
         let recorded = |owner: &Owner| {
             let uses = self.uses.open.iter();
             let uses = uses.filter(|(_, uses)| {
@@ -336,61 +304,5 @@ impl State {
                 open.lost = Some((id, violation));
             }
         }
-    }
-
-    /// A resource got a slot.
-    pub(super) fn memory_taken(&mut self, (heap, start, end): (HeapId, u64, u64), owner: Owner) {
-        for freed in self.uses.freed.values_mut() {
-            if freed.heap == heap && freed.start < end && start < freed.end && freed.owner != owner
-            {
-                freed.taken_by.get_or_insert(owner);
-            }
-        }
-    }
-
-    /// A submission in a recording uses a slot that was freed after the use was
-    /// recorded.
-    pub(super) fn freed_slot_used(&mut self, work: Work, access: Access, note: &Arc<Event>) {
-        let Some(freed) = self.uses.freed.get_mut(&access.placement) else {
-            return;
-        };
-        let (heap, start, end) = (freed.heap, freed.start, freed.end);
-        let (owner, taken_by) = (freed.owner, freed.taken_by);
-        let Some(h) = self.heaps.get_mut(&heap) else {
-            return;
-        };
-        h.region(start, end).push_use(note, access);
-        let Some(other) = taken_by else {
-            // As if it had been freed right after the submission.
-            h.used.cover(start, end);
-            let mut uses = Points::default();
-            uses.raise(work.0, work.1);
-            h.flying.join(start, end, &uses);
-            // The resource may have got the same memory again.
-            for slot in h.slots.overlapping_mut(start, end) {
-                slot.uses.join(&uses);
-            }
-            return;
-        };
-        if std::mem::replace(&mut freed.blamed, true) {
-            return;
-        }
-        let (queue, point) = work;
-        let resource = owner.id;
-        let new = if other.id == resource { "another " } else { "" };
-        let other = other.id;
-        let about = About::Range(heap, start, end);
-        self.broken(
-            Rule::ReuseAfterFence,
-            about,
-            &[work],
-            Some(resource),
-            || {
-                format!(
-                    "{queue} #{point} uses {resource} at {start:#x}..{end:#x} of {heap}, but this slot \
-                 was freed after the use was recorded, and {new}{other} has got the memory"
-                )
-            },
-        );
     }
 }

@@ -57,6 +57,8 @@ pub struct Design {
     pub zero_when_freed: bool,
     /// How many heaps make up one of the usual size.
     pub heaps_per_usual: u64,
+    /// Reports which slot a command list uses.
+    pub names_slots: bool,
     pub bug: Bug,
 }
 
@@ -66,6 +68,7 @@ pub const PLAIN: Design = Design {
     report_first: false,
     zero_when_freed: false,
     heaps_per_usual: 1,
+    names_slots: true,
     bug: Bug::None,
 };
 
@@ -446,6 +449,15 @@ impl Sample {
             s.lists.entry(key).or_default().uses.push((id, kind));
             if let Some(resource) = s.resources.get_mut(&id) {
                 resource.pending += 1;
+                if let Some(place) = resource.place.as_ref().filter(|_| self.design.names_slots) {
+                    self.harness.outcomes.report(Outcome::SlotUsed {
+                        resource: id,
+                        queue: key.0,
+                        list: key.1,
+                        heap: place.heap,
+                        offset: place.offset,
+                    });
+                }
             }
         }
     }
