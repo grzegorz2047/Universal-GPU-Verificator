@@ -1,0 +1,7 @@
+# Replay must never read the wall clock. The few places that may (live runs,
+# benchmarks, the `timing` part of a report) opt out explicitly.
+disallowed-methods = [
+    { path = "std::time::Instant::now", reason = "use ugv_core::Clock; the wall clock makes replay non-repeatable" },
+    { path = "std::time::SystemTime::now", reason = "use ugv_core::Clock; the wall clock makes replay non-repeatable" },
+    { path = "std::thread::sleep", reason = "use ugv_core::Clock::sleep_until" },
+]
