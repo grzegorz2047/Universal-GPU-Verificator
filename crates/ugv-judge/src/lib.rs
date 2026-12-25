@@ -1,184 +1,100 @@
 //! The rules.
+//!
+//! [`Judge`] is an [`Observer`]: it watches one run, keeps its own books of heaps,
+//! slots and queue positions, and compares. It knows nothing about the code under
+//! test except what the backend saw and what the code reported. [`WorkMeter`] and
+//! [`judge_work`] do the same for rule 5, which needs several runs.
+//!
+//! A rule that found nothing to check is [`Status::Skipped`], never passed. The
+//! same goes for rules whose data is missing from a recording ([`Contents`]).
+//!
+//! # How the rules are applied
+//!
+//! * **Rule 1** goes by what the code can know
+//!   ([`FenceObserved`](ugv_core::BackendOp::FenceObserved)), not by what the GPU
+//!   has finished. Broken by: placing a resource over memory that work still uses;
+//!   destroying a resource or a heap while a queue uses it; zeroing memory that
+//!   other work uses, or writing memory that is still being zeroed, without one
+//!   waiting for the other. A check is counted each time used memory gets a new
+//!   resource or is zeroed.
+//! * **Rule 2** counts every wrong read that the fake GPU reports, also in memory
+//!   that was never reused: a queue that does not wait for an upload on another
+//!   one reads the wrong contents either way. A check is counted for each read of
+//!   reused memory.
+//! * **Rule 3** measures from the death of a resource, or from the moment a fence
+//!   covers the last work that used its slot. Time that passes while a call into
+//!   the code is open does not count, because the harness cannot run maintenance
+//!   then. Work without a later fence is never held against the code.
+//! * **Rule 4** compares reports with operations when no call is open. Within a
+//!   call, a report may come before or after its operation, but the reports among
+//!   themselves have to be in order: a slot is freed before it is given out again.
+//! * **Rule 5** compares the 8th busiest step of runs with more and more waiting
+//!   resources, see [`WorkSample::sustained`].
+//!
+//! # What the judge does not see
+//!
+//! * Zeroing the memory of a living resource after waiting for its work: the
+//!   contents are lost, but no read returns old data.
+//! * Zeroing that runs into work which only changed the state of a resource that
+//!   had no contents yet.
+//! * Pieces of one placed resource. Code that puts a buffer over a whole heap and
+//!   hands out parts of it is accepted, but reuse of the parts cannot be judged,
+//!   and rule 3 waits for all work on the buffer.
+//! * A placed resource outside all reported slots. It could be a helper of the
+//!   code itself. If its slot is freed later, that is noticed.
+//! * Kinds of report that the code never makes. Without any heap report, heaps
+//!   are not compared, and the same goes for slots and deaths. Memory figures
+//!   that are always zero count as not reported.
+//! * [`ZeroingIssued`](ugv_trace::Outcome::ZeroingIssued) reports are not compared
+//!   with the copies. A copy that is missing shows up as a wrong read.
+//! * Which of several dead slots of one resource a revival means. All are taken
+//!   to be alive again.
+//! * A revival after the slot is gone, as long as the code does not use the old
+//!   handle.
+//! * Work in maintenance that grows by less than one entry per 128 waiting
+//!   resources, that comes back less often than about every 12th step, or that
+//!   starts only above some number of resources.
+//! * With [`JudgeConfig::may_free_in_flight`]: heaps destroyed too early.
 
-use std::fmt;
-use ugv_core::{Event, Nanos, Observer};
-use ugv_trace::ResourceId;
+mod points;
+mod ranges;
+mod state;
+mod trail;
+mod verdict;
+mod work;
 
-/// A rule that code under test must keep.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum Rule {
-    /// 1. A freed slot is not reused before every queue that used it has passed
-    ///    its fence.
-    ReuseAfterFence,
-    /// 2. No queue reads a reused slot before the zeroing or a full overwrite is
-    ///    complete and visible to that queue.
-    CleanBeforeRead,
-    /// 3. A resource that stays dead is reclaimed within a configured time.
-    ReclaimInTime,
-    /// 4. Units, heaps and handles add up at every step, and nothing is left at
-    ///    the end.
-    BooksBalance,
-    /// 5. Work per maintenance step does not grow with the number of waiting
-    ///    resources.
-    BoundedWork,
-}
+use state::State;
+use std::sync::{Mutex, MutexGuard, PoisonError};
+use ugv_core::{Event, Observer};
 
-impl Rule {
-    /// All rules in order.
-    pub const ALL: [Self; 5] = [
-        Self::ReuseAfterFence,
-        Self::CleanBeforeRead,
-        Self::ReclaimInTime,
-        Self::BooksBalance,
-        Self::BoundedWork,
-    ];
-
-    /// The number of the rule, from 1.
-    pub const fn number(self) -> u32 {
-        self as u32 + 1
-    }
-
-    /// The name used in reports.
-    pub const fn name(self) -> &'static str {
-        match self {
-            Self::ReuseAfterFence => "reuse-after-fence",
-            Self::CleanBeforeRead => "clean-before-read",
-            Self::ReclaimInTime => "reclaim-in-time",
-            Self::BooksBalance => "books-balance",
-            Self::BoundedWork => "bounded-work",
-        }
-    }
-}
-
-impl fmt::Display for Rule {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "rule {} ({})", self.number(), self.name())
-    }
-}
-
-/// A broken rule.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Violation {
-    /// The rule.
-    pub rule: Rule,
-    /// The sequence number of the input that was handled last.
-    pub seq: u64,
-    /// When it was noticed.
-    pub at_ns: Nanos,
-    /// The resource, if one is to blame.
-    pub resource: Option<ResourceId>,
-    /// What is wrong.
-    pub message: String,
-    /// The last events that have to do with it, oldest first.
-    pub recent: Vec<Event>,
-}
-
-/// What became of a rule in a run.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Status {
-    /// Checked this many times and never broken.
-    Passed {
-        /// Number of checks, at least 1.
-        checks: u64,
-    },
-    /// Broken this many times.
-    Broken {
-        /// Number of violations, including those not listed.
-        times: u64,
-    },
-    /// Never checked. Does not count as passed.
-    Skipped {
-        /// The reason.
-        why: &'static str,
-    },
-}
-
-/// The result of a run.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Verdict {
-    /// One entry for every rule, in order.
-    pub rules: Vec<(Rule, Status)>,
-    /// The violations, in the order in which they were found. A limited number
-    /// for each rule.
-    pub violations: Vec<Violation>,
-}
-
-/// Settings of a [`Judge`].
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct JudgeConfig {
-    /// A dead resource must be reclaimed this long after it died, or after the
-    /// GPU finished with it if that is later.
-    pub reclaim_within_ns: Nanos,
-}
-
-impl Default for JudgeConfig {
-    fn default() -> Self {
-        Self {
-            reclaim_within_ns: 2_000_000_000,
-        }
-    }
-}
+pub use verdict::{Contents, JudgeConfig, Rule, Status, Verdict, Violation};
+pub use work::{WAITING, WorkConfig, WorkMeter, WorkSample, judge_work, judge_work_with};
 
 /// Watches one run and applies rules 1 to 4.
-pub struct Judge;
+pub struct Judge {
+    state: Mutex<State>,
+}
 
 impl Judge {
     /// A judge for one run.
-    pub fn new(_config: JudgeConfig) -> Self {
-        todo!()
+    pub fn new(config: JudgeConfig) -> Self {
+        Self {
+            state: Mutex::new(State::new(config)),
+        }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// The verdict, once the run is over. Rule 5 is always skipped here.
     pub fn verdict(&self) -> Verdict {
-        todo!()
+        self.lock().verdict()
     }
 }
 
 impl Observer for Judge {
-    fn observe(&self, _event: &Event) {
-        todo!()
+    fn observe(&self, event: &Event) {
+        self.lock().observe(event);
     }
-}
-
-/// How many resources wait in the runs that check rule 5.
-pub const WAITING: [u64; 4] = [1_000, 4_000, 16_000, 32_000];
-
-/// What one run says about the work per maintenance step.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct WorkSample {
-    /// How many resources were waiting.
-    pub waiting: u64,
-    /// Maintenance steps counted.
-    pub steps: u64,
-    /// Entries examined in them, or `None` if the code did not report any.
-    pub examined: Option<u64>,
-    /// Changes that happened in the same time.
-    pub changes: u64,
-}
-
-/// Watches a run of [`ugv_trace::synth::waiting_plateau`] and measures the work
-/// of maintenance while the resources wait.
-pub struct WorkMeter;
-
-impl WorkMeter {
-    /// A meter for a run in which `waiting` resources wait.
-    pub fn new(_waiting: u64) -> Self {
-        todo!()
-    }
-
-    /// The measurement, once the run is over.
-    pub fn sample(&self) -> WorkSample {
-        todo!()
-    }
-}
-
-impl Observer for WorkMeter {
-    fn observe(&self, _event: &Event) {
-        todo!()
-    }
-}
-
-/// Applies rule 5 to one sample for every number in [`WAITING`].
-pub fn judge_work(_samples: &[WorkSample]) -> Verdict {
-    todo!()
 }

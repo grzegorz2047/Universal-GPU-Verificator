@@ -1,0 +1,246 @@
+//! What the judge says, and how it is set up.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+use ugv_core::{Event, Nanos};
+use ugv_trace::ResourceId;
+
+/// A rule that code under test must keep.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Rule {
+    /// 1. A freed slot is not reused before every queue that used it has passed
+    ///    its fence.
+    ReuseAfterFence,
+    /// 2. No queue reads a reused slot before the zeroing or a full overwrite is
+    ///    complete and visible to that queue.
+    CleanBeforeRead,
+    /// 3. A resource that stays dead is reclaimed within a configured time.
+    ReclaimInTime,
+    /// 4. Units, heaps and handles add up at every step, and nothing is left at
+    ///    the end.
+    BooksBalance,
+    /// 5. Work per maintenance step does not grow with the number of waiting
+    ///    resources.
+    BoundedWork,
+    /// A rule that a project adds, with its name.
+    Custom(&'static str),
+}
+
+impl Rule {
+    /// All built-in rules in order.
+    pub const ALL: [Self; 5] = [
+        Self::ReuseAfterFence,
+        Self::CleanBeforeRead,
+        Self::ReclaimInTime,
+        Self::BooksBalance,
+        Self::BoundedWork,
+    ];
+
+    /// The number of a built-in rule, from 1.
+    pub const fn number(self) -> Option<u32> {
+        match self {
+            Self::ReuseAfterFence => Some(1),
+            Self::CleanBeforeRead => Some(2),
+            Self::ReclaimInTime => Some(3),
+            Self::BooksBalance => Some(4),
+            Self::BoundedWork => Some(5),
+            Self::Custom(_) => None,
+        }
+    }
+
+    /// The name used in reports.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::ReuseAfterFence => "reuse-after-fence",
+            Self::CleanBeforeRead => "clean-before-read",
+            Self::ReclaimInTime => "reclaim-in-time",
+            Self::BooksBalance => "books-balance",
+            Self::BoundedWork => "bounded-work",
+            Self::Custom(name) => name,
+        }
+    }
+}
+
+impl fmt::Display for Rule {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.number() {
+            Some(number) => write!(f, "rule {number} ({})", self.name()),
+            None => write!(f, "rule {}", self.name()),
+        }
+    }
+}
+
+/// A broken rule.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Violation {
+    /// The rule.
+    pub rule: Rule,
+    /// The sequence number of the input that was handled last.
+    pub seq: u64,
+    /// When it was noticed.
+    pub at_ns: Nanos,
+    /// The resource, if one is to blame.
+    pub resource: Option<ResourceId>,
+    /// What is wrong.
+    pub message: String,
+    /// The last events that have to do with it, oldest first. Submissions list
+    /// only the uses that matter here, or the first few.
+    pub recent: Vec<Event>,
+}
+
+/// What became of a rule in a run.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Status {
+    /// Checked this many times and never broken.
+    Passed {
+        /// Number of checks, at least 1.
+        checks: u64,
+    },
+    /// Broken this many times.
+    Broken {
+        /// Number of violations, including those not listed.
+        times: u64,
+    },
+    /// Never checked. Does not count as passed.
+    Skipped {
+        /// The reason.
+        why: &'static str,
+    },
+}
+
+/// The result of a run.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Verdict {
+    /// One entry for every rule, in order.
+    pub rules: Vec<(Rule, Status)>,
+    /// The violations, in the order in which they were found. A limited number
+    /// for each rule.
+    pub violations: Vec<Violation>,
+}
+
+impl Verdict {
+    /// What became of `rule`, if the verdict says anything about it.
+    pub fn status(&self, rule: Rule) -> Option<&Status> {
+        let mut rules = self.rules.iter();
+        rules.find(|(r, _)| *r == rule).map(|(_, status)| status)
+    }
+}
+
+/// Which data the events of a run contain. A check whose data is missing is not
+/// made, and a rule without any check left is skipped.
+///
+/// A replay contains everything. A recording that is judged as it is may not.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Contents {
+    /// Every heap that is created or destroyed.
+    pub heaps: bool,
+    /// When resources die and come back.
+    pub lifetimes: bool,
+    /// When queues finish their work.
+    pub fences: bool,
+    /// Memory figures.
+    pub snapshots: bool,
+    /// A shutdown at the end, after which nothing may be left.
+    pub shutdown: bool,
+    /// Which queue waits for which, and what every read returned.
+    pub visibility: bool,
+}
+
+impl Contents {
+    /// Everything there is, as in a replay.
+    pub const ALL: Self = Self {
+        heaps: true,
+        lifetimes: true,
+        fences: true,
+        snapshots: true,
+        shutdown: true,
+        visibility: true,
+    };
+
+    /// Only allocations, frees and submissions.
+    pub const NONE: Self = Self {
+        heaps: false,
+        lifetimes: false,
+        fences: false,
+        snapshots: false,
+        shutdown: false,
+        visibility: false,
+    };
+}
+
+impl Default for Contents {
+    fn default() -> Self {
+        Self::ALL
+    }
+}
+
+/// Settings of a [`Judge`](crate::Judge).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct JudgeConfig {
+    /// A dead resource must be reclaimed this long after it died, or after the
+    /// GPU finished with it if that is later.
+    pub reclaim_within_ns: Nanos,
+    /// What the events contain.
+    pub contents: Contents,
+    /// A resource or a heap may be destroyed while the GPU still uses it. Then
+    /// only the reuse of its memory is judged. For recordings in which "freed"
+    /// means "given up", with the wait for the GPU still to come.
+    pub may_free_in_flight: bool,
+    /// Rules that are not applied.
+    pub off: BTreeSet<Rule>,
+    /// For every rule, this many violations are listed. All are counted.
+    pub list_at_most: usize,
+}
+
+impl Default for JudgeConfig {
+    fn default() -> Self {
+        Self {
+            reclaim_within_ns: 2_000_000_000,
+            contents: Contents::ALL,
+            may_free_in_flight: false,
+            off: BTreeSet::new(),
+            list_at_most: 10,
+        }
+    }
+}
+
+/// Collects checks and violations.
+#[derive(Default)]
+pub(crate) struct Findings {
+    checks: BTreeMap<Rule, u64>,
+    broken: BTreeMap<Rule, u64>,
+    listed: Vec<Violation>,
+}
+
+impl Findings {
+    pub fn check(&mut self, rule: Rule) {
+        *self.checks.entry(rule).or_default() += 1;
+    }
+
+    /// Counts a violation. True if it should be listed, too.
+    pub fn count(&mut self, rule: Rule, list_at_most: usize) -> bool {
+        let times = self.broken.entry(rule).or_default();
+        *times += 1;
+        *times <= list_at_most as u64
+    }
+
+    pub fn list(&mut self, violation: Violation) {
+        self.listed.push(violation);
+    }
+
+    pub fn listed(&self) -> &[Violation] {
+        &self.listed
+    }
+
+    /// The status of a rule that would be skipped because of `why` if there was
+    /// no check.
+    pub fn status(&self, rule: Rule, why: &'static str) -> Status {
+        if let Some(&times) = self.broken.get(&rule) {
+            return Status::Broken { times };
+        }
+        match self.checks.get(&rule) {
+            Some(&checks) => Status::Passed { checks },
+            None => Status::Skipped { why },
+        }
+    }
+}

@@ -1,0 +1,1206 @@
+//! The judge's own books, and rules 1 to 4 on top of them.
+
+use crate::points::{self, Points};
+use crate::ranges::{RangeMap, end_of};
+use crate::trail::{self, Trail};
+use crate::verdict::Findings;
+use crate::{JudgeConfig, Rule, Status, Verdict, Violation};
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+use ugv_core::{
+    Access, AccessKind, BackendError, BackendOp, Event, Nanos, Observed, PlacementId, QueuePoints,
+    Stage, StaleCause,
+};
+use ugv_trace::{HeapId, Outcome, QueueId, ResourceId, Snapshot};
+
+/// A position on a queue.
+type Work = (QueueId, u64);
+
+/// A resource at the backend.
+struct Placed {
+    heap: HeapId,
+    start: u64,
+    end: u64,
+    /// The last work on every queue that uses it.
+    uses: Points,
+    /// Work reads or writes it. State changes alone do not count.
+    contents: bool,
+    /// Something else used its memory before.
+    reused: bool,
+    /// The slot it lies in, by number.
+    slot: Option<u64>,
+    resource: Option<ResourceId>,
+    /// The last wrong read, to report each mistake once.
+    stale: Option<StaleCause>,
+    /// The last zeroing copy that ran into its writes, for the same reason.
+    race: Option<Work>,
+}
+
+/// Memory of a resource, as the code reported it.
+struct Slot {
+    /// Counts up, so that slots at the same place can be told apart.
+    number: u64,
+    resource: ResourceId,
+    bytes: u64,
+    dead: Option<Death>,
+    /// Work that uses it, other than that of resources still placed in it.
+    uses: Points,
+}
+
+struct Death {
+    /// Counts up. A deadline names the death it belongs to.
+    number: u64,
+    since: Nanos,
+    blamed: bool,
+}
+
+/// What happened at one place of a heap.
+#[derive(Default)]
+struct Region {
+    end: u64,
+    trail: Trail,
+}
+
+#[derive(Default)]
+struct Heap {
+    /// Nobody said that it was created, it was only used.
+    implicit: bool,
+    /// The size at the backend, if it exists there.
+    real: Option<u64>,
+    /// The size the code reported, if it exists there.
+    reported: Option<u64>,
+    placed: RangeMap<PlacementId>,
+    slots: RangeMap<Slot>,
+    /// Memory that has been used by a resource which is gone.
+    used: RangeMap<()>,
+    /// Resources that are gone while work still used them, if that is allowed.
+    flying: RangeMap<Points>,
+    /// The last zeroing copy of each range, while any may still run.
+    zeros: RangeMap<Work>,
+    /// The last zeroing copy on each queue.
+    zeroed: Points,
+    regions: BTreeMap<u64, Region>,
+    trail: Trail,
+}
+
+impl Heap {
+    fn implicit() -> Self {
+        Self {
+            implicit: true,
+            ..Self::default()
+        }
+    }
+
+    fn region(&mut self, start: u64, end: u64) -> &mut Trail {
+        let region = self.regions.entry(start).or_default();
+        region.end = end;
+        &mut region.trail
+    }
+
+    /// The resource whose slot shares memory with a range.
+    fn resource_at(&self, start: u64, end: u64) -> Option<ResourceId> {
+        let mut slots = self.slots.overlapping(start, end);
+        slots.next().map(|(_, _, slot)| slot.resource)
+    }
+
+    fn trails(&self, start: u64, end: u64) -> impl Iterator<Item = &Trail> {
+        let before = self.regions.range(..start).next_back();
+        let before = before.filter(|(_, r)| r.end > start);
+        let inside = self.regions.range(start..end.max(start)).take(16);
+        before.into_iter().chain(inside).map(|(_, r)| &r.trail)
+    }
+}
+
+#[derive(Default)]
+struct Queue {
+    trail: Trail,
+    /// When fences reached which position.
+    reached: Vec<(u64, Nanos)>,
+}
+
+impl Queue {
+    /// When a fence first told that `point` is finished.
+    fn finished_at(&self, point: u64) -> Option<Nanos> {
+        let i = self.reached.partition_point(|(p, _)| *p < point);
+        self.reached.get(i).map(|(_, at)| *at)
+    }
+}
+
+/// What a violation is about. Decides which events are shown with it.
+enum About {
+    /// The last events, whatever they were.
+    Everything,
+    Heap(HeapId),
+    Range(HeapId, u64, u64),
+}
+
+/// What the calls since the last look at the books changed.
+#[derive(Default)]
+struct Changed {
+    heaps: BTreeSet<HeapId>,
+    placements: BTreeSet<PlacementId>,
+    /// Slots that were freed: heap, range and number.
+    freed: Vec<(HeapId, u64, u64, u64)>,
+    /// Memory for which an overlap has been reported.
+    overlaps: Vec<(HeapId, u64, u64)>,
+}
+
+#[derive(Default)]
+pub(crate) struct State {
+    config: JudgeConfig,
+    findings: Findings,
+    /// Time and sequence number of the current event.
+    at: Nanos,
+    seq: u64,
+    /// Time without that spent inside calls, in which no maintenance can run.
+    now: Nanos,
+    in_calls: Nanos,
+    called_at: Nanos,
+    /// Number of open calls.
+    depth: u32,
+    latest: Trail,
+    queues: BTreeMap<QueueId, Queue>,
+    /// All work that the code can know to be finished.
+    known: Points,
+    heaps: BTreeMap<HeapId, Heap>,
+    placements: BTreeMap<PlacementId, Placed>,
+    /// Where the slots of a resource are.
+    slots_of: BTreeMap<ResourceId, Vec<(HeapId, u64)>>,
+    /// Number for the next slot or death.
+    next: u64,
+    /// Dead slots by the time and the death at which to look at them.
+    deadlines: BTreeMap<(Nanos, u64), (HeapId, u64)>,
+    changed: Changed,
+    /// Slots and heaps that were part of a mistake. Their end is no further one.
+    forgiven_slots: BTreeSet<(HeapId, u64, ResourceId)>,
+    forgiven_heaps: BTreeSet<HeapId>,
+    /// Which kinds of report the code makes at all.
+    reports_heaps: bool,
+    reports_slots: bool,
+    reports_deaths: bool,
+    reports_figures: bool,
+    /// The differences found in the last snapshot.
+    drift: [i128; 3],
+}
+
+fn list(work: &[Work]) -> String {
+    let work: Vec<String> = work.iter().map(|(q, p)| format!("{q} #{p}")).collect();
+    work.join(" and ")
+}
+
+fn ms(ns: Nanos) -> String {
+    format!("{}.{:03} ms", ns / 1_000_000, ns / 1_000 % 1_000)
+}
+
+/// True if work at `point` of `other` is certain to be over before work on
+/// `queue` that has `after` before it.
+fn ordered(known: &Points, queue: QueueId, after: &QueuePoints, (other, point): Work) -> bool {
+    other == queue || points::at(&after[..], other) >= point || known.get(other) >= point
+}
+
+impl State {
+    pub fn new(config: JudgeConfig) -> Self {
+        Self {
+            config,
+            ..Self::default()
+        }
+    }
+
+    pub fn observe(&mut self, event: &Event) {
+        self.at = event.at_ns;
+        self.seq = event.seq;
+        if self.depth == 0 {
+            self.now = self.now.max(self.at.saturating_sub(self.in_calls));
+            self.look_at_deadlines();
+        }
+        match &event.what {
+            Observed::Begin(_) => {
+                if self.depth == 0 {
+                    self.settle();
+                    self.called_at = self.at;
+                }
+                self.depth += 1;
+            }
+            Observed::End(stage) if self.depth > 0 => {
+                self.depth -= 1;
+                if self.depth == 0 {
+                    self.in_calls += self.at.saturating_sub(self.called_at);
+                    self.settle();
+                    if *stage == Stage::Finish && self.config.contents.shutdown {
+                        self.check_nothing_left();
+                    }
+                }
+            }
+            Observed::End(_) | Observed::Outcome(Outcome::StepDone { .. }) => {}
+            Observed::Op(op) => {
+                let note = trail::shorten(event);
+                self.latest.push(&note);
+                self.op(op, &note);
+            }
+            Observed::Outcome(outcome) => {
+                let note = trail::shorten(event);
+                self.latest.push(&note);
+                self.outcome(outcome, &note);
+            }
+        }
+    }
+
+    pub fn verdict(&self) -> Verdict {
+        let has = &self.config.contents;
+        let no_fences = "the recording does not say when queues finish";
+        let status = |rule| {
+            let missing = match rule {
+                _ if self.config.off.contains(&rule) => Some("switched off"),
+                Rule::ReuseAfterFence if !has.fences => Some(no_fences),
+                Rule::CleanBeforeRead if !has.visibility => {
+                    Some("the recording does not say which queue waits for which")
+                }
+                Rule::ReclaimInTime if !has.lifetimes => {
+                    Some("the recording does not say when resources die")
+                }
+                Rule::ReclaimInTime if !has.fences => Some(no_fences),
+                _ => None,
+            };
+            if let Some(why) = missing {
+                return (rule, Status::Skipped { why });
+            }
+            let unchecked = match rule {
+                Rule::ReuseAfterFence => "no memory was reused",
+                Rule::CleanBeforeRead => "no reused memory was read",
+                Rule::ReclaimInTime if self.reports_deaths => "no dead slot was reclaimed or due",
+                Rule::ReclaimInTime => "the code does not report dead resources",
+                Rule::BooksBalance => "the code reports neither heaps nor slots nor memory figures",
+                Rule::BoundedWork => "needs runs with many waiting resources",
+                Rule::Custom(_) => "not a built-in rule",
+            };
+            (rule, self.findings.status(rule, unchecked))
+        };
+        Verdict {
+            rules: Rule::ALL.into_iter().map(status).collect(),
+            violations: self.findings.listed().to_vec(),
+        }
+    }
+
+    /// True if `rule` is wanted and the events contain what it needs.
+    fn applies(&self, rule: Rule) -> bool {
+        let has = &self.config.contents;
+        let possible = match rule {
+            Rule::ReuseAfterFence => has.fences,
+            Rule::CleanBeforeRead => has.visibility,
+            Rule::ReclaimInTime => has.fences && has.lifetimes,
+            _ => true,
+        };
+        possible && !self.config.off.contains(&rule)
+    }
+
+    /// Reports a violation. `queues` are those involved.
+    fn broken(
+        &mut self,
+        rule: Rule,
+        about: About,
+        queues: &[Work],
+        resource: Option<ResourceId>,
+        message: impl FnOnce() -> String,
+    ) {
+        if !self.applies(rule) || !self.findings.count(rule, self.config.list_at_most) {
+            return;
+        }
+        let side = queues.iter().filter_map(|(q, _)| self.queues.get(q));
+        let side = side.map(|q| &q.trail);
+        let recent = match about {
+            About::Everything => trail::join([&self.latest], side),
+            About::Heap(heap) => trail::join(self.heaps.get(&heap).map(|h| &h.trail), side),
+            About::Range(heap, start, end) => {
+                let heap = self.heaps.get(&heap).into_iter();
+                trail::join(heap.flat_map(|h| h.trails(start, end)), side)
+            }
+        };
+        self.findings.list(Violation {
+            rule,
+            seq: self.seq,
+            at_ns: self.at,
+            resource,
+            message: message(),
+            recent,
+        });
+    }
+
+    fn check(&mut self, rule: Rule) {
+        self.findings.check(rule);
+    }
+
+    fn op(&mut self, op: &BackendOp, note: &Arc<Event>) {
+        match *op {
+            BackendOp::HeapCreated { heap, bytes } => {
+                let h = self.heaps.entry(heap).or_default();
+                h.implicit = false;
+                h.real = Some(bytes);
+                h.trail.push(note);
+                self.changed.heaps.insert(heap);
+            }
+            BackendOp::HeapDestroyed { heap, .. } => self.heap_destroyed(heap, note),
+            BackendOp::Placed {
+                placement,
+                heap,
+                offset,
+                bytes,
+            } => self.placed(placement, heap, offset, end_of(offset, bytes), note),
+            BackendOp::Unplaced { placement } => self.unplaced(placement, note),
+            BackendOp::Submitted {
+                queue,
+                point,
+                ref accesses,
+                ref after,
+            } => {
+                for access in accesses {
+                    self.used(queue, point, *access, after, note);
+                }
+            }
+            BackendOp::ZerosCopied {
+                queue,
+                point,
+                heap,
+                offset,
+                bytes,
+                ref after,
+            } => {
+                let range = (heap, offset, end_of(offset, bytes));
+                self.zeros_copied(queue, point, range, after, note);
+            }
+            BackendOp::StaleRead {
+                queue,
+                point,
+                placement,
+                offset,
+                cause,
+                ..
+            } => self.stale_read((queue, point), placement, offset, cause),
+            BackendOp::Signaled { queue, .. } | BackendOp::QueueWaited { queue, .. } => {
+                self.queues.entry(queue).or_default().trail.push(note);
+            }
+            BackendOp::FenceReached { queue, point, .. } => {
+                let q = self.queues.entry(queue).or_default();
+                q.trail.push(note);
+                if q.reached.last().is_none_or(|(last, _)| *last < point) {
+                    q.reached.push((point, self.now));
+                }
+            }
+            BackendOp::FenceObserved {
+                queue,
+                ref finished,
+                ..
+            } => {
+                self.queues.entry(queue).or_default().trail.push(note);
+                self.known.join_all(finished);
+            }
+            BackendOp::Failed { call, error, .. } => {
+                if matches!(error, BackendError::Invalid(_) | BackendError::NotSignaled) {
+                    self.broken(Rule::BooksBalance, About::Everything, &[], None, || {
+                        format!("the call {call:?} was refused: {error}")
+                    });
+                }
+            }
+        }
+    }
+
+    fn heap_destroyed(&mut self, heap: HeapId, note: &Arc<Event>) {
+        let Some(h) = self.heaps.get_mut(&heap) else {
+            return;
+        };
+        h.real = None;
+        h.implicit = false;
+        h.trail.push(note);
+        let running = h.zeroed.beyond(&self.known);
+        self.changed.heaps.insert(heap);
+        if !running.is_empty() && !self.config.may_free_in_flight {
+            self.broken(
+                Rule::ReuseAfterFence,
+                About::Heap(heap),
+                &running,
+                None,
+                || {
+                    format!(
+                        "{heap} was destroyed although the code cannot know that the zeroing at \
+                     {} is finished",
+                        list(&running)
+                    )
+                },
+            );
+        }
+    }
+
+    fn placed(&mut self, id: PlacementId, heap: HeapId, start: u64, end: u64, note: &Arc<Event>) {
+        let h = self.heaps.entry(heap).or_insert_with(Heap::implicit);
+        h.region(start, end).push(note);
+        let mut reused = h.used.overlapping(start, end).next().is_some();
+        let mut running = Points::default();
+        for (_, _, uses) in h.flying.evict(start, end) {
+            reused = true;
+            running.join(&uses);
+        }
+        let below = h.placed.evict(start, end);
+        for (s, e, old) in &below {
+            if let Some(old) = self.placements.get(old)
+                && !old.uses.is_empty()
+            {
+                reused = true;
+                running.join(&old.uses);
+                h.used.cover(*s, *e);
+            }
+        }
+        h.placed.insert(start, end, id);
+        let resource = h.resource_at(start, end);
+        self.placements.insert(
+            id,
+            Placed {
+                heap,
+                start,
+                end,
+                uses: Points::default(),
+                contents: false,
+                reused,
+                slot: None,
+                resource,
+                stale: None,
+                race: None,
+            },
+        );
+        self.changed.placements.insert(id);
+        if let Some((s, e, old)) = below.first() {
+            self.overlap((heap, start, end), resource, || {
+                format!("{id} was placed at {start:#x}..{end:#x} of {heap}, where {old} still is ({s:#x}..{e:#x})")
+            });
+        }
+        let running = running.beyond(&self.known);
+        if !running.is_empty() {
+            self.broken(
+                Rule::ReuseAfterFence,
+                About::Range(heap, start, end),
+                &running,
+                resource,
+                || {
+                    format!(
+                        "{id} was placed at {start:#x}..{end:#x} of {heap}, but the code cannot know \
+                     that the work at {}, which uses this memory, is finished",
+                        list(&running)
+                    )
+                },
+            );
+        } else if reused {
+            self.check(Rule::ReuseAfterFence);
+        }
+    }
+
+    /// Reports two things in one place, unless that was done in the same call.
+    fn overlap(
+        &mut self,
+        (heap, start, end): (HeapId, u64, u64),
+        resource: Option<ResourceId>,
+        message: impl FnOnce() -> String,
+    ) {
+        let known = |&(h, s, e): &(HeapId, u64, u64)| h == heap && s < end && start < e;
+        if !self.changed.overlaps.iter().any(known) {
+            let about = About::Range(heap, start, end);
+            self.broken(Rule::BooksBalance, about, &[], resource, message);
+        }
+        self.changed.overlaps.push((heap, start, end));
+    }
+
+    fn unplaced(&mut self, id: PlacementId, note: &Arc<Event>) {
+        let Some(p) = self.placements.remove(&id) else {
+            return;
+        };
+        let (heap, start, end) = (p.heap, p.start, p.end);
+        let running = p.uses.beyond(&self.known);
+        let Some(h) = self.heaps.get_mut(&heap) else {
+            return;
+        };
+        h.region(start, end).push(note);
+        if h.placed.get(start).is_some_and(|(_, found)| *found == id) {
+            h.placed.remove(start);
+        }
+        if !p.uses.is_empty() {
+            h.used.cover(start, end);
+            for slot in h.slots.overlapping_mut(start, end) {
+                slot.uses.join(&p.uses);
+            }
+        }
+        let resource = h.resource_at(start, end).or(p.resource);
+        if running.is_empty() {
+            return;
+        }
+        if self.config.may_free_in_flight {
+            h.flying.evict(start, end);
+            h.flying.insert(start, end, p.uses);
+            return;
+        }
+        self.broken(
+            Rule::ReuseAfterFence,
+            About::Range(heap, start, end),
+            &running,
+            resource,
+            || {
+                format!(
+                    "{id} at {start:#x}..{end:#x} of {heap} was destroyed although the code cannot know \
+                 that the work at {} is finished",
+                    list(&running)
+                )
+            },
+        );
+    }
+
+    /// A submission uses a resource.
+    fn used(
+        &mut self,
+        queue: QueueId,
+        point: u64,
+        access: Access,
+        after: &QueuePoints,
+        note: &Arc<Event>,
+    ) {
+        let id = access.placement;
+        let Some(p) = self.placements.get_mut(&id) else {
+            return;
+        };
+        let Some(h) = self.heaps.get_mut(&p.heap) else {
+            return;
+        };
+        let (heap, start, end) = (p.heap, p.start, p.end);
+        h.region(start, end).push_use(note, access);
+        p.uses.raise(queue, point);
+        p.contents |= access.kind != AccessKind::Touch;
+        match access.kind {
+            AccessKind::Touch => return,
+            AccessKind::Read => {
+                if p.reused {
+                    self.check(Rule::CleanBeforeRead);
+                }
+                return;
+            }
+            AccessKind::WritePart | AccessKind::WriteAll => {}
+        }
+        if h.zeros.is_empty() {
+            return;
+        }
+        if h.zeroed.beyond(&self.known).is_empty() {
+            h.zeros.clear();
+            return;
+        }
+        let running = {
+            let mut zeros = h.zeros.overlapping(start, end).map(|(_, _, work)| *work);
+            zeros.find(|w| !ordered(&self.known, queue, after, *w))
+        };
+        let Some(copy) = running else {
+            return;
+        };
+        if p.race.replace(copy) == Some(copy) {
+            return;
+        }
+        let resource = h.resource_at(start, end).or(p.resource);
+        let about = About::Range(heap, start, end);
+        let queues = [copy, (queue, point)];
+        self.broken(Rule::ReuseAfterFence, about, &queues, resource, || {
+            format!(
+                "{queue} #{point} writes {id} while the zeroing of its memory at {} may still \
+                 run and erase the new contents",
+                list(&[copy])
+            )
+        });
+    }
+
+    fn zeros_copied(
+        &mut self,
+        queue: QueueId,
+        point: u64,
+        (heap, start, end): (HeapId, u64, u64),
+        after: &QueuePoints,
+        note: &Arc<Event>,
+    ) {
+        let h = self.heaps.entry(heap).or_insert_with(Heap::implicit);
+        if h.zeroed.beyond(&self.known).is_empty() {
+            h.zeros.clear();
+        }
+        h.zeros.cut(start, end);
+        h.zeros.insert(start, end, (queue, point));
+        h.zeroed.raise(queue, point);
+        for slot in h.slots.overlapping_mut(start, end) {
+            slot.uses.raise(queue, point);
+        }
+        let mut places: Vec<(u64, u64)> = Vec::new();
+        let mut reused = h.used.overlapping(start, end).next().is_some();
+        let mut conflict: Option<(Vec<Work>, Option<ResourceId>)> = None;
+        let mut judge = |uses: &Points, resource| {
+            reused = true;
+            let running = uses.iter();
+            let running: Vec<_> = running
+                .filter(|w| !ordered(&self.known, queue, after, *w))
+                .collect();
+            if !running.is_empty() && conflict.is_none() {
+                conflict = Some((running, resource));
+            }
+        };
+        for (s, e, id) in h.placed.overlapping(start, end) {
+            if places.len() < 64 {
+                places.push((s, e));
+            }
+            // State changes before the first real use are part of the setup.
+            if let Some(p) = self.placements.get(id)
+                && p.contents
+            {
+                judge(&p.uses, p.resource);
+            }
+        }
+        for (_, _, uses) in h.flying.overlapping(start, end) {
+            judge(uses, None);
+        }
+        if places.is_empty() {
+            places.push((start, end));
+        }
+        for (s, e) in places {
+            h.region(s, e).push(note);
+        }
+        let Some((running, resource)) = conflict else {
+            if reused {
+                self.check(Rule::ReuseAfterFence);
+            }
+            return;
+        };
+        h.flying.evict(start, end);
+        let resource = resource.or_else(|| h.resource_at(start, end));
+        let about = About::Range(heap, start, end);
+        self.broken(Rule::ReuseAfterFence, about, &running, resource, || {
+            format!(
+                "{queue} #{point} zeroes {start:#x}..{end:#x} of {heap}, but does not wait for \
+                 the work at {}, which uses this memory",
+                list(&running)
+            )
+        });
+    }
+
+    fn stale_read(&mut self, reader: Work, id: PlacementId, offset: u64, cause: StaleCause) {
+        let mut resource = None;
+        let mut about = About::Everything;
+        if let Some(p) = self.placements.get_mut(&id) {
+            if p.stale.replace(cause) == Some(cause) {
+                return;
+            }
+            let h = self.heaps.get(&p.heap);
+            resource = h.and_then(|h| h.resource_at(p.start, p.end)).or(p.resource);
+            about = About::Range(p.heap, p.start, p.end);
+        }
+        let (queue, point) = reader;
+        let mut queues = vec![reader];
+        let why = match cause {
+            StaleCause::OldContents { written_by } => {
+                format!("still holds what {written_by} wrote")
+            }
+            StaleCause::NotVisible {
+                queue: writer,
+                point,
+            } => {
+                if writer != queue {
+                    queues.push((writer, point));
+                }
+                format!("is written by {writer} #{point}, for which {queue} does not wait")
+            }
+        };
+        self.broken(Rule::CleanBeforeRead, about, &queues, resource, || {
+            format!("{queue} #{point} reads {id}, but its memory at {offset:#x} {why}")
+        });
+    }
+
+    fn outcome(&mut self, outcome: &Outcome, note: &Arc<Event>) {
+        match *outcome {
+            Outcome::HeapCreated { heap, bytes } => {
+                let h = self.heaps.entry(heap).or_default();
+                h.implicit = false;
+                h.reported = Some(bytes);
+                h.trail.push(note);
+                self.heap_reported(heap);
+            }
+            Outcome::HeapDestroyed { heap, bytes } => {
+                let Some(h) = self.heaps.get_mut(&heap) else {
+                    if self.config.contents.heaps && !self.forgiven_heaps.remove(&heap) {
+                        let about = About::Everything;
+                        self.broken(Rule::BooksBalance, about, &[], None, || {
+                            format!("{heap} was reported destroyed, but does not exist")
+                        });
+                    }
+                    return;
+                };
+                h.trail.push(note);
+                let before = h.reported.take();
+                self.heap_reported(heap);
+                if let Some(before) = before.filter(|b| *b != bytes) {
+                    let about = About::Heap(heap);
+                    self.broken(Rule::BooksBalance, about, &[], None, || {
+                        format!(
+                            "{heap} was reported with {before} bytes, but destroyed with {bytes}"
+                        )
+                    });
+                }
+            }
+            Outcome::SlotAllocated {
+                resource,
+                heap,
+                offset,
+                bytes,
+            } => self.slot_allocated(resource, heap, offset, bytes, note),
+            Outcome::SlotFreed {
+                resource,
+                heap,
+                offset,
+                bytes,
+            } => self.slot_freed(resource, heap, offset, bytes, note),
+            Outcome::ResourceEnded { resource } => self.ended(resource, note),
+            Outcome::ResourceRevived { resource } => {
+                self.each_slot(resource, note, |_, slot, _, _| slot.dead = None);
+            }
+            Outcome::ZeroingIssued { .. } | Outcome::StepDone { .. } => {}
+            Outcome::Snapshot(ref figures) => {
+                if self.depth == 0 && self.config.contents.snapshots {
+                    self.settle();
+                    self.compare_figures(figures);
+                }
+            }
+        }
+    }
+
+    fn heap_reported(&mut self, heap: HeapId) {
+        self.changed.heaps.insert(heap);
+        if !self.reports_heaps {
+            // Now it is known that the earlier ones should have been reported.
+            self.reports_heaps = true;
+            self.changed.heaps.extend(self.heaps.keys());
+        }
+    }
+
+    fn slot_allocated(
+        &mut self,
+        resource: ResourceId,
+        heap: HeapId,
+        start: u64,
+        bytes: u64,
+        note: &Arc<Event>,
+    ) {
+        let end = end_of(start, bytes);
+        let missing = !self.heaps.contains_key(&heap);
+        let h = self.heaps.entry(heap).or_insert_with(Heap::implicit);
+        h.region(start, end).push(note);
+        let mut uses = Points::default();
+        for (_, _, (queue, point)) in h.zeros.overlapping(start, end) {
+            uses.raise(*queue, *point);
+        }
+        let inside = h.placed.overlapping(start, end).map(|(_, _, id)| *id);
+        self.changed.placements.extend(inside);
+        let below = h.slots.evict(start, end);
+        let number = self.next;
+        self.next += 1;
+        let slot = Slot {
+            number,
+            resource,
+            bytes,
+            dead: None,
+            uses,
+        };
+        h.slots.insert(start, end, slot);
+        let heap_bytes = h.real.or(h.reported);
+        for (s, _, old) in &below {
+            self.forgiven_slots.insert((heap, *s, old.resource));
+            self.forget(old.resource, heap, *s);
+        }
+        let list = self.slots_of.entry(resource).or_default();
+        list.push((heap, start));
+        if !self.reports_slots {
+            self.reports_slots = true;
+            self.changed.placements.extend(self.placements.keys());
+        }
+        if let Some((s, e, old)) = below.first() {
+            let old = old.resource;
+            self.overlap((heap, start, end), Some(resource), || {
+                format!(
+                    "{resource} got {start:#x}..{end:#x} of {heap}, which belongs to {old} \
+                     ({s:#x}..{e:#x})"
+                )
+            });
+            return;
+        }
+        let about = About::Range(heap, start, end);
+        if missing && self.config.contents.heaps {
+            self.broken(Rule::BooksBalance, about, &[], Some(resource), || {
+                format!("{resource} got a slot in {heap}, which does not exist")
+            });
+        } else if let Some(size) = heap_bytes.filter(|size| start.saturating_add(bytes) > *size) {
+            self.broken(Rule::BooksBalance, about, &[], Some(resource), || {
+                format!(
+                    "{resource} got {start:#x}..{end:#x} of {heap}, which has only {size:#x} bytes"
+                )
+            });
+        } else {
+            self.check(Rule::BooksBalance);
+        }
+    }
+
+    fn slot_freed(
+        &mut self,
+        resource: ResourceId,
+        heap: HeapId,
+        start: u64,
+        bytes: u64,
+        note: &Arc<Event>,
+    ) {
+        let end = end_of(start, bytes);
+        self.reports_slots = true;
+        let h = self.heaps.entry(heap).or_insert_with(Heap::implicit);
+        h.region(start, end).push(note);
+        let about = About::Range(heap, start, end);
+        let same = h.slots.get(start);
+        let same = same.is_some_and(|(_, slot)| slot.resource == resource);
+        if !same && self.forgiven_slots.remove(&(heap, start, resource)) {
+            return;
+        }
+        let Some((end, slot)) = h.slots.remove(start) else {
+            self.broken(Rule::BooksBalance, about, &[], Some(resource), || {
+                format!(
+                    "{resource} freed a slot at {start:#x} of {heap}, where none is allocated \
+                     (freed twice?)"
+                )
+            });
+            return;
+        };
+        self.forget(slot.resource, heap, start);
+        self.changed.freed.push((heap, start, end, slot.number));
+        if slot.dead.is_some_and(|d| !d.blamed) {
+            self.check(Rule::ReclaimInTime);
+        }
+        let (owner, reserved) = (slot.resource, slot.bytes);
+        if owner == resource && reserved == bytes {
+            self.check(Rule::BooksBalance);
+        } else {
+            self.broken(Rule::BooksBalance, about, &[], Some(resource), || {
+                format!(
+                    "{resource} freed {bytes} bytes at {start:#x} of {heap}, but {reserved} bytes \
+                     were allocated there for {owner}"
+                )
+            });
+        }
+    }
+
+    /// Removes a slot from the index by resource.
+    fn forget(&mut self, resource: ResourceId, heap: HeapId, start: u64) {
+        if let Some(places) = self.slots_of.get_mut(&resource) {
+            places.retain(|place| *place != (heap, start));
+            if places.is_empty() {
+                self.slots_of.remove(&resource);
+            }
+        }
+    }
+
+    /// Runs `change` for every slot of a resource.
+    fn each_slot(
+        &mut self,
+        resource: ResourceId,
+        note: &Arc<Event>,
+        mut change: impl FnMut(&mut Self, &mut Slot, HeapId, u64),
+    ) {
+        for (heap, start) in self.slots_of.get(&resource).cloned().unwrap_or_default() {
+            let Some(h) = self.heaps.get_mut(&heap) else {
+                continue;
+            };
+            let Some((end, mut slot)) = h.slots.remove(start) else {
+                continue;
+            };
+            h.region(start, end).push(note);
+            change(self, &mut slot, heap, start);
+            if let Some(h) = self.heaps.get_mut(&heap) {
+                h.slots.insert(start, end, slot);
+            }
+        }
+    }
+
+    fn ended(&mut self, resource: ResourceId, note: &Arc<Event>) {
+        self.reports_deaths = true;
+        let timed = self.applies(Rule::ReclaimInTime);
+        self.each_slot(resource, note, |state, slot, heap, start| {
+            if slot.dead.is_some() {
+                return;
+            }
+            let number = state.next;
+            state.next += 1;
+            let since = state.now;
+            let blamed = false;
+            slot.dead = Some(Death {
+                number,
+                since,
+                blamed,
+            });
+            if timed {
+                let due = since.saturating_add(state.config.reclaim_within_ns);
+                state.deadlines.insert((due, number), (heap, start));
+            }
+        });
+    }
+
+    /// Looks at the dead slots whose time may be up.
+    ///
+    /// Every slot is looked at once per time limit at most: the deadline is only
+    /// worked out when the earliest possible one has passed.
+    fn look_at_deadlines(&mut self) {
+        while let Some(entry) = self.deadlines.first_entry() {
+            let (due, number) = *entry.key();
+            if due >= self.now {
+                return;
+            }
+            let (heap, start) = entry.remove();
+            let Some(h) = self.heaps.get(&heap) else {
+                continue;
+            };
+            let Some((end, slot)) = h.slots.get(start) else {
+                continue;
+            };
+            let Some(death) = slot.dead.as_ref().filter(|d| d.number == number) else {
+                continue;
+            };
+            let mut uses = slot.uses.clone();
+            for (_, _, id) in h.placed.overlapping(start, end) {
+                if let Some(p) = self.placements.get(id) {
+                    uses.join(&p.uses);
+                }
+            }
+            // Without a fence that covers all its work, nobody can reclaim it.
+            let mut since = Some(death.since);
+            for (queue, point) in uses.iter() {
+                let finished = self.queues.get(&queue).and_then(|q| q.finished_at(point));
+                since = since.zip(finished).map(|(a, b)| a.max(b));
+            }
+            let limit = self.config.reclaim_within_ns;
+            let due = since.unwrap_or(self.now).saturating_add(limit);
+            if due >= self.now {
+                self.deadlines.insert((due, number), (heap, start));
+                continue;
+            }
+            let resource = slot.resource;
+            let waited = self.now - since.unwrap_or(self.now);
+            let queues: Vec<_> = uses.iter().collect();
+            if let Some(slot) = self
+                .heaps
+                .get_mut(&heap)
+                .and_then(|h| h.slots.get_mut(start))
+                && let Some(death) = &mut slot.dead
+            {
+                death.blamed = true;
+            }
+            let about = About::Range(heap, start, end);
+            self.broken(Rule::ReclaimInTime, about, &queues, Some(resource), || {
+                format!(
+                    "{resource} is dead and unused by the GPU for {}, but still has its slot at \
+                     {start:#x}..{end:#x} of {heap} (limit {})",
+                    ms(waited),
+                    ms(limit)
+                )
+            });
+        }
+    }
+
+    /// Compares what the code reported with what happened. Only when no call is
+    /// open, because the order of the two within a call is not fixed.
+    fn settle(&mut self) {
+        let changed = std::mem::take(&mut self.changed);
+        for id in &changed.placements {
+            self.settle_placement(*id);
+        }
+        for &(heap, start, end, number) in &changed.freed {
+            self.settle_freed(heap, start, end, number);
+        }
+        for heap in &changed.heaps {
+            self.settle_heap(*heap);
+        }
+    }
+
+    /// Finds the slot that a resource lies in.
+    fn settle_placement(&mut self, id: PlacementId) {
+        if !self.reports_slots {
+            return;
+        }
+        let Some(p) = self.placements.get_mut(&id) else {
+            return;
+        };
+        let Some(h) = self.heaps.get(&p.heap) else {
+            return;
+        };
+        if h.placed.get(p.start).is_none_or(|(_, found)| *found != id) {
+            return;
+        }
+        let Some((s, e, slot)) = h.slots.overlapping(p.start, p.end).next() else {
+            return;
+        };
+        // One resource over a whole heap may hold many slots, like a buffer that
+        // is handed out in pieces.
+        let whole = p.start == 0 && h.real.or(h.reported).is_none_or(|bytes| p.end >= bytes);
+        let fits = s <= p.start && p.end <= e;
+        if !fits && whole {
+            return;
+        }
+        p.slot = Some(slot.number);
+        p.resource = Some(slot.resource);
+        let resource = slot.resource;
+        let (heap, start, end) = (p.heap, p.start, p.end);
+        if !fits {
+            let about = About::Range(heap, start, end);
+            self.broken(Rule::BooksBalance, about, &[], Some(resource), || {
+                format!(
+                    "{id} takes {start:#x}..{end:#x} of {heap}, which is not inside the slot of \
+                     {resource} ({s:#x}..{e:#x})"
+                )
+            });
+        }
+    }
+
+    /// Checks that nothing is left in a slot that was freed.
+    fn settle_freed(&mut self, heap: HeapId, start: u64, end: u64, number: u64) {
+        let Some(h) = self.heaps.get(&heap) else {
+            return;
+        };
+        let left = h.placed.overlapping(start, end).find_map(|(s, e, id)| {
+            let slot = self.placements.get(id)?.slot;
+            let inside = start <= s && e <= end;
+            (slot == Some(number) || slot.is_none() && inside).then_some(*id)
+        });
+        let Some(id) = left else {
+            return;
+        };
+        let mut resource = None;
+        if let Some(p) = self.placements.get_mut(&id) {
+            p.slot = Some(number);
+            resource = p.resource;
+        }
+        let about = About::Range(heap, start, end);
+        self.broken(Rule::BooksBalance, about, &[], resource, || {
+            format!("the slot at {start:#x}..{end:#x} of {heap} was freed, but {id} is still there")
+        });
+    }
+
+    fn settle_heap(&mut self, heap: HeapId) {
+        let Some(h) = self.heaps.get_mut(&heap) else {
+            return;
+        };
+        if h.implicit {
+            return;
+        }
+        let (real, reported) = (h.real, h.reported);
+        let gone = real.is_none();
+        let slots = h.slots.len();
+        let first = h.slots.iter().next().map(|(_, _, slot)| slot.resource);
+        if self.reports_heaps && self.config.contents.heaps {
+            h.reported = real;
+            if real == reported {
+                self.check(Rule::BooksBalance);
+            } else {
+                self.forgiven_heaps.insert(heap);
+                let size = |bytes: Option<u64>| match bytes {
+                    Some(bytes) => format!("{bytes} bytes"),
+                    None => "no such heap".to_owned(),
+                };
+                let about = About::Heap(heap);
+                self.broken(Rule::BooksBalance, about, &[], None, || {
+                    format!(
+                        "{heap}: the code reported {}, the backend has {}",
+                        size(reported),
+                        size(real)
+                    )
+                });
+            }
+        }
+        if !gone {
+            return;
+        }
+        if slots > 0 {
+            let about = About::Heap(heap);
+            self.broken(Rule::BooksBalance, about, &[], first, || {
+                format!("{heap} was destroyed while {slots} slots were allocated in it")
+            });
+        }
+        if let Some(h) = self.heaps.remove(&heap) {
+            for (start, _, slot) in h.slots.iter() {
+                self.forgiven_slots.insert((heap, start, slot.resource));
+                self.forget(slot.resource, heap, start);
+            }
+            for (_, _, id) in h.placed.iter() {
+                self.placements.remove(id);
+            }
+        }
+    }
+
+    fn compare_figures(&mut self, figures: &Snapshot) {
+        let has = self.config.contents;
+        let said = [figures.heap_bytes, figures.dead_bytes, figures.free_bytes];
+        self.reports_figures |= said != [0; 3];
+        if !self.reports_figures {
+            return;
+        }
+        let mut heap_bytes = 0;
+        let mut slot_bytes = 0;
+        let mut dead_bytes = 0;
+        for h in self.heaps.values() {
+            heap_bytes += i128::from(h.real.or(h.reported).unwrap_or(0));
+            for (_, _, slot) in h.slots.iter() {
+                slot_bytes += i128::from(slot.bytes);
+                if slot.dead.is_some() {
+                    dead_bytes += i128::from(slot.bytes);
+                }
+            }
+        }
+        let heaps = has.heaps;
+        let deaths = self.reports_slots && self.reports_deaths && has.lifetimes;
+        let books = [
+            ("heap", heaps, heap_bytes),
+            ("dead", deaths, dead_bytes),
+            ("free", heaps && self.reports_slots, heap_bytes - slot_bytes),
+        ];
+        if !books.iter().any(|(_, possible, _)| *possible) {
+            return;
+        }
+        let mut drift = [0; 3];
+        let mut wrong = Vec::new();
+        for (i, (name, possible, own)) in books.into_iter().enumerate() {
+            if possible && i128::from(said[i]) != own {
+                drift[i] = i128::from(said[i]) - own;
+                wrong.push(format!("{} bytes {name} instead of {own}", said[i]));
+            }
+        }
+        let news = drift != self.drift;
+        self.drift = drift;
+        if wrong.is_empty() {
+            self.check(Rule::BooksBalance);
+        } else if news {
+            let about = About::Everything;
+            self.broken(Rule::BooksBalance, about, &[], None, || {
+                format!("the memory figures say {}", wrong.join(" and "))
+            });
+        }
+    }
+
+    /// After shutdown, everything has to be gone.
+    fn check_nothing_left(&mut self) {
+        let heaps = self.heaps.values().filter(|h| h.real.is_some()).count();
+        let placements = self.placements.len();
+        let mut slots = self.heaps.iter().flat_map(|(id, h)| {
+            let slots = h.slots.iter();
+            slots.map(|(start, end, slot)| (slot.resource, About::Range(*id, start, end)))
+        });
+        let first = slots.next();
+        let slots = slots.count() + usize::from(first.is_some());
+        if heaps + placements + slots == 0 {
+            return;
+        }
+        let left = self.heaps.iter().find(|(_, h)| h.real.is_some());
+        let left = left.map_or(About::Everything, |(id, _)| About::Heap(*id));
+        let (resource, about) = first.map_or((None, left), |(r, about)| (Some(r), about));
+        self.broken(Rule::BooksBalance, about, &[], resource, || {
+            format!(
+                "after shutdown, {heaps} heaps, {placements} placed resources and {slots} slots \
+                 are left"
+            )
+        });
+    }
+}
