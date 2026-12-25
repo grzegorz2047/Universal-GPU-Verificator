@@ -8,7 +8,11 @@ use ugv_trace::Recording;
 const SMALLEST: &str = r#"{"ugv":1,"contains":["allocations","submissions","fences","shutdown"]}"#;
 
 fn judge(head: &str, records: &[&str]) -> Verdict {
-    let text = format!("{head}\n{}\n{{\"type\":\"end\"}}\n", records.join("\n"));
+    judge_with_end(head, records, r#"{"type":"end"}"#)
+}
+
+fn judge_with_end(head: &str, records: &[&str], end: &str) -> Verdict {
+    let text = format!("{head}\n{}\n{end}\n", records.join("\n"));
     let recording = Recording::read(text.as_bytes()).expect("a valid recording");
     let judge = Arc::new(Judge::new(JudgeConfig::for_recording(&recording)));
     let observers: [Arc<dyn Observer>; 1] = [judge.clone()];
@@ -264,9 +268,6 @@ fn a_pinned_resource_that_stays_counts_as_a_check_of_rule_1() {
 
 #[test]
 fn rule_3_waits_for_the_end_of_the_pin() {
-    let at = |ms: u64, record: &str| {
-        record.replace(r#"{"type""#, &format!(r#"{{"t":{},"type""#, ms * 1_000_000))
-    };
     for (freed, times) in [(6_900, 0), (7_100, 1)] {
         let (unpin, free) = (at(5_000, UNPIN), at(freed, FREE_A));
         let verdict = judge(
@@ -326,4 +327,193 @@ fn a_loss_that_nothing_explains_is_counted_at_the_end() {
     assert_eq!(broken(&verdict), [(Rule::ReuseAfterFence, 20)]);
     let resources = verdict.violations.iter().map(|v| v.resource.map(|r| r.0));
     assert!(resources.eq((10..20).map(Some)));
+}
+
+/// The same record at a time in milliseconds.
+fn at(ms: u64, record: &str) -> String {
+    let time = format!(r#"{{"t":{},"type""#, ms * 1_000_000);
+    record.replace(r#"{"type""#, &time)
+}
+
+// Uses that are recorded before the submission
+
+const THROWN_AWAY: &str = r#"{"type":"discarded","queue":0}"#;
+
+/// How often rule 1 is broken. No other rule may be.
+#[track_caller]
+fn reuse(records: &[&str]) -> u64 {
+    let verdict = judge(&LIFE.replace(r#","shutdown""#, ""), records);
+    let broken = broken(&verdict);
+    assert!(
+        broken.iter().all(|(r, _)| *r == Rule::ReuseAfterFence),
+        "{:#?}",
+        verdict.violations
+    );
+    broken.first().map_or(0, |(_, times)| *times)
+}
+
+#[test]
+fn a_use_counts_from_when_it_is_recorded_not_from_the_submission() {
+    assert_eq!(reuse(&[A, USED, FREE_A, WORK, B, DONE]), 1);
+    assert_eq!(reuse(&[A, USED, FREE_A, B, WORK, DONE]), 1);
+    assert_eq!(reuse(&[A, USED, FREE_A, WORK, DONE, B]), 0);
+    // The use was recorded before there was any memory.
+    assert_eq!(reuse(&[USED, A, FREE_A, WORK, B, DONE]), 1);
+    assert_eq!(reuse(&[USED, A, FREE_A, B, WORK, DONE]), 1);
+}
+
+#[test]
+fn memory_that_was_given_away_before_the_submission_is_reported_with_both_resources() {
+    let life = LIFE.replace(r#","shutdown""#, "");
+    let verdict = judge(&life, &[A, USED, USED, FREE_A, B, WORK, DONE, NEXT]);
+    assert_eq!(broken(&verdict), [(Rule::ReuseAfterFence, 1)]);
+    let violation = &verdict.violations[0];
+    assert_eq!(violation.resource.map(|r| r.0), Some(1));
+    let message = &violation.message;
+    assert!(message.contains("r2 has got the memory"), "{message}");
+}
+
+#[test]
+fn a_use_that_is_never_submitted_means_nothing() {
+    assert_eq!(reuse(&[A, USED, FREE_A, B]), 0);
+    assert_eq!(reuse(&[A, USED, FREE_A, B, THROWN_AWAY, WORK]), 0);
+    assert_eq!(reuse(&[A, USED, THROWN_AWAY, FREE_A, WORK, B]), 0);
+    // What is recorded after that counts again.
+    assert_eq!(reuse(&[A, USED, THROWN_AWAY, USED, FREE_A, WORK, B]), 1);
+    // Another queue has nothing to do with it.
+    let other = THROWN_AWAY.replace(r#""queue":0"#, r#""queue":1"#);
+    assert_eq!(reuse(&[A, USED, &other, FREE_A, WORK, B]), 1);
+}
+
+#[test]
+fn a_use_on_two_queues_waits_for_both() {
+    let on_1 = |record: &str| record.replace(r#""queue":0"#, r#""queue":1"#);
+    let (used, work, done) = (on_1(USED), on_1(WORK), on_1(DONE));
+    let records = [A, USED, &used, FREE_A, WORK, DONE, B, &work, &done];
+    assert_eq!(reuse(&records), 1);
+    let records = [A, USED, &used, FREE_A, WORK, DONE, &work, &done, B];
+    assert_eq!(reuse(&records), 0);
+}
+
+#[test]
+fn a_recorded_use_stays_with_the_old_slot_when_the_resource_moves() {
+    assert_eq!(reuse(&[A, USED, MOVED, FREE_A, WORK, B]), 1);
+    assert_eq!(reuse(&[A, USED, FREE_A, MOVED, WORK, B]), 1);
+    assert_eq!(reuse(&[A, MOVED, USED, FREE_A, WORK, B]), 0);
+}
+
+#[test]
+fn a_use_that_the_code_had_not_heard_of_belongs_to_the_next_slot() {
+    for given_up in [DEAD, COVER, GIVE_UP] {
+        assert_eq!(reuse(&[A, given_up, USED, FREE_A, MOVED, WORK, B]), 0);
+        // It has revived the resource, so it knew.
+        let revived = [A, given_up, USED, ALIVE, FREE_A, MOVED, WORK, B];
+        assert_eq!(reuse(&revived), 1);
+        // Without another slot, the work can only mean the old one.
+        assert_eq!(reuse(&[A, given_up, USED, FREE_A, WORK, B]), 1);
+    }
+    let back = [A, COVER, UNCOVER, USED, FREE_A, MOVED, WORK, B];
+    assert_eq!(reuse(&back), 1);
+}
+
+#[test]
+fn the_same_memory_for_the_same_resource_is_still_in_use_by_the_recorded_work() {
+    assert_eq!(reuse(&[A, USED, FREE_A, A, WORK, DONE, FREE_A, B]), 0);
+    assert_eq!(reuse(&[A, USED, FREE_A, A, WORK, FREE_A, B]), 1);
+}
+
+#[test]
+fn a_use_of_a_new_resource_with_an_old_id_waits_for_its_own_slot() {
+    let new = r#"{"type":"resource-created","id":1,"desc":{"bytes":65536}}"#;
+    assert_eq!(reuse(&[new, A, GIVE_UP, new, USED, FREE_A, B, WORK]), 0);
+    assert_eq!(reuse(&[A, new, USED, FREE_A, B, WORK]), 1);
+}
+
+#[test]
+fn rule_3_does_not_count_the_time_in_which_recorded_work_still_uses_the_resource() {
+    let judged = |records: &[&str]| broken(&judge(&LIFE.replace(r#","shutdown""#, ""), records));
+    let late = [(Rule::ReclaimInTime, 1)];
+    let maintenance = r#"{"type":"maintenance"}"#;
+    let (three, four, six) = (at(3_000, WORK), at(4_000, FREE_A), at(6_100, FREE_A));
+    let done = at(
+        3_000,
+        r#"{"type":"fence-completed","queue":0,"submission":1,"delay_ns":1}"#,
+    );
+    assert_eq!(judged(&[A, USED, DEAD, &three, &done, &four]), []);
+    assert_eq!(judged(&[A, USED, DEAD, &three, &done, &six]), late);
+    // At the end of a recording.
+    let end = at(9_000, maintenance);
+    assert_eq!(judged(&[A, USED, DEAD, &end]), []);
+    // Thrown away after three seconds.
+    let away = at(3_000, THROWN_AWAY);
+    assert_eq!(judged(&[A, USED, DEAD, &away, &four]), []);
+    assert_eq!(judged(&[A, USED, DEAD, &away, &six]), late);
+    // Without the uses, nobody knows what the work needs.
+    let head = LIFE.replace(r#""uses","#, "").replace(r#","shutdown""#, "");
+    assert_eq!(broken(&judge(&head, &[A, USED, DEAD, &end])), late);
+}
+
+// Recordings that are not whole
+
+#[test]
+fn what_is_left_when_a_recording_is_cut_off_is_no_leak() {
+    let leak = [(Rule::BooksBalance, 1)];
+    let ends = [
+        (r#"{"type":"end"}"#, true),
+        (r#"{"type":"end","records":1,"dropped":0}"#, true),
+        ("", false),
+        (r#"{"type":"end","records":1,"dropped":1}"#, false),
+    ];
+    for (end, whole) in ends {
+        let verdict = judge_with_end(SMALLEST, &[A], end);
+        assert_eq!(broken(&verdict), leak[..usize::from(whole)], "{end}");
+        let verdict = judge_with_end(SMALLEST, &[WORK], end);
+        let cut_off = why(&verdict, Rule::BooksBalance).contains("cut off");
+        assert_eq!(cut_off, !whole, "{end}");
+    }
+}
+
+// Only what `contains` lists
+
+#[test]
+fn heaps_that_are_not_listed_are_not_judged() {
+    let small = r#"{"type":"heap-created","heap":0,"bytes":4096}"#;
+    let gone = r#"{"type":"heap-destroyed","heap":0,"bytes":8192}"#;
+    let records: [&[&str]; 5] = [
+        &[small, A, FREE_A],
+        &[gone],
+        &[small, gone],
+        &[HEAP, A, NO_HEAP, FREE_A],
+        &[HEAP, A, FREE_A],
+    ];
+    for records in records {
+        assert_eq!(broken(&judge(SMALLEST, records)), [], "{records:?}");
+    }
+}
+
+#[test]
+fn slots_that_are_not_listed_are_not_judged() {
+    let head = r#"{"ugv":1,"contains":["heaps","submissions","fences","shutdown"]}"#;
+    let records: [&[&str]; 6] = [
+        &[HEAP, A, NO_HEAP],
+        &[HEAP, A, B, NO_HEAP],
+        &[HEAP, FREE_A, NO_HEAP],
+        &[HEAP, A, FREE_B, NO_HEAP],
+        &[A, HEAP, NO_HEAP],
+        &[HEAP, NO_HEAP, A],
+    ];
+    for records in records {
+        let verdict = judge(head, records);
+        assert_eq!(broken(&verdict), [], "{records:?}");
+        assert_eq!(passed(&verdict), [Rule::BooksBalance]);
+    }
+    // What is listed still counts.
+    assert_eq!(broken(&judge(head, &[HEAP, A])), [(Rule::BooksBalance, 1)]);
+}
+
+#[test]
+fn sharing_memory_is_said_to_be_unsupported() {
+    let verdict = judge(SMALLEST, &[A, B, FREE_A, FREE_B]);
+    let message = &verdict.violations[0].message;
+    assert!(message.contains("not supported yet"), "{message}");
 }

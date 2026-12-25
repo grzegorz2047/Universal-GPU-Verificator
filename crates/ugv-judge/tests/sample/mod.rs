@@ -424,6 +424,7 @@ impl Sample {
     }
 
     fn record(&self, id: ResourceId, q: QueueId, kind: AccessKind) {
+        self.harness.points.hit("use");
         let mut s = self.lock();
         if self.ensure(&mut s, id) {
             s.queues[q.0 as usize].pending.push((id, kind));

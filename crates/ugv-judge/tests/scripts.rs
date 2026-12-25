@@ -8,7 +8,7 @@ use ugv_core::{
 use ugv_judge::{Judge, JudgeConfig, Rule, Status, Verdict};
 use ugv_trace::{
     Content, HeapId, Input, Kind, Memory, Offset, Outcome, PoolId, QueueId, ResourceDesc,
-    ResourceId, Snapshot, UseKind,
+    ResourceId, Snapshot, SubmissionId, UseKind,
 };
 
 const MS: u64 = 1_000_000;
@@ -1414,4 +1414,353 @@ fn a_pin_of_a_new_resource_does_not_hide_what_is_left_of_the_old_one() {
         s.idle(40);
         assert_eq!(s.times(Rule::ReclaimInTime), 1, "{unpin}");
     }
+}
+
+#[test]
+fn memory_figures_are_compared_only_with_what_is_listed() {
+    use Content::{Allocations, Heaps, Lifetimes, Snapshots};
+    let times = |contents: &[Content]| {
+        let s = Script::with(JudgeConfig {
+            contents: contents.iter().copied().collect(),
+            ..JudgeConfig::default()
+        });
+        s.call(|s| {
+            s.op(BackendOp::HeapCreated {
+                pool: PoolId(0),
+                heap: HEAP,
+                bytes: 8192,
+            });
+            s.report(Outcome::HeapCreated {
+                pool: PoolId(0),
+                heap: HEAP,
+                bytes: 8192,
+            });
+            s.slot(1, 0, 4096);
+            s.ended(1);
+        });
+        s.figures(8192, 1, 1);
+        s.times(Rule::BooksBalance)
+    };
+    assert_eq!(times(&[Snapshots, Heaps]), 0);
+    assert_eq!(times(&[Snapshots, Heaps, Lifetimes]), 0);
+    assert_eq!(times(&[Snapshots, Allocations]), 0);
+    assert_eq!(times(&[Snapshots, Heaps, Allocations]), 1);
+    assert_eq!(times(&[Snapshots, Allocations, Lifetimes]), 1);
+}
+
+// Rule 1, uses that are recorded but not submitted
+
+fn submitted(queue: QueueId) -> Input {
+    let submission = SubmissionId(9);
+    Input::Submitted { queue, submission }
+}
+
+/// Resource 1 is in use, and more work with it has been recorded for queue 0.
+fn one_recorded() -> Script {
+    let s = one_in_use();
+    s.told(viewed(1), |_| {});
+    s
+}
+
+/// The code submits something else.
+fn submit_other(s: &Script) {
+    s.place(9, 1 << 19, 4096);
+    s.submit(Q0, 2, 9, AccessKind::WriteAll, [0, 0]);
+}
+
+#[test]
+fn freeing_what_recorded_work_uses_is_reported_once_it_is_submitted() {
+    let s = one_recorded();
+    s.wait(3);
+    s.stage(Stage::Maintain, free_one);
+    s.clean();
+    s.wait(3);
+    s.told(submitted(Q0), submit_other);
+    assert_eq!(s.times(Rule::ReuseAfterFence), 1);
+    let violation = &s.verdict().violations[0];
+    assert_eq!(violation.resource, Some(ResourceId(1)));
+    assert_eq!(violation.at_ns, 3 * MS);
+    assert!(violation.message.contains("recorded for q0"));
+    // The next submission has nothing to do with it.
+    s.told(submitted(Q0), |s| {
+        s.submit(Q0, 3, 9, AccessKind::Read, [0, 0]);
+    });
+    assert_eq!(s.times(Rule::ReuseAfterFence), 1);
+}
+
+#[test]
+fn a_switch_during_the_submission_may_not_free_it_either() {
+    let s = one_recorded();
+    s.told(submitted(Q0), |s| {
+        s.stage(Stage::Maintain, free_one);
+        submit_other(s);
+    });
+    assert_eq!(s.times(Rule::ReuseAfterFence), 1);
+    // Inputs in the middle of a maintenance step.
+    let s = one_in_use();
+    s.stage(Stage::Maintain, |s| {
+        s.told(viewed(1), |_| {});
+        free_one(s);
+        s.told(submitted(Q0), submit_other);
+    });
+    assert_eq!(s.times(Rule::ReuseAfterFence), 1);
+}
+
+#[test]
+fn a_submission_that_is_refused_because_of_the_free_counts() {
+    let s = one_recorded();
+    s.stage(Stage::Maintain, free_one);
+    s.told(submitted(Q0), |s| {
+        s.op(BackendOp::Failed {
+            call: Call::Submit,
+            error: BackendError::Invalid,
+            why: "",
+            pool: None,
+            bytes: 0,
+        });
+    });
+    assert_eq!(s.times(Rule::ReuseAfterFence), 1);
+}
+
+#[test]
+fn a_recorded_use_is_over_without_a_submission() {
+    let ends: [fn(&Script); 4] = [
+        |s| s.told(Input::Discarded { queue: Q0 }, |_| {}),
+        // The submission failed, and the code gave up.
+        |s| {
+            s.told(submitted(Q0), |s| {
+                s.op(BackendOp::Failed {
+                    call: Call::Submit,
+                    error: BackendError::Failed,
+                    why: "",
+                    pool: None,
+                    bytes: 0,
+                });
+            });
+        },
+        // It was in the submission.
+        |s| {
+            s.told(submitted(Q0), |s| {
+                s.submit(Q0, 2, 1, AccessKind::Read, [0, 0]);
+                s.known(Q0, [2, 0]);
+            });
+        },
+        // The code left it out and kept the memory until then.
+        |s| s.told(submitted(Q0), submit_other),
+    ];
+    for (i, end) in ends.into_iter().enumerate() {
+        let s = one_recorded();
+        end(&s);
+        s.stage(Stage::Maintain, free_one);
+        s.told(submitted(Q0), |s| {
+            s.submit(Q0, 3, 9, AccessKind::Read, [0, 0]);
+        });
+        assert_eq!(s.verdict().violations, [], "{i}");
+        // Also if it had been freed before that. Only the third one is refused then.
+        if i < 2 {
+            let s = one_recorded();
+            s.stage(Stage::Maintain, free_one);
+            end(&s);
+            s.told(submitted(Q0), submit_other);
+            assert_eq!(s.verdict().violations, [], "{i}");
+        }
+    }
+}
+
+#[test]
+fn work_on_another_queue_does_not_end_a_recorded_use() {
+    let s = one_recorded();
+    s.told(submitted(Q1), |s| {
+        s.submit(Q1, 1, 1, AccessKind::Read, [0, 0]);
+        s.known(Q1, [1, 1]);
+    });
+    s.stage(Stage::Maintain, free_one);
+    s.told(submitted(Q0), submit_other);
+    assert_eq!(s.times(Rule::ReuseAfterFence), 1);
+}
+
+#[test]
+fn a_resource_may_move_between_the_use_and_the_submission() {
+    let s = one_recorded();
+    s.stage(Stage::Maintain, |s| {
+        s.slot(1, 8192, 4096);
+        s.place(2, 8192, 4096);
+        free_one(s);
+    });
+    s.told(submitted(Q0), |s| {
+        s.submit(Q0, 2, 2, AccessKind::Read, [0, 0]);
+    });
+    s.clean();
+}
+
+#[test]
+fn shutdown_ends_recorded_uses() {
+    let s = one_recorded();
+    s.stage(Stage::Finish, |s| {
+        free_one(s);
+        // An input that was still on its way.
+        s.told(submitted(Q0), submit_other);
+    });
+    assert_eq!(s.times(Rule::ReuseAfterFence), 0);
+}
+
+#[test]
+fn a_use_without_memory_or_with_a_failed_call_is_not_held_against_the_code() {
+    // No memory until the submission.
+    let s = Script::new();
+    s.told(viewed(1), |_| {});
+    s.told(submitted(Q0), submit_other);
+    s.clean();
+    // The slot goes before the code has heard of the use.
+    let s = one_in_use();
+    s.told(viewed(1), |s| s.stage(Stage::Maintain, free_one));
+    s.told(submitted(Q0), submit_other);
+    s.clean();
+    // A call failed, so the code left the use out.
+    let s = one_in_use();
+    s.told(viewed(1), |s| {
+        s.op(BackendOp::Failed {
+            call: Call::CopyZeros,
+            error: BackendError::Failed,
+            why: "",
+            pool: None,
+            bytes: 0,
+        });
+    });
+    s.stage(Stage::Maintain, free_one);
+    s.told(submitted(Q0), submit_other);
+    s.clean();
+}
+
+#[test]
+fn a_recorded_use_and_an_open_fence_are_one_violation() {
+    let s = Script::new();
+    s.told(viewed(1), |s| {
+        s.slot(1, 0, 4096);
+        s.place(1, 0, 4096);
+        s.submit(Q0, 1, 1, AccessKind::WriteAll, [0, 0]);
+    });
+    s.stage(Stage::Maintain, free_one);
+    s.told(submitted(Q0), submit_other);
+    assert_eq!(s.times(Rule::ReuseAfterFence), 1);
+}
+
+#[test]
+fn rule_3_waits_for_the_submission_of_recorded_work() {
+    for discarded in [false, true] {
+        let s = one_recorded();
+        s.told(released(1), |s| s.ended(1));
+        s.idle(500);
+        s.clean();
+        if discarded {
+            s.told(Input::Discarded { queue: Q0 }, |_| {});
+        } else {
+            s.told(submitted(Q0), |s| {
+                s.submit(Q0, 2, 1, AccessKind::Read, [0, 0]);
+                s.reached(Q0, 2);
+            });
+        }
+        s.idle(90);
+        s.clean();
+        s.idle(120);
+        assert_eq!(s.times(Rule::ReclaimInTime), 1, "{discarded}");
+    }
+}
+
+// Rule 1, writes that do not wait for reads
+
+fn unordered(s: &Script, writer: (QueueId, u64), reader: (QueueId, u64)) {
+    s.op(BackendOp::UnorderedWrite {
+        queue: writer.0,
+        point: writer.1,
+        placement: PlacementId(1),
+        reader: reader.0,
+        read_at: reader.1,
+    });
+}
+
+/// Resource 1 is written on queue 0 and then read on queue 1.
+fn read_elsewhere() -> Script {
+    let s = Script::new();
+    s.call(|s| {
+        s.slot(1, 0, 4096);
+        s.place(1, 0, 4096);
+        s.submit(Q0, 1, 1, AccessKind::WriteAll, [0, 0]);
+        s.submit(Q1, 1, 1, AccessKind::Read, [1, 0]);
+    });
+    s
+}
+
+#[test]
+fn a_write_that_does_not_wait_for_a_read_is_reported_once_for_each_read() {
+    let s = read_elsewhere();
+    s.call(|s| {
+        for point in [2, 3] {
+            s.submit(Q0, point, 1, AccessKind::WriteAll, [0, 0]);
+            unordered(s, (Q0, point), (Q1, 1));
+        }
+    });
+    assert_eq!(s.times(Rule::ReuseAfterFence), 1);
+    let violation = &s.verdict().violations[0];
+    assert_eq!(violation.resource, Some(ResourceId(1)));
+    let message = &violation.message;
+    for part in [
+        "q0 #2 writes r1",
+        "q1 #1 may still read",
+        "q0 has to wait for the fence of q1",
+    ] {
+        assert!(message.contains(part), "{message}");
+    }
+    s.call(|s| {
+        s.submit(Q1, 2, 1, AccessKind::Read, [3, 0]);
+        s.submit(Q0, 4, 1, AccessKind::WriteAll, [0, 0]);
+        unordered(s, (Q0, 4), (Q1, 2));
+    });
+    assert_eq!(s.times(Rule::ReuseAfterFence), 2);
+}
+
+#[test]
+fn two_late_readers_are_two_violations_and_not_more() {
+    let s = read_elsewhere();
+    let q2 = QueueId(2);
+    s.call(|s| {
+        s.submit(q2, 1, 1, AccessKind::Read, [1, 0]);
+        for point in [2, 3] {
+            s.submit(Q0, point, 1, AccessKind::WriteAll, [0, 0]);
+            unordered(s, (Q0, point), (Q1, 1));
+            unordered(s, (Q0, point), (q2, 1));
+        }
+    });
+    assert_eq!(s.times(Rule::ReuseAfterFence), 2);
+}
+
+#[test]
+fn a_write_after_a_read_that_the_code_knows_to_be_over_is_fine() {
+    let s = read_elsewhere();
+    s.call(|s| {
+        s.reached(Q1, 1);
+        s.known(Q1, [1, 1]);
+        s.submit(Q0, 2, 1, AccessKind::WriteAll, [0, 0]);
+        unordered(s, (Q0, 2), (Q1, 1));
+    });
+    s.clean();
+}
+
+#[test]
+fn a_write_after_a_read_on_another_queue_is_a_check() {
+    let checks = |s: &Script| match s.verdict().status(Rule::ReuseAfterFence) {
+        Some(Status::Passed { checks }) => *checks,
+        _ => 0,
+    };
+    let s = read_elsewhere();
+    assert_eq!(checks(&s), 0);
+    s.call(|s| s.submit(Q0, 2, 1, AccessKind::WritePart, [0, 1]));
+    assert_eq!(checks(&s), 1);
+    // No read since then, and then one on the same queue.
+    s.call(|s| {
+        s.submit(Q0, 3, 1, AccessKind::WriteAll, [0, 1]);
+        s.submit(Q0, 4, 1, AccessKind::Read, [0, 1]);
+        s.submit(Q0, 5, 1, AccessKind::WriteAll, [0, 1]);
+    });
+    assert_eq!(checks(&s), 1);
 }

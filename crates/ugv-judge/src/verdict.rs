@@ -10,7 +10,7 @@ use ugv_trace::{Content, Contents, Recording, ResourceId};
 pub enum Rule {
     /// 1. A freed slot is not reused before every queue that used it has passed
     ///    its fence, and not freed at all while something outside of the code still
-    ///    refers to its resource.
+    ///    refers to its resource. A write waits for reads on other queues.
     ReuseAfterFence,
     /// 2. No queue reads a reused slot before the zeroing or a full overwrite is
     ///    complete and visible to that queue.
@@ -152,6 +152,9 @@ pub struct JudgeConfig {
     /// replay. The code may hear of an input a moment after it appears, and nothing
     /// but the absence of further inputs tells that the application has ended.
     pub recorded: bool,
+    /// The recording was cut off or lost records. Then what is left at its end was not
+    /// necessarily leaked.
+    pub unfinished: bool,
     /// Rules that are not applied.
     pub off: BTreeSet<Rule>,
     /// For every rule, this many violations are listed. All are counted.
@@ -166,6 +169,7 @@ impl Default for JudgeConfig {
             knows_reads: true,
             may_free_in_flight: false,
             recorded: false,
+            unfinished: false,
             off: BTreeSet::new(),
             list_at_most: 10,
         }
@@ -176,8 +180,14 @@ impl JudgeConfig {
     /// For a recording that is judged as it is, with
     /// [`play_back`](ugv_core::play_back).
     pub fn for_recording(recording: &Recording) -> Self {
+        let unfinished = !recording.complete || recording.inputs.dropped() > 0;
+        let mut contents = recording.contents();
+        if unfinished {
+            contents.remove(&Content::Shutdown);
+        }
         Self {
-            contents: recording.contents(),
+            contents,
+            unfinished,
             knows_reads: false,
             may_free_in_flight: true,
             recorded: true,

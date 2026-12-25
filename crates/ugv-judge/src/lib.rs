@@ -9,6 +9,10 @@
 //! same goes for rules whose data is missing from a recording
 //! ([`JudgeConfig::contents`]).
 //!
+//! **Resources that share memory on purpose are not supported yet**, such as temporary
+//! render targets that take turns. Two resources or two slots on the same memory break
+//! rule 4 as soon as the second one is placed, even if the work is in order.
+//!
 //! # How the rules are applied
 //!
 //! * **Rule 1** goes by what the code can know
@@ -17,7 +21,11 @@
 //!   destroying a resource or a heap while a queue uses it; zeroing memory that
 //!   other work uses, or writing memory that is still being zeroed, without one
 //!   waiting for the other. A check is counted each time used memory gets a new
-//!   resource or is zeroed. Pinned resources are part of this rule, too, see below.
+//!   resource or is zeroed. Also broken by a write that does not wait for a read of
+//!   the same resource on another queue, as the reader may then see the new contents.
+//!   It is reported once for every read, and each write after a read on another queue
+//!   is a check. Recorded uses and pinned resources are part of this rule, too, see
+//!   below.
 //! * **Rule 2** counts every wrong read that the fake GPU reports, also in memory
 //!   that was never reused: a queue that does not wait for an upload on another
 //!   one reads the wrong contents either way. A check is counted for each read of
@@ -27,14 +35,43 @@
 //!   the code is open does not count, because the harness cannot run maintenance
 //!   then. Work without a later fence is never held against the code. While a
 //!   resource is pinned it may stay, whatever the code has reported, and the time
-//!   starts again when the last pin is gone. This rule trusts every pin, also those
+//!   starts again when the last pin is gone. The same goes for a resource with a
+//!   recorded use that is neither submitted nor thrown away. This rule trusts every pin, also those
 //!   that rule 1 does not: a pin after the release, or one in a recording that does
 //!   not contain `resources`.
 //! * **Rule 4** compares reports with operations when no call is open. Within a
 //!   call, a report may come before or after its operation, but the reports among
 //!   themselves have to be in order: a slot is freed before it is given out again.
+//!   Nothing is said about heaps in a recording without the content `heaps`, or about
+//!   slots without `allocations`.
 //! * **Rule 5** compares the 8th busiest step of runs with more and more waiting
 //!   resources, see [`WorkSample::sustained`].
+//!
+//! ## Recorded uses
+//!
+//! Work uses a resource from the moment when the use is recorded, not only from the
+//! submission. A use begins with [`FirstUse`](ugv_trace::Input::FirstUse) or
+//! [`WholeUpload`](ugv_trace::Input::WholeUpload) and ends with the next
+//! [`Submitted`](ugv_trace::Input::Submitted) of its queue, from where the fences
+//! count, or with [`Discarded`](ugv_trace::Input::Discarded).
+//!
+//! In a replay, what the resource has when the code is done with the use must not be
+//! destroyed before the submission, also not in a maintenance step that comes in the
+//! middle of it.
+//!
+//! * It is a violation only once the code submits anything for this input, or tries
+//!   to and is refused because of what it names. The violation has the time at which
+//!   the memory was lost. Work that is thrown away, that fails to be submitted, or
+//!   that is still open at shutdown does no harm.
+//! * If the submission uses the resource in another place, the code has moved it and
+//!   changed the recorded work. That is fine.
+//! * Code may leave a use out of its submission, as long as it keeps the memory until
+//!   then. A use during which any call failed does not count at all, and neither does
+//!   one after which the resource has no memory.
+//!
+//! In a recording, a slot may be freed early. The mistake is to give the memory to
+//! another resource, whether before the submission or after it but before the fence.
+//! [`play_back`](ugv_core::play_back) says which slot a use belongs to.
 //!
 //! ## Pinned resources
 //!
@@ -119,6 +156,10 @@
 //!   and loses the one that matters.
 //! * A pinned resource without any reported slot, and one whose memory only the CPU
 //!   has used.
+//! * Work that the code submits later than in the call for `Submitted`: recorded uses
+//!   end with this call.
+//! * A resource that is destroyed while recorded work uses it and gets new memory for
+//!   a second use before the same submission. It looks like a move.
 //! * A revival after the slot is gone, as long as the code does not use the old
 //!   handle.
 //! * Work in maintenance that grows by less than one entry per 128 waiting
@@ -128,12 +169,21 @@
 //! In a recording that is judged as it is ([`JudgeConfig::for_recording`]), in
 //! addition:
 //!
-//! * Rule 2, and zeroing in rule 1: the recording does not say what waits for what.
+//! * Rule 2, and zeroing and writes that do not wait for a read in rule 1: the
+//!   recording does not say what waits for what.
 //! * Heaps destroyed too early, because freeing may come before the fence.
 //! * If the recording does not say what a submission uses, everything allocated at
 //!   that time counts as used. Code that reuses memory at once because it knows
 //!   that no work ever touched it is then blamed wrongly; the message mentions the
 //!   assumption. Recording the uses avoids that.
+//! * What is left at the end of a recording without an end record, or that lost
+//!   records. The content `shutdown` does not count then. Lost records can also make
+//!   correct code look wrong, so read the other violations with care.
+//! * A resource that was dead, covered or released when a use of it was recorded, and
+//!   that lost its slot and got another one before the submission. The code may not
+//!   have heard of the use when it freed the slot.
+//! * A leak of a resource with a recorded use, if the work was thrown away and
+//!   `discarded` was not recorded.
 //! * A pinned resource that was dead already when it was pinned, or that is freed
 //!   after the last input of the application.
 //! * Pins, if `contains` does not list `resources`: then some `unpinned` could be
@@ -144,8 +194,8 @@
 //!   recorded under its lock. If a pin is recorded before the code hears of it, and
 //!   the code frees the resource in between, it is blamed although it could not
 //!   know. That can happen if another thread covers or releases the resource at the
-//!   same time and gets the lock first, or if the code frees a living resource on
-//!   its own account because memory is short.
+//!   same time and gets the lock first, or if the code frees or moves a living
+//!   resource on its own account. The same goes for a recorded use instead of a pin.
 
 mod custom;
 mod points;

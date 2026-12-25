@@ -62,7 +62,12 @@ of your choice.
   and if a `pinned` is recorded before a `covered` or `released` of the same resource
   that your code got first, freeing the resource looks as if it ignored the pin.
 * If you cannot keep up, drop records and count them. Reports on such recordings
-  begin with a warning.
+  begin with a warning, and `shutdown` does not count: what seems to be left at the end
+  may just have lost its record. The same goes for a recording without an end record,
+  which was cut off.
+* Recorded work that is never submitted needs a `discarded`. Without it, everything the
+  work uses counts as in use until the next submission on that queue, and a leak of it
+  is hidden from rule 3.
 
 ### Settings
 
@@ -106,6 +111,20 @@ in an unknown heap, that is a violation; if `heaps` is not listed, nobody checks
 Without `uses`, a submission is taken to use everything that is allocated at that
 moment. That is right for most code, and wrong for code that knows better and reuses
 memory which no submission ever touched.
+
+With `uses`, a use counts from its record on, not only from the submission. It belongs to
+the slot that the resource has at that moment, or else to the next one that it gets, and
+stays with this slot if the resource moves. If the slot is freed before the submission,
+the memory still must not go to another resource before the fence. (One exception: if the
+resource was dead, covered or released when the use was recorded, and then loses its slot
+and gets a new one without a `resource-revived`, the use belongs to the new slot.)
+
+Two resources on the same memory at the same time, such as temporary render targets that
+take turns, are **not supported yet**, even if the work is in order: rule 4 calls every
+overlap of slots a mistake.
+
+A recording does not say which queue waits for which. So a write that does not wait for
+a read on another queue is found only in a replay, and so are reads of old contents.
 
 Rule 1 also says that a pinned resource keeps its memory. This is checked if the
 recording has `pinned` records and contains `resources`, besides what rule 1 needs
@@ -154,7 +173,7 @@ its resource is not wanted any more but the memory cannot be reused yet.
 | 11 | `fence-completed` | `queue`, `submission`, `delay_ns` | The GPU finished it, this long after the submission. |
 | 12 | `out-of-memory` | `pool` (0), `requested_bytes` | The system refused to provide memory. Record every refusal: in a replay, those less than 40 ms apart make one period in which requests of this size or more fail. |
 | 13 | `maintenance` | | The code under test gets time for its regular work now, for example once per frame. Fences recorded right after it, up to 1 ms later, finished while that work ran. Without any of these, a replay does it every 10 ms. |
-| 14 | `discarded` | `queue` | Everything recorded for the queue since the last submission was thrown away. The GPU never sees it. |
+| 14 | `discarded` | `queue` | Everything recorded for the queue since the last submission was thrown away. The GPU never sees it, and it uses nothing any more. |
 
 `kind` in `first-use`: `upload` (writes a part, the rest keeps its contents), `view`
 (reads), `barrier` (neither reads nor writes), `copy` (reads as the source of a

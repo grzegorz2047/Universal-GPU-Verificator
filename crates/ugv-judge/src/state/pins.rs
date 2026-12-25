@@ -96,7 +96,7 @@ impl State {
             | Input::Pinned { id }
             | Input::Unpinned { id }
             | Input::Released { id } => Some(id),
-            Input::Submitted { .. } => None,
+            Input::Submitted { .. } | Input::Discarded { .. } => None,
             // The others go on while a program shuts down.
             _ => return,
         };
@@ -204,7 +204,11 @@ impl State {
         {
             self.check(Rule::ReuseAfterFence);
         }
-        // Only now does the time for rule 3 begin.
+        self.restart_time(id);
+    }
+
+    /// Only now does the time for rule 3 begin, if the resource is dead.
+    pub(super) fn restart_time(&mut self, id: ResourceId) {
         let now = self.now;
         self.change_slots(id, |slot| {
             if let Some(death) = slot.dead.as_mut().filter(|_| !slot.outdated) {
@@ -227,7 +231,7 @@ impl State {
         self.change_slots(id, |slot| slot.outdated = true);
     }
 
-    fn change_slots(&mut self, id: ResourceId, mut change: impl FnMut(&mut Slot)) {
+    pub(super) fn change_slots(&mut self, id: ResourceId, mut change: impl FnMut(&mut Slot)) {
         for (heap, start) in self.slots_of.get(&id).into_iter().flatten() {
             let heap = self.heaps.get_mut(heap);
             if let Some(slot) = heap.and_then(|h| h.slots.get_mut(*start)) {
@@ -364,7 +368,7 @@ impl State {
         }
     }
 
-    fn blame(&mut self, violation: Violation) {
+    pub(super) fn blame(&mut self, violation: Violation) {
         let rule = violation.rule;
         if self.missing(rule).is_none() && self.findings.count(rule, self.config.list_at_most) {
             self.findings.list(violation);
