@@ -1,0 +1,224 @@
+//! A small observer that checks the most important rules by itself.
+#![allow(dead_code)] // not every test file uses everything
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Arc, Mutex};
+use ugv_core::*;
+use ugv_reference::{Config, build};
+use ugv_trace::*;
+
+pub const MS: Nanos = 1_000_000;
+
+/// What a run looked like from the outside.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Findings {
+    pub stale_reads: u64,
+    /// Placements over memory that may still be in use, as far as the code can know.
+    pub early_reuse: u64,
+    /// Placements over other placements.
+    pub overlaps: u64,
+    /// Placed resources that were destroyed although they may still be in use.
+    pub early_unplace: u64,
+    /// Calls that no correct code makes.
+    pub misuse: u64,
+    /// Resources that were still dead a second after the grace period.
+    pub lost: u64,
+    /// Heaps and placements at the end.
+    pub left: usize,
+    /// The numbers below are not mistakes.
+    pub seen: Seen,
+}
+
+/// How much a run contained.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Seen {
+    /// The most entries a maintenance step looked at before the first queue
+    /// finished anything.
+    pub examined_early: u64,
+    pub placed: u64,
+    pub revived: u64,
+    pub zeroed: u64,
+    pub failed: u64,
+}
+
+struct Range {
+    heap: HeapId,
+    start: u64,
+    end: u64,
+    /// The last use on each queue.
+    used: BTreeMap<usize, u64>,
+}
+
+impl Range {
+    fn overlaps(&self, heap: HeapId, start: u64, end: u64) -> bool {
+        self.heap == heap && self.start < end && start < self.end
+    }
+
+    fn may_be_in_use(&self, finished: &[u64]) -> bool {
+        let done = |queue: usize| finished.get(queue).copied().unwrap_or(0);
+        self.used.iter().any(|(&queue, &point)| point > done(queue))
+    }
+}
+
+#[derive(Default)]
+struct State {
+    found: Findings,
+    grace: Nanos,
+    /// All work the code can know to be finished.
+    finished: Vec<u64>,
+    first_queue_finished: bool,
+    heaps: BTreeSet<HeapId>,
+    live: BTreeMap<PlacementId, Range>,
+    /// Destroyed placements that may still be in use.
+    old: Vec<Range>,
+    dead: BTreeMap<ResourceId, Nanos>,
+}
+
+impl State {
+    fn op(&mut self, op: &BackendOp) {
+        match *op {
+            BackendOp::HeapCreated { heap, .. } => {
+                self.heaps.insert(heap);
+            }
+            BackendOp::HeapDestroyed { heap, .. } => {
+                self.heaps.remove(&heap);
+                self.old.retain(|r| r.heap != heap);
+            }
+            BackendOp::Placed {
+                placement,
+                heap,
+                offset: start,
+                bytes,
+            } => {
+                let end = start + bytes;
+                let hit = |r: &Range| r.overlaps(heap, start, end);
+                self.found.seen.placed += 1;
+                self.found.early_reuse += u64::from(self.old.iter().any(hit));
+                self.found.overlaps += u64::from(self.live.values().any(hit));
+                let range = Range {
+                    heap,
+                    start,
+                    end,
+                    used: BTreeMap::new(),
+                };
+                self.live.insert(placement, range);
+            }
+            BackendOp::Unplaced { placement } => {
+                let range = self.live.remove(&placement).unwrap();
+                if range.may_be_in_use(&self.finished) {
+                    self.found.early_unplace += 1;
+                    self.old.push(range);
+                }
+            }
+            BackendOp::Submitted {
+                queue,
+                point,
+                ref accesses,
+                ..
+            } => {
+                for a in accesses {
+                    let range = self.live.get_mut(&a.placement).unwrap();
+                    range.used.insert(queue.0 as usize, point);
+                }
+            }
+            BackendOp::ZerosCopied {
+                queue,
+                point,
+                heap,
+                offset,
+                bytes,
+                ..
+            } => {
+                self.found.seen.zeroed += 1;
+                for r in self.live.values_mut() {
+                    if r.overlaps(heap, offset, offset + bytes) {
+                        r.used.insert(queue.0 as usize, point);
+                    }
+                }
+            }
+            BackendOp::FenceReached { queue, .. } => {
+                self.first_queue_finished |= queue == QueueId(0);
+            }
+            BackendOp::FenceObserved { ref finished, .. } => {
+                self.finished = finished.to_vec();
+                self.old.retain(|r| r.may_be_in_use(&self.finished));
+            }
+            BackendOp::StaleRead { .. } => self.found.stale_reads += 1,
+            BackendOp::Failed { error, .. } => match error {
+                BackendError::Failed | BackendError::OutOfMemory => self.found.seen.failed += 1,
+                _ => self.found.misuse += 1,
+            },
+            _ => {}
+        }
+    }
+
+    fn outcome(&mut self, at_ns: Nanos, outcome: &Outcome) {
+        match *outcome {
+            Outcome::ResourceEnded { resource } => {
+                self.dead.insert(resource, at_ns);
+            }
+            Outcome::ResourceRevived { resource } => {
+                self.found.seen.revived += 1;
+                self.dead.remove(&resource);
+            }
+            Outcome::SlotFreed { resource, .. } => {
+                self.dead.remove(&resource);
+            }
+            Outcome::StepDone { examined } if !self.first_queue_finished => {
+                let most = &mut self.found.seen.examined_early;
+                *most = examined.max(*most);
+            }
+            _ => {}
+        }
+    }
+}
+
+#[derive(Default)]
+struct Watch(Mutex<State>);
+
+impl Observer for Watch {
+    fn observe(&self, event: &Event) {
+        let state = &mut *self.0.lock().unwrap();
+        match &event.what {
+            Observed::Op(op) => state.op(op),
+            Observed::Outcome(outcome) => state.outcome(event.at_ns, outcome),
+            Observed::Begin(Stage::Finish) => {
+                let limit = event.at_ns.saturating_sub(state.grace + 1000 * MS);
+                let lost = state.dead.values().filter(|at| **at < limit);
+                state.found.lost = lost.count() as u64;
+            }
+            Observed::End(Stage::Finish) => {
+                state.found.left = state.heaps.len() + state.live.len();
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Replays `trace` against the reference implementation.
+pub fn run(trace: &InputTrace, config: Config, faults: FaultPlan) -> (Findings, ReplaySummary) {
+    let watch = Arc::new(Watch::default());
+    watch.0.lock().unwrap().grace = config.grace_ns;
+    let replay_config = ReplayConfig {
+        faults,
+        ..ReplayConfig::default()
+    };
+    let make = |h: Harness| build(config, h);
+    let observers: [Arc<dyn Observer>; 1] = [watch.clone()];
+    let summary = replay(trace, &replay_config, &make, &observers).unwrap();
+    let found = watch.0.lock().unwrap().found.clone();
+    (found, summary)
+}
+
+/// Faults for a recording of [`Streaming::quick`](synth::Streaming::quick).
+pub fn faults(profile: Profile, seed: u64, trace: &InputTrace) -> FaultPlan {
+    FaultPlan::seeded(profile, seed, trace.queues(), 6_000 * MS)
+}
+
+pub fn assert_clean(found: &Findings, context: &str) {
+    let clean = Findings {
+        seen: found.seen.clone(),
+        ..Findings::default()
+    };
+    assert_eq!(*found, clean, "{context}");
+}
