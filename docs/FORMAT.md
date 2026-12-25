@@ -143,10 +143,10 @@ what makes the verdict certain: the order of the queue then tells what each
   order of submission.
 * Write 0 as `delay_ns` if you do not measure it. It counts as measured from 1 µs.
 
-A number can be used again without harm once all its work was finished, by the order of the
-queue, and every `fence-completed` for it was recorded. If it is used again **before that**,
-mostly while earlier work with it still runs, only measured times can tell what a
-`fence-completed` means:
+A number can be used again without harm once every `fence-completed` for it was recorded. If
+it was used for several lists with a single `fence-completed`, work that was submitted after
+them has to be finished before that, too. If a number is used again **earlier**, mostly while
+work with it still runs, only measured times can tell what a `fence-completed` means:
 
 * `delay_ns` has to be the time from the `submitted` to the `t` of the `fence-completed`, not
   the time on the GPU: if you learn of the end later, a shorter time can point to later work.
