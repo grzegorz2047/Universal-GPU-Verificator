@@ -91,14 +91,27 @@ same submission, which looks like a move.
 A recording is judged without running any code, so what it says about command lists and
 slots matters. The author of the judge wrote random programs that know themselves what they
 did wrong. They have up to three open lists for a queue, submit lists again, throw some
-away, move resources, and get memory late or not at all. A test runs 2,000 of them, and
-200,000 correct and 200,000 careless ones were run once for each row:
+away, move resources, and get memory late or not at all. Half of them last longer than 2 s,
+so that rule 3 has something to check. Some use a submission number again, write one
+`fence-completed` for each list, do not measure `delay_ns`, or name a slot that does not
+exist. A test runs 2,000 of them, and 200,000 correct and 200,000 careless ones were run
+once for each recording:
 
-| Recorded | Correct programs blamed | Wrong programs | Named with certainty | The rest |
-|---|---|---|---|---|
-| `list` and `slot-used` | 0 | 92,539 | 92,539 | |
-| `list` | 0 | 92,458 | 53,221 | open cases |
-| neither | 0 | 61,123 | 24,825 | open cases |
+| Recorded | Rule | Correct programs blamed | With open cases | Careless programs that broke the rule | Named with certainty | Open cases only |
+|---|---|---|---|---|---|---|
+| `list` and `slot-used` | 1 | 0 | 11,837 | 60,436 | 57,637 | 2,799 |
+| | 3 | 0 | 1,387 | 7,540 | 7,291 | 249 |
+| `list` | 1 | 0 | 72,492 | 60,808 | 31,168 | 29,640 |
+| | 3 | 0 | 10,413 | 7,668 | 6,530 | 1,138 |
+| neither | 1 | 0 | 96,739 | 37,678 | 14,444 | 23,234 |
+| | 3 | 0 | 8,097 | 11,138 | 7,747 | 3,391 |
+
+With both fields, the open cases come from the programs with wrong names, left out uses,
+completions that are not measured, or slots that are chosen late. No mistake was passed over
+without a word.
+
+A list that is submitted again and again costs memory only once. A recording of 1,000 uses in
+one list and 10,000 submissions needed 320 MB before, and needs 15 MB now.
 
 A second generator, by the author of the reference implementation, agrees: with both
 fields, none of 1,200 correct programs was blamed and none of 537 mistakes missed; with

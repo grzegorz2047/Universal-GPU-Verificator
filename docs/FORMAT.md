@@ -133,6 +133,12 @@ name it with `list` in every record that has this field.
   finishes everything that was submitted with this number so far. If there are several, each
   finishes one list for certain. Memory of a later list that is given away between them is an
   open case.
+* It is best to give each submission a new number. A number may be used again, also while
+  earlier work with it still runs. Then `delay_ns` tells which work a `fence-completed` is
+  about, so measure it. The submissions have to be at least 1 ms apart, and the time may be
+  off by a quarter of the distance. Otherwise memory that is reused between the completions
+  is an open case. Do not record a `fence-completed` twice while other work with the same
+  number runs.
 * A list can be submitted again, with a new `submission`. It does the same work again, in
   the same slots. So these must still exist then. In between, the list does not keep them.
 * Write `discarded` when you reset a list, also after it was submitted. If you record a
@@ -180,7 +186,12 @@ each rule. This happens if
   newer slot, see above;
 * several lists have the same `submission` and more than one `fence-completed`, and memory of a
   later list is given away between them;
-* the `id` of a resource is used again, and the reports of earlier deaths come late;
+* several lists have the same `submission`, there is not one `fence-completed` for each, and
+  dead memory stays too long after one that perhaps means its work;
+* a resource is used again after `resource-ended`, and the slot is chosen only later: its dead
+  slot may stay until then;
+* the `id` of a resource is used again, and the reports of earlier deaths come late, until
+  there is a `resource-ended` for each slot that the resources with this `id` still have;
 * there is no `slot-used`, and the resource gets another slot between the use and the
   submission, or lost its newest one before the use and still has an older one;
 * there is no `slot-used`, and the resource has a slot when the use is recorded, but was
@@ -194,9 +205,10 @@ each rule. This happens if
 
 So a program that never has two lists open and keeps its slots until the submission needs
 neither field. For all others they are worth it: in 200,000 careless programs of a test,
-92,539 recordings with both fields contained a broken rule, and every one was found. With
-`list` alone, 53,221 of 92,458 were certain and the others open; with neither, 24,825 of
-61,123. No correct program was blamed in any of the three.
+57,637 of 60,436 recordings with both fields that broke rule 1 were named with certainty. With
+`list` alone, it was 31,168 of 60,808, and with neither, 14,444 of 37,678. The others were
+open cases; with both fields only because some of these programs name wrong slots or do not
+measure `delay_ns`. No correct program was blamed in any of the three.
 
 A use that the program left out for lack of memory looks like one without a `slot-used`,
 so it can remain an open case.
