@@ -277,3 +277,53 @@ fn rule_3_waits_for_the_end_of_the_pin() {
         assert_eq!(broken(&verdict), expected[..times]);
     }
 }
+
+#[test]
+fn a_covered_or_released_resource_that_is_used_again_can_be_pinned() {
+    for gone in [COVER, GIVE_UP] {
+        assert_eq!(after_use(&[gone, USED, PIN, FREE_A, NEXT]), 1);
+        assert_eq!(after_use(&[gone, DEAD, ALIVE, PIN, FREE_A, NEXT]), 1);
+        // The use is recorded, but the code may not have reacted yet.
+        assert_eq!(after_use(&[gone, DEAD, USED, PIN, FREE_A, NEXT]), 0);
+        // It got a new slot after it had lost the first one.
+        let again = [gone, DEAD, FREE_A, MOVED, USED, NEXT, PIN, FREE_MOVED, NEXT];
+        assert_eq!(after_use(&again), 1);
+    }
+}
+
+#[test]
+fn a_move_may_be_interrupted_by_other_inputs() {
+    let other = r#"{"type":"resource-created","id":5,"desc":{"bytes":65536}}"#;
+    let end = [UNPIN, FREE_MOVED, NEXT];
+    let moved = |between: &[&str]| after_use(&[&[PIN, FREE_A], between, &end].concat());
+    assert_eq!(moved(&[NEXT, other, MOVED]), 0);
+    // The application came back to it while it had no memory.
+    for back in [USED, COVER, GIVE_UP, UNPIN, PIN] {
+        assert_eq!(moved(&[back, MOVED]), 1, "{back}");
+    }
+}
+
+#[test]
+fn a_loss_that_nothing_explains_is_counted_at_the_end() {
+    // Often enough to go beyond the violations that are listed.
+    let mut records = Vec::new();
+    for id in 10..30 {
+        let offset = id * 65536;
+        let slot = |what| {
+            format!(
+                r#"{{"type":"{what}","resource":{id},"heap":1,"offset":{offset},"bytes":65536}}"#
+            )
+        };
+        records.push(slot("slot-allocated"));
+        records.push(USED.replace(r#""id":1"#, &format!(r#""id":{id}"#)));
+        records.push(NEXT.to_owned());
+        records.push(PIN.replace(r#""id":1"#, &format!(r#""id":{id}"#)));
+        records.push(slot("slot-freed"));
+    }
+    records.push(NEXT.to_owned());
+    let records: Vec<&str> = records.iter().map(String::as_str).collect();
+    let verdict = judge(LIFE, &records);
+    assert_eq!(broken(&verdict), [(Rule::ReuseAfterFence, 20)]);
+    let resources = verdict.violations.iter().map(|v| v.resource.map(|r| r.0));
+    assert!(resources.eq((10..20).map(Some)));
+}

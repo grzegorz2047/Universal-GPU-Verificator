@@ -7,8 +7,8 @@ use ugv_core::{
 };
 use ugv_judge::{Judge, JudgeConfig, Rule, Status, Verdict};
 use ugv_trace::{
-    Content, HeapId, Input, Kind, Memory, Outcome, PoolId, QueueId, ResourceDesc, ResourceId,
-    Snapshot,
+    Content, HeapId, Input, Kind, Memory, Offset, Outcome, PoolId, QueueId, ResourceDesc,
+    ResourceId, Snapshot, UseKind,
 };
 
 const MS: u64 = 1_000_000;
@@ -1191,6 +1191,7 @@ fn moving_a_pinned_resource_is_fine() {
 #[test]
 fn a_new_resource_with_an_old_id_is_not_pinned() {
     let s = one_in_use();
+    s.told(created(1), |_| {});
     s.pin(1);
     s.told(created(1), |_| {});
     s.stage(Stage::Maintain, free_one);
@@ -1318,4 +1319,99 @@ fn a_pinned_resource_in_two_parts_is_lost_once_with_the_last_part() {
         s.free(1, 0, 8192);
     });
     assert_eq!(s.times(Rule::ReuseAfterFence), 1);
+}
+
+fn viewed(id: u64) -> Input {
+    Input::FirstUse {
+        id: ResourceId(id),
+        queue: Q0,
+        kind: UseKind::View,
+    }
+}
+
+#[test]
+fn a_pin_after_the_release_counts_if_the_resource_is_used_again() {
+    let uploaded = Input::WholeUpload {
+        id: ResourceId(1),
+        queue: Q0,
+    };
+    for used in [viewed(1), uploaded] {
+        for pin_first in [false, true] {
+            let s = one_in_use();
+            s.told(released(1), |_| {});
+            if pin_first {
+                s.pin(1);
+            }
+            s.told(used, |_| {});
+            if !pin_first {
+                s.pin(1);
+            }
+            s.stage(Stage::Maintain, free_one);
+            assert_eq!(s.times(Rule::ReuseAfterFence), 1, "{used:?} {pin_first}");
+        }
+    }
+    // The code itself says that it wants it.
+    let s = one_in_use();
+    s.told(released(1), |s| s.ended(1));
+    s.call(|s| s.revived(1));
+    s.pin(1);
+    s.stage(Stage::Maintain, free_one);
+    assert_eq!(s.times(Rule::ReuseAfterFence), 1);
+}
+
+#[test]
+fn neither_a_new_range_nor_a_move_ends_a_release() {
+    let id = ResourceId(1);
+    let (start, bytes) = (Offset::new(0), 4096);
+    let s = one_in_use();
+    s.told(released(1), |_| {});
+    s.told(Input::RangeAssigned { id, start, bytes }, |_| {});
+    s.pin(1);
+    s.stage(Stage::Maintain, free_one);
+    s.clean();
+
+    let s = one_in_use();
+    s.told(released(1), |s| {
+        s.slot(1, 8192, 4096);
+        s.place(2, 8192, 4096);
+        s.submit(Q0, 2, 2, AccessKind::WriteAll, [0, 0]);
+        s.known(Q0, [2, 0]);
+        free_one(s);
+    });
+    s.pin(1);
+    s.stage(Stage::Maintain, |s| {
+        s.free(1, 8192, 4096);
+        s.unplace(2);
+    });
+    s.clean();
+}
+
+#[test]
+fn a_creation_that_is_reported_after_the_slot_changes_nothing() {
+    let s = one_in_use();
+    s.told(created(1), |_| {});
+    s.pin(1);
+    s.stage(Stage::Maintain, free_one);
+    assert_eq!(s.times(Rule::ReuseAfterFence), 1);
+}
+
+#[test]
+fn a_pin_of_a_new_resource_does_not_hide_what_is_left_of_the_old_one() {
+    for unpin in [false, true] {
+        let s = one_in_use();
+        s.told(created(1), |_| {});
+        s.told(released(1), |s| s.ended(1));
+        s.told(created(1), |s| {
+            s.slot(1, 8192, 4096);
+            s.place(2, 8192, 4096);
+        });
+        s.pin(1);
+        s.idle(80);
+        if unpin {
+            s.unpin(1);
+        }
+        s.clean();
+        s.idle(40);
+        assert_eq!(s.times(Rule::ReclaimInTime), 1, "{unpin}");
+    }
 }

@@ -187,7 +187,7 @@ impl JudgeConfig {
 }
 
 /// Collects checks and violations.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct Findings {
     checks: BTreeMap<Rule, u64>,
     broken: BTreeMap<Rule, u64>,
