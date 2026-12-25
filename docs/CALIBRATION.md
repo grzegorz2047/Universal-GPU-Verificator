@@ -107,8 +107,8 @@ once for each recording:
 | | 3 | 0 | 12,875 | 15,233 | 9,104 | 6,129 |
 
 With both fields, the open cases come from programs that name wrong slots, leave uses out, do
-not measure how long work took, use an `id` again, or choose slots late. No mistake was passed over
-without a word.
+not measure how long work took, write one `fence-completed` for each list of a submission, use an
+`id` again, or choose slots late. No mistake was passed over without a word.
 
 A list that is submitted again and again costs memory only once. A recording of 1,000 uses in
 one list and 10,000 submissions needs 13 MiB. Before, it was 318 MiB.
