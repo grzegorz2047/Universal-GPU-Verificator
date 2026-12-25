@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use ugv_core::{BackendOp, Event, Nanos, Observed, Observer, PlacementId, QueuePoints};
 use ugv_judge::{CustomRule, Rule, Status, Violation};
-use ugv_trace::{HeapId, Input, Outcome, QueueId, ResourceId};
+use ugv_trace::{HeapId, Input, ListId, Outcome, QueueId, ResourceId};
 
 /// The name of the rule in reports and settings.
 pub const NAME: &str = "regions.recycle-empty";
@@ -30,7 +30,7 @@ struct State {
     homes: BTreeMap<ResourceId, HeapId>,
     placements: BTreeMap<PlacementId, HeapId>,
     /// Uses that are recorded but not submitted, with the regions they can be in.
-    recorded: BTreeMap<QueueId, BTreeMap<ResourceId, BTreeSet<HeapId>>>,
+    recorded: BTreeMap<(QueueId, Option<ListId>), BTreeMap<ResourceId, BTreeSet<HeapId>>>,
     /// What fences have reached. The code can know, even if it does not ask.
     finished: QueuePoints,
     checks: u64,
@@ -66,12 +66,15 @@ fn raise(points: &mut QueuePoints, queue: QueueId, point: u64) {
 impl State {
     fn input(&mut self, input: &Input) {
         match *input {
-            Input::FirstUse { id, queue, .. } | Input::WholeUpload { id, queue, .. } => {
-                let uses = self.recorded.entry(queue).or_default();
+            Input::FirstUse {
+                id, queue, list, ..
+            }
+            | Input::WholeUpload { id, queue, list } => {
+                let uses = self.recorded.entry((queue, list)).or_default();
                 uses.entry(id).or_default().extend(self.homes.get(&id));
             }
-            Input::Submitted { queue, .. } | Input::Discarded { queue, .. } => {
-                self.recorded.remove(&queue);
+            Input::Submitted { queue, list, .. } | Input::Discarded { queue, list } => {
+                self.recorded.remove(&(queue, list));
             }
             _ => {}
         }

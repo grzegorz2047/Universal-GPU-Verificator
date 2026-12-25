@@ -13,7 +13,7 @@ use std::sync::Arc;
 use ugv_core::{
     Access, AccessKind, Backend, BackendError, OutcomeSink, Placement, PlacementId, Work,
 };
-use ugv_trace::{HeapId, Outcome, PoolId, QueueId, ResourceId, Settings};
+use ugv_trace::{HeapId, ListId, Outcome, PoolId, QueueId, ResourceId, Settings};
 
 /// Empty regions that are kept for each pool.
 const SPARE: usize = 2;
@@ -32,7 +32,7 @@ struct Region {
     used: u64,
     slots: BTreeMap<ResourceId, Slot>,
     live: usize,
-    /// Uses that are not submitted yet.
+    /// Uses in command lists that are not submitted yet.
     pending: usize,
     /// For each queue, the fence value after the last work here.
     last: Vec<u64>,
@@ -40,8 +40,17 @@ struct Region {
     listed: bool,
 }
 
+/// A command list, with everything that it uses and where that is.
+#[derive(Default)]
+struct List {
+    uses: Vec<(ResourceId, HeapId, Access)>,
+    submitted: bool,
+}
+
 struct Queue {
-    pending: Vec<(HeapId, Access)>,
+    /// By the number that the application gave them, or none if it has only one. A list
+    /// stays here until it is thrown away, because it can be submitted again.
+    lists: BTreeMap<Option<ListId>, List>,
     /// The last value that was signalled.
     signaled: u64,
     /// Work was submitted that no signal covers yet. The next one will.
@@ -93,7 +102,7 @@ impl Regions {
     ) -> Self {
         let unit = settings.unit_bytes.max(settings.alignment);
         let queue = |_| Queue {
-            pending: Vec::new(),
+            lists: BTreeMap::new(),
             signaled: 0,
             owes_signal: false,
             waited: vec![0; queues as usize],
@@ -113,13 +122,13 @@ impl Regions {
         }
     }
 
-    /// Notes that the next submission on `queue` uses a resource, which gets memory
-    /// if it has none. Does nothing if there is no memory.
+    /// Notes that a command list for `queue` uses a resource, which gets memory if it has
+    /// none. Does nothing if there is no memory.
     pub fn use_resource(
         &mut self,
         id: ResourceId,
         (bytes, align, pool): (u64, u64, PoolId),
-        queue: usize,
+        (queue, list): (usize, Option<ListId>),
         kind: AccessKind,
     ) {
         if !self.homes.contains_key(&id) && self.allocate(id, bytes, align, pool).is_err() {
@@ -129,9 +138,22 @@ impl Regions {
         let home = self.homes[&id];
         if let Some(region) = self.regions.get_mut(&home) {
             region.pending += 1;
-            let placement = region.slots[&id].placement;
+            let slot = &region.slots[&id];
+            let placement = slot.placement;
             let access = Access { placement, kind };
-            self.queues[queue].pending.push((home, access));
+            let entry = self.queues[queue].lists.entry(list).or_default();
+            if std::mem::take(&mut entry.submitted) {
+                // It was reset, and now it is recorded anew.
+                entry.uses.clear();
+            }
+            entry.uses.push((id, home, access));
+            self.outcomes.report(Outcome::SlotUsed {
+                resource: id,
+                queue: QueueId(queue as u32),
+                list,
+                heap: home,
+                offset: slot.offset,
+            });
         }
     }
 
@@ -280,9 +302,11 @@ impl Regions {
         }
     }
 
-    /// Forgets the uses noted for `queue`.
-    pub fn throw_away(&mut self, queue: usize) {
-        for (heap, _) in std::mem::take(&mut self.queues[queue].pending) {
+    /// A command list was reset. It will not be submitted, or not again.
+    pub fn throw_away(&mut self, queue: usize, list: Option<ListId>) {
+        let list = self.queues[queue].lists.remove(&list);
+        let waiting = list.filter(|list| !list.submitted);
+        for (_, heap, _) in waiting.into_iter().flat_map(|list| list.uses) {
             if let Some(region) = self.regions.get_mut(&heap) {
                 region.pending -= 1;
             }
@@ -290,11 +314,20 @@ impl Regions {
         }
     }
 
-    /// Submits the uses noted for `queue`.
-    pub fn submit(&mut self, queue: usize) {
-        let pending = std::mem::take(&mut self.queues[queue].pending);
-        let mut heaps: Vec<HeapId> = pending.iter().map(|(heap, _)| *heap).collect();
-        for heap in &heaps {
+    /// Submits a command list, for the first time or once more.
+    pub fn submit(&mut self, queue: usize, list: Option<ListId>) {
+        let entry = self.queues[queue].lists.entry(list).or_default();
+        let again = std::mem::replace(&mut entry.submitted, true);
+        let mut uses = entry.uses.clone();
+        if again {
+            // Between two submissions, a list keeps nothing.
+            uses.retain(|(id, heap, access)| {
+                let slot = self.regions.get(heap).and_then(|r| r.slots.get(id));
+                slot.is_some_and(|slot| slot.placement == access.placement)
+            });
+        }
+        let mut heaps: Vec<HeapId> = uses.iter().map(|(_, heap, _)| *heap).collect();
+        for heap in heaps.iter().filter(|_| !again) {
             if let Some(region) = self.regions.get_mut(heap) {
                 region.pending -= 1;
             }
@@ -313,7 +346,7 @@ impl Regions {
                 self.queues[queue].waited[other] = value;
             }
         }
-        let accesses: Vec<Access> = pending.into_iter().map(|(_, access)| access).collect();
+        let accesses: Vec<Access> = uses.into_iter().map(|(.., access)| access).collect();
         let work = Work {
             accesses: &accesses,
             token: 0,
@@ -435,7 +468,9 @@ impl Regions {
             self.discard(id);
         }
         for queue in 0..self.queues.len() {
-            self.throw_away(queue);
+            for list in self.queues[queue].lists.keys().copied().collect::<Vec<_>>() {
+                self.throw_away(queue, list);
+            }
             self.signal(queue);
             let value = self.queues[queue].signaled;
             let _ = retry(|| self.gpu.wait(QueueId(queue as u32), value));

@@ -184,6 +184,37 @@ fn after_a_lost_upload_old_contents_are_read() {
     assert!(share(bug, Profile::FlakyCalls, DEFAULT, stale) > 0);
 }
 
+/// Needs two lists that are open at the same time and use the same resource.
+#[test]
+fn a_list_that_is_thrown_away_takes_the_slots_of_another() {
+    let harm = |f: &Findings| f.taken_from_lists > 0;
+    let bug = Bug::DiscardDropsOtherHolds;
+    assert!(share(bug, Profile::None, SHORT, harm) >= 16);
+}
+
+#[test]
+fn a_list_that_is_submitted_again_loses_its_slots() {
+    let config = Config {
+        bug: Some(Bug::ResubmissionForgotten),
+        grace_ns: SHORT,
+        ..Config::default()
+    };
+    let hit = |seed: &u64| {
+        let trace = Scenario::Sharing.quick(*seed);
+        run(&trace, config, FaultPlan::default()).0.early_unplace > 0
+    };
+    let count = (0..20).filter(hit).count();
+    assert!(count >= 18, "{count} of 20");
+}
+
+#[test]
+fn a_write_overtakes_a_write_on_another_queue() {
+    for seed in 0..12 {
+        let (found, _) = sharing(Some(Bug::WriteIgnoresWrites), seed);
+        assert!(found.unordered_writes > 0, "seed {seed}: {found:?}");
+    }
+}
+
 #[test]
 fn rebuilding_costs_more_with_more_waiting() {
     let config = Config {

@@ -89,11 +89,13 @@ enum Write {
 /// with it. Half of the resources are read without being written first, on one queue
 /// right after the other. Some come back shortly after they went away, and some are
 /// pinned, once or twice, and stay so after the application has let go of them. Now
-/// and then, a queue overwrites a resource while another one still reads it.
+/// and then, a queue overwrites a resource while another one still reads it, or while
+/// another one still writes it.
 ///
 /// The work of a queue is sometimes split into two command lists. In some frames, all
 /// queues record their work at the same time and submit it afterwards. Some lists are
-/// submitted twice, and some extra ones are thrown away.
+/// submitted twice, where the second time can take longer, and some extra ones are thrown
+/// away.
 ///
 /// Towards the end, one queue gets a job that takes several seconds, and no other
 /// work until it is done. The resources of that job die at once. The other queues
@@ -179,6 +181,11 @@ impl World {
             let at = self.rng.below(self.live.len() as u64) as usize;
             self.share(self.live[at].id, &queues, &mut uses, Write::Last);
         }
+        if self.rng.percent(6) && !self.live.is_empty() && count > 0 {
+            let at = self.rng.below(self.live.len() as u64) as usize;
+            let other = others[self.rng.below(count) as usize];
+            self.write_twice(self.live[at].id, late, other);
+        }
         let together = self.rng.percent(30);
         let mut recorded = Vec::new();
         for (at, uses) in uses.into_iter().enumerate() {
@@ -192,6 +199,21 @@ impl World {
         }
         for (queue, lists) in recorded {
             self.submit(queue, &lists, queue == late);
+        }
+    }
+
+    /// The late queue fills a resource, and another one does the same right after that.
+    /// Nothing else makes the second queue wait for the first.
+    fn write_twice(&mut self, id: ResourceId, late: QueueId, other: QueueId) {
+        for queue in [late, other] {
+            let list = self.tape.open();
+            let upload = Input::WholeUpload {
+                id,
+                queue,
+                list: Some(list),
+            };
+            self.tape.event(500, upload);
+            self.submit(queue, &[list], queue == late);
         }
     }
 
@@ -227,6 +249,7 @@ impl World {
         };
         self.tape.submit(queue, lists, delay);
         if self.rng.percent(3) {
+            let delay = delay + self.rng.below(60) * MS;
             self.tape.submit(queue, lists, delay);
         }
     }

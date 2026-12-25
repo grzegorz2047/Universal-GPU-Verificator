@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, BTreeSet, BinaryHeap, VecDeque};
 use ugv_core::{
     Access, AccessKind, BackendError, Harness, MemoryReport, Nanos, Placement, PlacementId,
 };
-use ugv_trace::{HeapId, Memory, Outcome, PoolId, QueueId, ResourceDesc, ResourceId};
+use ugv_trace::{HeapId, ListId, Memory, Outcome, PoolId, QueueId, ResourceDesc, ResourceId};
 
 /// Slots larger than a shared heap divided by this get a heap of their own.
 const SHARING: u64 = 16;
@@ -54,8 +54,9 @@ pub struct Queue {
     seen: u64,
     /// The values of the other queues that this one already waits for.
     waited: Values,
-    /// Uses recorded for the next submission.
-    recorded: Vec<(ResourceId, AccessKind)>,
+    /// Command lists that were not thrown away. Those without a number share one place,
+    /// and only until they are submitted.
+    lists: BTreeMap<Option<ListId>, List>,
     /// Dead resources that wait for this fence, the lowest value on top.
     waiting: BinaryHeap<Reverse<(u64, Entry)>>,
 }
@@ -70,6 +71,21 @@ impl Queue {
     pub fn owe_signal(&mut self) {
         self.owed = true;
     }
+}
+
+/// A command list. Until it is submitted, everything that it uses keeps its slot.
+#[derive(Default)]
+struct List {
+    uses: Vec<Use>,
+    submitted: bool,
+}
+
+/// One use in a command list, which refers to the slot from then on.
+#[derive(Clone, Copy)]
+struct Use {
+    id: ResourceId,
+    kind: AccessKind,
+    placement: PlacementId,
 }
 
 /// A place in one of the lists of dead resources. It is out of date, and skipped,
@@ -134,7 +150,9 @@ impl Resource {
 /// Work on its way to a queue.
 pub struct Batch {
     queue: usize,
-    uses: Vec<(ResourceId, AccessKind)>,
+    uses: Vec<Use>,
+    /// With [`Bug::ResubmissionForgotten`]: the fence value does not matter.
+    again: bool,
     /// The same for the backend.
     pub accesses: Vec<Access>,
 }
@@ -293,10 +311,14 @@ impl Books {
         }
     }
 
-    /// The next submission on `queue` uses a resource. Without memory for it, the
-    /// use is skipped.
-    pub fn record(&mut self, id: ResourceId, queue: QueueId, kind: AccessKind) {
-        let queue = queue.0 as usize;
+    /// A command list uses a resource. Without memory for it, the use is skipped.
+    pub fn record(
+        &mut self,
+        id: ResourceId,
+        (queue_id, list_id): (QueueId, Option<ListId>),
+        kind: AccessKind,
+    ) {
+        let queue = queue_id.0 as usize;
         if queue >= self.queues.len() {
             return;
         }
@@ -322,17 +344,46 @@ impl Books {
                 slot.old_bytes = 0;
             }
             r.open += 1;
-            self.queues[queue].recorded.push((id, kind));
+            let list = self.queues[queue].lists.entry(list_id).or_default();
+            if std::mem::take(&mut list.submitted) {
+                list.uses.clear();
+            }
+            let placement = slot.placement;
+            list.uses.push(Use {
+                id,
+                kind,
+                placement,
+            });
+            let Room {
+                id: heap, offset, ..
+            } = slot.room;
+            self.report(Outcome::SlotUsed {
+                resource: id,
+                queue: queue_id,
+                list: list_id,
+                heap,
+                offset,
+            });
         }
     }
 
-    /// The uses recorded for `queue` will never be submitted.
-    pub fn throw_away(&mut self, queue: usize) {
-        let Some(q) = self.queues.get_mut(queue) else {
-            return;
-        };
-        for (id, kind) in std::mem::take(&mut q.recorded) {
-            self.close_use(id, kind, queue, None);
+    /// A command list will not be submitted, or not again.
+    pub fn throw_away(&mut self, queue: usize, list: Option<ListId>) {
+        let list = self
+            .queues
+            .get_mut(queue)
+            .and_then(|q| q.lists.remove(&list));
+        for used in list
+            .filter(|l| !l.submitted)
+            .into_iter()
+            .flat_map(|l| l.uses)
+        {
+            if self.has(Bug::DiscardDropsOtherHolds)
+                && let Some(r) = self.resources.get_mut(&used.id)
+            {
+                r.open = r.open.min(1);
+            }
+            self.close_use(used, queue, None);
         }
     }
 
@@ -669,32 +720,66 @@ impl Books {
         Ok(())
     }
 
-    /// Turns the uses recorded for `queue` into a batch: zeroes slots with old
-    /// contents and waits for other queues. Uses that cannot be made safe are left
-    /// out. Until the batch is closed, all its slots stay.
-    pub fn prepare(&mut self, queue: usize) -> Batch {
-        let recorded = std::mem::take(&mut self.queues[queue].recorded);
+    /// Whether the slot that a use refers to still belongs to its resource.
+    fn holds(&self, used: &Use) -> bool {
+        let slot = self.resources.get(&used.id).and_then(|r| r.slot.as_ref());
+        slot.is_some_and(|slot| slot.placement == used.placement)
+    }
+
+    /// Takes the uses of a command list that is submitted. They hold their slots until
+    /// they are closed.
+    ///
+    /// A list keeps no slots between two submissions. If the application has let go of
+    /// something in the meantime, it should not have submitted the list again.
+    fn take_uses(&mut self, queue: usize, list: Option<ListId>) -> (Vec<Use>, bool) {
+        let lists = &mut self.queues[queue].lists;
+        if list.is_none() {
+            return (lists.remove(&list).unwrap_or_default().uses, false);
+        }
+        let Some(found) = lists.get_mut(&list) else {
+            return (Vec::new(), false);
+        };
+        let mut uses = found.uses.clone();
+        let again = std::mem::replace(&mut found.submitted, true);
+        if again {
+            uses.retain(|used| self.holds(used));
+            for used in &uses {
+                if let Some(r) = self.resources.get_mut(&used.id) {
+                    r.open += 1;
+                }
+            }
+        }
+        (uses, again)
+    }
+
+    /// Turns a command list into a batch: zeroes slots with old contents and waits for
+    /// other queues. Uses that cannot be made safe are left out. Until the batch is
+    /// closed, all its slots stay.
+    pub fn prepare(&mut self, queue: usize, list: Option<ListId>) -> Batch {
+        let (recorded, again) = self.take_uses(queue, list);
         let mut batch = Batch {
             queue,
             uses: Vec::new(),
+            again,
             accesses: Vec::new(),
         };
         let mut uploaded = BTreeSet::new();
-        for (id, kind) in recorded {
+        for used in recorded {
+            let Use {
+                id,
+                kind,
+                placement,
+            } = used;
             if kind == AccessKind::WriteAll {
                 uploaded.insert(id);
             }
             let zeroed = uploaded.contains(&id) || self.zero(id, queue).is_ok();
             if zeroed && self.wait_for_others(id, kind, queue).is_ok() {
-                batch.uses.push((id, kind));
-                let slot = self.resources[&id].slot.as_ref();
-                batch.accesses.extend(slot.map(|s| Access {
-                    placement: s.placement,
-                    kind,
-                }));
+                batch.uses.push(used);
+                batch.accesses.push(Access { placement, kind });
             } else {
                 uploaded.remove(&id);
-                self.close_use(id, kind, queue, None);
+                self.close_use(used, queue, None);
             }
         }
         batch
@@ -748,6 +833,10 @@ impl Books {
             AccessKind::WritePart | AccessKind::WriteAll if self.has(Bug::WriteIgnoresReads) => {
                 slot.written.into_iter().collect()
             }
+            AccessKind::WritePart | AccessKind::WriteAll if self.has(Bug::WriteIgnoresWrites) => {
+                let used = slot.used.0.iter().copied();
+                used.filter(|last| slot.written != Some(*last)).collect()
+            }
             AccessKind::WritePart | AccessKind::WriteAll => slot.used.0.clone(),
         };
         let mut others = before.into_iter().filter(|(on, _)| *on != queue);
@@ -756,16 +845,19 @@ impl Books {
 
     /// Notes the fence value that a batch is finished with, or that it never ran.
     pub fn close(&mut self, batch: &Batch, value: Option<u64>) {
-        for &(id, kind) in &batch.uses {
-            self.close_use(id, kind, batch.queue, value);
+        let forget = batch.again && self.has(Bug::ResubmissionForgotten);
+        for &used in &batch.uses {
+            self.close_use(used, batch.queue, value.filter(|_| !forget));
         }
     }
 
-    fn close_use(&mut self, id: ResourceId, kind: AccessKind, queue: usize, value: Option<u64>) {
+    fn close_use(&mut self, used: Use, queue: usize, value: Option<u64>) {
+        let Use { id, kind, .. } = used;
         let Some(r) = self.resources.get_mut(&id) else {
             return;
         };
-        r.open -= 1;
+        // Never too low without a bug.
+        r.open = r.open.saturating_sub(1);
         if let (Some(value), Some(slot)) = (value, &mut r.slot) {
             slot.note_use(queue, value, self.config.bug);
             if matches!(kind, AccessKind::WritePart | AccessKind::WriteAll) {
@@ -793,7 +885,9 @@ impl Books {
     /// Waits for the GPU and gives back what it can. True if nothing is left.
     pub fn give_everything_back(&mut self) -> bool {
         for i in 0..self.queues.len() {
-            self.throw_away(i);
+            for list in self.queues[i].lists.keys().copied().collect::<Vec<_>>() {
+                self.throw_away(i, list);
+            }
             if self.queues[i].owed && self.signal(i).is_err() {
                 continue;
             }

@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use ugv_cli::{RuleSettings, Target};
 use ugv_core::{AccessKind, Factory, Harness, InputLog, MemoryReport, OutcomeSink, Subject};
 use ugv_judge::CustomRule;
-use ugv_trace::{Input, Memory, Outcome, ResourceDesc, ResourceId, UseKind};
+use ugv_trace::{Input, ListId, Memory, Outcome, ResourceDesc, ResourceId, UseKind};
 
 struct Adapter {
     outcomes: Arc<dyn OutcomeSink>,
@@ -46,11 +46,11 @@ impl State {
         }
     }
 
-    fn use_resource(&mut self, id: ResourceId, queue: u32, kind: AccessKind) {
+    fn use_resource(&mut self, id: ResourceId, list: (usize, Option<ListId>), kind: AccessKind) {
         if let Some(known) = self.known.get_mut(&id) {
             known.gone = false;
             let shape = (known.desc.bytes, known.desc.alignment, known.desc.pool);
-            self.regions.use_resource(id, shape, queue as usize, kind);
+            self.regions.use_resource(id, shape, list, kind);
         }
     }
 }
@@ -78,21 +78,33 @@ impl Subject for Adapter {
             Input::Unpinned { id } => {
                 state.change(id, |known| known.pins = known.pins.saturating_sub(1));
             }
-            Input::WholeUpload { id, queue, .. } => {
-                state.use_resource(id, queue.0, AccessKind::WriteAll);
+            Input::WholeUpload { id, queue, list } => {
+                let list = (queue.0 as usize, list);
+                state.use_resource(id, list, AccessKind::WriteAll);
             }
             Input::FirstUse {
-                id, queue, kind, ..
+                id,
+                queue,
+                kind,
+                list,
             } => {
                 let kind = match kind {
                     UseKind::Upload => AccessKind::WritePart,
                     UseKind::View | UseKind::Copy => AccessKind::Read,
                     UseKind::Barrier => AccessKind::Touch,
                 };
-                state.use_resource(id, queue.0, kind);
+                state.use_resource(id, (queue.0 as usize, list), kind);
             }
-            Input::Submitted { queue, .. } => state.regions.submit(queue.0 as usize),
-            Input::Discarded { queue, .. } => state.regions.throw_away(queue.0 as usize),
+            Input::Submitted { queue, list, .. } => {
+                state.regions.submit(queue.0 as usize, list);
+                if list.is_none() {
+                    // The next uses belong to another list, which has no number either.
+                    state.regions.throw_away(queue.0 as usize, list);
+                }
+            }
+            Input::Discarded { queue, list } => {
+                state.regions.throw_away(queue.0 as usize, list);
+            }
             _ => {}
         }
     }

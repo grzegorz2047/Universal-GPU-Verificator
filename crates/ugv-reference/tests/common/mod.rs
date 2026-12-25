@@ -23,6 +23,8 @@ pub struct Findings {
     pub unordered_writes: u64,
     /// Slots of pinned resources that were freed before the end.
     pub pins_broken: u64,
+    /// Slots that were freed although a command list uses them that is not submitted yet.
+    pub taken_from_lists: u64,
     /// Calls that no correct code makes.
     pub misuse: u64,
     /// Resources that were still dead a second after the grace period, counted from
@@ -78,7 +80,9 @@ struct State {
     old: Vec<Range>,
     dead: BTreeMap<ResourceId, Nanos>,
     /// Uses that are recorded but not submitted.
-    open: BTreeMap<QueueId, BTreeSet<ResourceId>>,
+    open: BTreeMap<(QueueId, Option<ListId>), BTreeSet<ResourceId>>,
+    /// What the lists use that are not submitted, as the code reports it.
+    held: BTreeMap<(QueueId, Option<ListId>), BTreeSet<ResourceId>>,
     pins: BTreeMap<ResourceId, u32>,
     ending: bool,
 }
@@ -86,11 +90,15 @@ struct State {
 impl State {
     fn input(&mut self, at_ns: Nanos, input: &Input) {
         match *input {
-            Input::FirstUse { id, queue, .. } | Input::WholeUpload { id, queue, .. } => {
-                self.open.entry(queue).or_default().insert(id);
+            Input::FirstUse {
+                id, queue, list, ..
             }
-            Input::Submitted { queue, .. } | Input::Discarded { queue, .. } => {
-                for id in self.open.remove(&queue).unwrap_or_default() {
+            | Input::WholeUpload { id, queue, list } => {
+                self.open.entry((queue, list)).or_default().insert(id);
+            }
+            Input::Submitted { queue, list, .. } | Input::Discarded { queue, list } => {
+                self.held.remove(&(queue, list));
+                for id in self.open.remove(&(queue, list)).unwrap_or_default() {
                     if let Some(at) = self.dead.get_mut(&id) {
                         *at = at_ns;
                     }
@@ -196,6 +204,16 @@ impl State {
                 self.dead.remove(&resource);
                 let pinned = self.pins.get(&resource).is_some_and(|n| *n > 0);
                 self.found.pins_broken += u64::from(pinned && !self.ending);
+                let held = self.held.values().any(|list| list.contains(&resource));
+                self.found.taken_from_lists += u64::from(held && !self.ending);
+            }
+            Outcome::SlotUsed {
+                resource,
+                queue,
+                list,
+                ..
+            } => {
+                self.held.entry((queue, list)).or_default().insert(resource);
             }
             Outcome::StepDone { examined } if !self.first_queue_finished => {
                 let most = &mut self.found.seen.examined_early;
