@@ -2205,3 +2205,299 @@ fn after_a_wrong_name_a_late_one_can_still_mean_the_work_that_runs() {
     // Without that, it was known.
     assert_eq!(with(&[&used, &in_a, &work, MOVED]), Nothing);
 }
+
+/// Judges a file after `change` was made to its records.
+fn judge_changed(text: &str, change: impl Fn(&mut Vec<String>)) -> Verdict {
+    let mut records: Vec<String> = text.lines().map(str::to_owned).collect();
+    let head = records.remove(0);
+    records.retain(|record| !record.contains(r#""end""#));
+    change(&mut records);
+    let records: Vec<&str> = records.iter().map(String::as_str).collect();
+    judge(&head, &records)
+}
+
+const RULE_1_OPEN: [(Rule, u64); 1] = [(Rule::ReuseAfterFence, 1)];
+const GIVEN_UP: &str = "either the work uses memory that was given up";
+
+#[test]
+fn a_single_completion_with_the_time_from_the_first_list_is_the_end_of_all() {
+    let text = include_str!("recordings/time-from-the-first-list.jsonl");
+    let verdict = judge_file(text);
+    assert_eq!(only_open(&verdict), []);
+    assert!(passed(&verdict).contains(&Rule::ReuseAfterFence));
+    // Without later work, the completion of the second list can still be missing.
+    let verdict = judge_changed(text, |records| records.truncate(records.len() - 2));
+    assert_eq!(only_open(&verdict), RULE_1_OPEN);
+    let message = &verdict.open_cases[0].message;
+    assert!(message.contains("`fence-completed`"), "{message}");
+    // The number is used again while the first work runs, and nothing tells of the end.
+    let verdict = judge_changed(text, |records| {
+        let other = records[3].replace(r#""submission":1"#, r#""submission":7"#);
+        records.insert(4, other);
+    });
+    assert_eq!(only_open(&verdict), RULE_1_OPEN);
+}
+
+#[test]
+fn a_late_name_without_a_list_stays_with_the_work_that_it_is_about() {
+    let text = include_str!("recordings/named-after-the-submission-without-a-list.jsonl");
+    let reused_at_4 = |verdict: &Verdict| {
+        assert_eq!(broken(verdict), [(Rule::ReuseAfterFence, 1)]);
+        assert_eq!(verdict.violations[0].seq, 4);
+        assert_eq!((verdict.ignored_names, &verdict.open[..]), (0, &[][..]));
+    };
+    reused_at_4(&judge_file(text));
+    let used =
+        |id: u64| format!(r#"{{"t":10500,"type":"first-use","id":{id},"queue":0,"kind":"view"}}"#);
+    let new = r#"{"t":10500,"type":"slot-allocated","resource":4,"heap":0,"offset":196608,"bytes":65536}"#;
+    let (work, away) = (
+        r#"{"t":10500,"type":"submitted","queue":0,"submission":2}"#,
+        r#"{"t":10500,"type":"discarded","queue":0}"#,
+    );
+    // The name comes when other work was begun, submitted or thrown away.
+    for more in [&[][..], &[work], &[away]] {
+        reused_at_4(&judge_changed(text, |records| {
+            let mut other = vec![new.to_owned(), used(4)];
+            other.extend(more.iter().map(|record| (*record).to_owned()));
+            records.splice(10..10, other);
+        }));
+    }
+    // It comes twice.
+    reused_at_4(&judge_changed(text, |records| {
+        records.insert(11, records[10].clone());
+    }));
+    // Whether the work uses the new slot is open, but not more.
+    let verdict = judge_changed(text, |records| {
+        let end = records.pop().expect("a completion");
+        let free = r#"{"t":12500,"type":"slot-freed","resource":1,"heap":0,"offset":131072,"bytes":65536}"#;
+        let taken = r#"{"t":12500,"type":"slot-allocated","resource":5,"heap":0,"offset":131072,"bytes":65536}"#;
+        records.extend([free.to_owned(), taken.to_owned(), end]);
+    });
+    assert_eq!(broken(&verdict), [(Rule::ReuseAfterFence, 1)]);
+    assert_eq!(verdict.open, RULE_1_OPEN);
+    // Without any use on the queue, it is wrong.
+    let verdict = judge_changed(text, |records| {
+        records.remove(7);
+    });
+    assert_eq!(verdict.first_ignored_names[0].why, Misnamed::NoUse);
+}
+
+#[test]
+fn work_that_names_memory_of_another_resource_is_open() {
+    let text = include_str!("recordings/memory-of-another-resource-named.jsonl");
+    let verdict = judge_file(text);
+    assert_eq!(only_open(&verdict), RULE_1_OPEN);
+    let case = &verdict.open_cases[0];
+    assert_eq!((case.resource.map(|r| r.0), case.seq), (Some(1), 15));
+    assert!(case.message.contains("r2 has got the memory"), "{case:?}");
+    assert!(case.message.contains(GIVEN_UP), "{case:?}");
+    // It is counted apart from names that fit nowhere, with the release and the new owner.
+    assert_eq!((verdict.ignored_names, verdict.lost_slots_named), (0, 1));
+    let name = verdict.first_lost_slots_named[0];
+    let lost = |now: Option<u64>| Misnamed::Lost {
+        freed_seq: 7,
+        freed_at_ns: 5_000_000,
+        now_of: now.map(ugv_trace::ResourceId),
+    };
+    assert_eq!((name.seq, name.why), (14, lost(Some(2))));
+    assert_eq!(
+        name.to_string(),
+        "`slot-used` says that list 3 for q0 uses r1 at 0x0 of h0, but r1 lost that slot at \
+         sequence 7 (5.000 ms), and the memory belongs to r2 now, so either the work uses \
+         memory that was given up, or the record is wrong"
+    );
+    // The name comes before the use, or after the submission.
+    for at in [13, 15] {
+        let verdict = judge_changed(text, |records| {
+            let name = records.remove(14);
+            records.insert(at, name);
+        });
+        assert_eq!(only_open(&verdict), RULE_1_OPEN, "{at}");
+        assert_eq!(verdict.lost_slots_named, 1);
+    }
+    // Later, the right one comes.
+    let verdict = judge_changed(text, |records| {
+        let slot =
+            r#"{"type":"slot-allocated","resource":1,"heap":0,"offset":65536,"bytes":65536}"#;
+        let name =
+            r#"{"type":"slot-used","resource":1,"queue":0,"heap":0,"offset":65536,"list":3}"#;
+        records.splice(15..15, [slot.to_owned(), name.to_owned()]);
+    });
+    assert_eq!(only_open(&verdict), []);
+    // Nobody else has the memory, or only once the work is finished.
+    let verdict = judge_changed(text, |records| drop(records.drain(8..13)));
+    assert_eq!(only_open(&verdict), []);
+    assert_eq!(verdict.first_lost_slots_named[0].why, lost(None));
+    // Somebody gets it while the work runs.
+    let verdict = judge_changed(text, |records| {
+        let slot = records[9].clone();
+        records.drain(8..13);
+        records.insert(11, slot);
+    });
+    assert_eq!(only_open(&verdict), RULE_1_OPEN);
+    assert!(verdict.open_cases[0].message.contains(GIVEN_UP));
+}
+
+#[test]
+fn work_for_a_resource_that_lost_its_memory_and_got_none_is_open() {
+    let text = include_str!("recordings/memory-of-another-resource-named.jsonl");
+    let unnamed = |records: &mut Vec<String>| {
+        records.remove(14);
+    };
+    let verdict = judge_changed(text, unnamed);
+    assert_eq!(only_open(&verdict), RULE_1_OPEN);
+    let message = &verdict.open_cases[0].message;
+    assert!(message.contains(GIVEN_UP), "{message}");
+    assert!(message.contains("the use was left out"), "{message}");
+    // A record that fits nowhere does not hide it.
+    let verdict = judge_changed(text, |records| {
+        records[14] = records[14].replace(r#""offset":0"#, r#""offset":256"#);
+    });
+    assert_eq!(only_open(&verdict), RULE_1_OPEN);
+    assert_eq!((verdict.ignored_names, verdict.lost_slots_named), (1, 0));
+    // The work is thrown away, or the resource gets memory for it.
+    let verdict = judge_changed(text, |records| {
+        unnamed(records);
+        records[14] = in_list(3, THROWN_AWAY);
+    });
+    assert_eq!(only_open(&verdict), []);
+    let verdict = judge_changed(text, |records| {
+        records[14] = MOVED.to_owned();
+    });
+    assert_eq!(only_open(&verdict), []);
+    // The resource never had any memory.
+    let verdict = judge_changed(text, |records| {
+        unnamed(records);
+        records[13] = records[13].replace(r#""id":1"#, r#""id":7"#);
+    });
+    assert_eq!(only_open(&verdict), []);
+}
+
+#[test]
+fn an_older_slot_that_is_named_after_its_release_is_open() {
+    let text = include_str!("recordings/older-slot-named-after-its-release.jsonl");
+    let verdict = judge_file(text);
+    assert_eq!(only_open(&verdict), RULE_1_OPEN);
+    assert_eq!((verdict.ignored_names, verdict.lost_slots_named), (0, 1));
+    let message = &verdict.open_cases[0].message;
+    assert!(message.contains("at 0x0..0x10000"), "{message}");
+    assert!(message.contains(GIVEN_UP), "{message}");
+    // Before the submission, and for work that had a name.
+    let name = 6;
+    for right in [false, true] {
+        let verdict = judge_changed(text, |records| {
+            let wrong = records.remove(name);
+            records.insert(5, wrong.clone());
+            if right {
+                records.insert(3, wrong.replace(r#""offset":0"#, r#""offset":65536"#));
+            }
+        });
+        assert_eq!(only_open(&verdict), RULE_1_OPEN);
+    }
+    // Without a list.
+    let verdict = judge_changed(text, |records| {
+        for record in records {
+            *record = record.replace(r#","list":1"#, "");
+        }
+    });
+    assert_eq!(only_open(&verdict), RULE_1_OPEN);
+    // The id was used again, and the new resource has the same place.
+    let old = [NEW, A, USED, FREE_A, B, FREE_B, NEW, A, IN_A, WORK, DONE];
+    let records = listed(&old);
+    let records: Vec<&str> = records.iter().map(String::as_str).collect();
+    let verdict = judge(&LIFE.replace(r#","shutdown""#, ""), &records);
+    assert_eq!(only_open(&verdict), RULE_1_OPEN);
+    assert_eq!((verdict.ignored_names, verdict.lost_slots_named), (0, 1));
+}
+
+#[test]
+fn a_placement_over_several_slots_reports_the_doubt_about_each() {
+    let text = include_str!("recordings/one-placement-over-two-slots.jsonl");
+    let verdict = judge_file(text);
+    assert_eq!(broken(&verdict), [(Rule::ReuseAfterFence, 1)]);
+    assert_eq!(verdict.open, RULE_1_OPEN);
+    assert_eq!(verdict.open_cases[0].resource.map(|r| r.0), Some(2));
+    // The same with two placements.
+    let two = judge_changed(text, |records| {
+        let both = &records[10];
+        let first = both.replace("131072", "65536");
+        let second = first
+            .replace(r#""resource":3"#, r#""resource":4"#)
+            .replace(r#""offset":0"#, r#""offset":65536"#);
+        records.splice(10..11, [first, second]);
+    });
+    assert_eq!(broken(&two), broken(&verdict));
+    assert_eq!(two.open, verdict.open);
+    // The doubt is about which slot the work uses.
+    let slot_7 = MOVED.replace(r#""resource":1"#, r#""resource":7"#);
+    let use_7 = in_list(1, &USED.replace(r#""id":1"#, r#""id":7"#));
+    let (used, wrong, work) = (in_list(1, USED), in_list(1, WRONG), in_list(1, WORK));
+    let both = B.replace("65536", "131072");
+    let (free, work) = (
+        FREE_MOVED.replace(r#""resource":1"#, r#""resource":7"#),
+        &work[..],
+    );
+    let records = [
+        A, &slot_7, &used, &wrong, &use_7, work, FREE_A, &free, &both, DONE,
+    ];
+    let verdict = judge(&LIFE.replace(r#","shutdown""#, ""), &records);
+    assert_eq!(broken(&verdict), [(Rule::ReuseAfterFence, 1)]);
+    assert_eq!(verdict.open, RULE_1_OPEN);
+}
+
+#[test]
+fn short_times_tell_which_work_a_completion_is_about() {
+    // Two lists every 10 ms with one completion for both, all with the same number. The work
+    // takes less than 1 ms.
+    let frames = |delay: u64, reuse_early: bool| {
+        let mut records = vec![A.to_owned()];
+        for n in 0..4_u64 {
+            let start = n * 10_000_000;
+            let list = |i: u64| 2 * n + i;
+            let last = n == 2;
+            for i in 1..=2 {
+                let id = 1;
+                if !last || i == 2 {
+                    records.push(format!(
+                        r#"{{"t":{start},"type":"first-use","id":{id},"queue":0,"kind":"view","list":{}}}"#,
+                        list(i)
+                    ));
+                }
+                records.push(format!(
+                    r#"{{"t":{start},"type":"submitted","queue":0,"submission":1,"list":{}}}"#,
+                    list(i)
+                ));
+            }
+            let done = format!(
+                r#"{{"t":{},"type":"fence-completed","queue":0,"submission":1,"delay_ns":{delay}}}"#,
+                start + 400_000
+            );
+            let taken = [FREE_A, B].map(str::to_owned);
+            if last && reuse_early {
+                records.extend(taken);
+                records.push(done);
+                break;
+            }
+            records.push(done);
+            if last {
+                records.extend(taken);
+                records.push(at(30, NEXT_STEP));
+                break;
+            }
+        }
+        records
+    };
+    let judged = |records: Vec<String>| {
+        let records: Vec<&str> = records.iter().map(String::as_str).collect();
+        judge(&LIFE.replace(r#","shutdown""#, ""), &records)
+    };
+    let verdict = judged(frames(400_000, false));
+    assert_eq!(only_open(&verdict), []);
+    assert!(passed(&verdict).contains(&Rule::ReuseAfterFence));
+    let verdict = judged(frames(400_000, true));
+    assert_eq!(broken(&verdict), [(Rule::ReuseAfterFence, 1)]);
+    // Nothing was measured.
+    for delay in [0, 1] {
+        assert_eq!(only_open(&judged(frames(delay, false))), RULE_1_OPEN);
+    }
+}

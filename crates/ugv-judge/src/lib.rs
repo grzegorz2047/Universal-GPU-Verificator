@@ -102,6 +102,12 @@
 //!
 //! * A `slot-used` that says nothing is counted in [`Verdict::ignored_names`]. The uses that
 //!   it was perhaps meant for can mean every slot of the resource.
+//! * A `slot-used` for a slot that the resource has lost is counted in
+//!   [`Verdict::lost_slots_named`]. Either the record is wrong, or the work uses memory that
+//!   was given up. If another resource had the memory before the work was finished, that is an
+//!   open case.
+//! * The same goes for work that was submitted for a resource that had lost all its slots and
+//!   gets none. If the program has left the use out, nothing is wrong.
 //! * Work can have the number of earlier work that still runs. If the completions tell by
 //!   their `delay_ns` which work they are about, everything is certain.
 //! * If several lists have the same submission number and several completions, the first one
@@ -111,9 +117,12 @@
 //!   open case, too.
 //! * A single completion for several lists is the end of all for rule 1. Dead memory of the
 //!   later lists is an open case until work with another number is finished on the same
-//!   queue, as the recording can have ended before their own completion.
+//!   queue, as the recording can have ended before their own completion. If its `delay_ns`
+//!   points to the first list, reuse of the memory of the others is an open case until then,
+//!   too.
 //! * If `delay_ns` makes no sense, as when more completions are told to a submission than it
-//!   has lists, all lists with this number since the last work with another number count as
+//!   has lists, or a submission is left out because the time was measured from the first of
+//!   several lists, all lists with this number since the last work with another number count as
 //!   submitted together.
 //! * A `ResourceEnded` that can mean another resource, see below. If the resource is pinned
 //!   after such a report and then loses its memory, that is an open case of rule 1.
@@ -248,7 +257,12 @@
 //! * Dead memory that stays until its own of as many completions as lists with the same
 //!   `submission`, although the first one meant all lists.
 //! * A `slot-used` that names the wrong slot, if the resource has that one, too. The same
-//!   goes for a wrong list or queue in which the resource is used as well.
+//!   goes for a wrong list or queue in which the resource is used as well. Without lists, that
+//!   is every queue on which it was ever used.
+//! * A use of memory that the resource has lost, if it has another slot or gets one later, and
+//!   no `slot-used` names the lost one.
+//! * More work that uses a slot after its release, once one such case was reported for the
+//!   slot. Each slot is reported once.
 //! * Which of several `slot-used` is wrong if one of them is. If two for the same resource
 //!   are wrong in a row, a right one can be taken for the wrong uses.
 //! * The memory figures of snapshots. They are compared in a replay only.

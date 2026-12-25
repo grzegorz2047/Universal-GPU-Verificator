@@ -8,6 +8,11 @@
 //!
 //! The times only count if they make sense as a whole: they have to name the submissions one
 //! after the other, without leaving any out, and none more often than it has lists.
+//!
+//! A program can also measure the time from the first of several lists. Then the time points
+//! to that one, and nothing ever names the others. So they are perhaps finished, too, and if
+//! there is only one completion for lists that follow each other on the queue, and none can
+//! be missing, it is the end of all.
 
 use crate::Nanos;
 use std::collections::{BTreeMap, BTreeSet};
@@ -15,8 +20,11 @@ use std::ops::Range;
 use ugv_trace::{Input, QueueId, Record, Recorded, SubmissionId};
 
 /// Submissions that are closer than this can not be told apart by the time that their work
-/// took. If no work took longer, nobody has measured it.
+/// took.
 const CLOSE: Nanos = 1_000_000;
+
+/// If no work took this long, nobody has measured it.
+const MEASURED: Nanos = 1_000;
 
 /// How far a queue is after a completion.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -105,7 +113,7 @@ impl Number {
     fn finished_groups(&self) -> Vec<(Range<usize>, usize)> {
         let groups = self.groups();
         let mut found: Vec<(Range<usize>, usize)> = Vec::new();
-        let measured = self.completions.iter().any(|c| c.took >= CLOSE);
+        let measured = self.completions.iter().any(|c| c.took >= MEASURED);
         let fits = measured
             && self.completions.iter().all(|completion| {
                 let group = Self::told(completion, &groups);
@@ -131,19 +139,33 @@ impl Number {
     /// finished, it is `over`: there is no other completion that is still to come.
     fn close(self, over: bool, reaches: &mut BTreeMap<usize, Reach>) {
         let point = |i: usize| self.submissions[i].point;
+        // One submission of several lists.
+        let together = |lists: Range<usize>| {
+            point(lists.end - 1) - point(lists.start) == (lists.len() - 1) as u64
+        };
         let mut completions = self.completions.iter();
         let mut groups = self.finished_groups().into_iter().peekable();
         while let Some((lists, count)) = groups.next() {
-            let over = over || groups.peek().is_some();
+            let last = groups.peek().is_none();
+            let over = over || !last;
             for (n, completion) in completions.by_ref().take(count).enumerate() {
-                let end = point(lists.end.min(completion.before) - 1);
+                let all = completion.before;
+                let mut end = lists.end.min(all);
+                // No time names the lists after that.
+                if last && end < all && over && self.completions.len() == 1 && together(0..all) {
+                    end = all;
+                }
                 let first = point(lists.start + n);
                 let reach = Reach {
                     // One for all, unless another one is missing.
-                    certain: if count == 1 && over { end } else { first },
-                    known: if count == 1 { end } else { first },
-                    perhaps: end,
-                    one_for_each: count == lists.len(),
+                    certain: if count == 1 && over {
+                        point(end - 1)
+                    } else {
+                        first
+                    },
+                    known: if count == 1 { point(end - 1) } else { first },
+                    perhaps: point(if last { all } else { end } - 1),
+                    one_for_each: count == lists.len() && (!last || end == all),
                 };
                 reaches.insert(completion.record, reach);
             }

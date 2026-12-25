@@ -40,7 +40,11 @@ mod plan;
 ///   the time may be off by a quarter of the distance. The times have to make sense
 ///   together: they name the submissions one after the other without a gap, and none more
 ///   often than it has lists. If they do not, or tell nothing, the completions are counted
-///   as if all lists had been submitted together.
+///   as if all lists had been submitted together. Nothing was measured if no work took 1 µs.
+/// * The time can also be that from the first of several lists. So if no completion names the
+///   last submissions, the last one before it perhaps means them, too. It means them for
+///   certain if it is the only one, they follow each other on the queue, work with another
+///   number is finished later, and the recording lost no records.
 /// * Zeroing and waits between queues are not derived. So nothing is said about reads
 ///   of old contents or about writes that do not wait for earlier work.
 /// * [`Stage::Finish`] comes at the end if the recording contains
@@ -85,9 +89,15 @@ mod plan;
 ///   those with the name of another slot, as they were perhaps changed. The same goes for
 ///   the uses of the owner in this list if the slot belongs to another resource. Each such
 ///   record is reported as [`NameIgnored`](BackendOp::NameIgnored);
+/// * such a record names a slot that the resource has lost
+///   ([`Misnamed::Lost`](crate::Misnamed::Lost)). Then the use can mean this one, too;
+/// * the resource had lost all its slots when the use was recorded, nothing names a slot, and
+///   it gets none. If the use was not left out, it means the last slot that the resource had;
 /// * the first name for a use comes after the submission, and the slot was allocated after
 ///   it, although the resource had one before or something else was submitted or recorded
-///   about it in between. It names the slot for the next submission for certain.
+///   about it in between. It names the slot for the next submission of the list for certain.
+///   Without a list, a name is about the last work on the queue that uses the resource, and
+///   there is no next submission.
 ///
 /// [`Recorded`](BackendOp::Recorded) and [`RecordedOver`](BackendOp::RecordedOver) tell
 /// which slots have to stay for work that is not submitted yet, in the same way. They are

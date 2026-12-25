@@ -8,7 +8,7 @@ use crate::{IgnoredName, JudgeConfig, Rule, Status, Verdict, Violation};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use ugv_core::{
-    Access, AccessKind, BackendError, BackendOp, Call, Earlier, Event, Nanos, Observed,
+    Access, AccessKind, BackendError, BackendOp, Call, Earlier, Event, Misnamed, Nanos, Observed,
     PlacementId, Stage, StaleCause,
 };
 use ugv_trace::{Content, HeapId, Outcome, QueueId, ResourceId, Snapshot};
@@ -279,6 +279,9 @@ pub(crate) struct State {
     /// In a recording: names of slots that say nothing, and the first of them.
     ignored_names: u64,
     first_ignored_names: Vec<IgnoredName>,
+    /// The same for slots that the resource had before.
+    lost_slots_named: u64,
+    first_lost_slots_named: Vec<IgnoredName>,
     /// The code is told to give everything back.
     finishing: bool,
     /// Slots and heaps that were part of a mistake. Their end is no further one.
@@ -301,7 +304,7 @@ fn list(work: &[Work]) -> String {
     work.join(" and ")
 }
 
-fn ms(ns: Nanos) -> String {
+pub(crate) fn ms(ns: Nanos) -> String {
     format!("{}.{:03} ms", ns / 1_000_000, ns / 1_000 % 1_000)
 }
 
@@ -402,6 +405,8 @@ impl State {
             open_cases,
             ignored_names: self.ignored_names,
             first_ignored_names: self.first_ignored_names.clone(),
+            lost_slots_named: self.lost_slots_named,
+            first_lost_slots_named: self.first_lost_slots_named.clone(),
         }
     }
 
@@ -595,9 +600,15 @@ impl State {
                 offset,
                 why,
             } => {
-                self.ignored_names += 1;
-                if self.first_ignored_names.len() < self.config.list_at_most {
-                    self.first_ignored_names.push(IgnoredName {
+                let (count, first) = match why {
+                    Misnamed::Lost { .. } => {
+                        (&mut self.lost_slots_named, &mut self.first_lost_slots_named)
+                    }
+                    _ => (&mut self.ignored_names, &mut self.first_ignored_names),
+                };
+                *count += 1;
+                if first.len() < self.config.list_at_most {
+                    first.push(IgnoredName {
                         seq: self.seq,
                         at_ns: self.at,
                         resource,
@@ -762,10 +773,10 @@ impl State {
             self.reused_between_completions(id, (heap, start, end), freed);
         } else {
             let running = certain;
-            let freed = freed.into_iter();
-            let freed = freed.filter(|(.., uses)| !sure(&uses.beyond(&self.known)).is_empty());
-            let freed: Vec<_> = freed.map(|(id, ..)| id).collect();
-            self.blame_slots(freed);
+            let (blamed, others): (Vec<_>, Vec<_>) = freed
+                .into_iter()
+                .partition(|(.., uses)| !sure(&uses.beyond(&self.known)).is_empty());
+            self.blame_slots(blamed.into_iter().map(|(id, ..)| id));
             self.broken(
                 Rule::ReuseAfterFence,
                 About::Range(heap, start, end),
@@ -779,7 +790,8 @@ impl State {
                     )
                 },
             );
-            return;
+            // The new one can cover other slots, too.
+            self.reused_between_completions(id, (heap, start, end), others);
         }
         if reused && running.is_empty() {
             self.check(Rule::ReuseAfterFence);

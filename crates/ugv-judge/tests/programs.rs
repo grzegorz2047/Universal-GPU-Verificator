@@ -32,8 +32,20 @@ enum Tells {
     Everything,
     /// Only lists.
     Lists,
+    /// Only slots. Then the program has one open list for each queue.
+    Slots,
     /// Neither. Then the program has one open list for each queue.
     Little,
+}
+
+impl Tells {
+    fn lists(self) -> bool {
+        matches!(self, Self::Everything | Self::Lists)
+    }
+
+    fn slots(self) -> bool {
+        matches!(self, Self::Everything | Self::Slots)
+    }
 }
 
 /// A slot by the order of the allocations.
@@ -127,6 +139,14 @@ struct Program {
     /// often it was.
     slips: bool,
     slipped: u64,
+    /// It measures `delay_ns` from the first list of a submission, and the lists come some
+    /// time after each other.
+    from_first: bool,
+    /// Sometimes it uses memory that the resource had before, and says so. This often it did.
+    stale: bool,
+    stale_uses: u64,
+    /// For what was added later, so that the other programs stay as they were.
+    extra: Rng,
     records: Vec<Recorded<Record>>,
     now: u64,
     resources: BTreeMap<u64, Resource>,
@@ -165,7 +185,7 @@ impl Program {
         let mut rng = Rng::new(seed);
         let late = rng.percent(25);
         let one_for_each = rng.percent(33);
-        let slips = tells == Tells::Everything && rng.percent(33);
+        let slips = tells.slots() && rng.percent(33);
         let pause = if rng.percent(50) { 20 } else { 200 } * 1_000_000;
         let numbers = [u64::MAX, u64::MAX, 3, 1][rng.below(4) as usize];
         let delays = [Delay::Rounded, Delay::OfGpu, Delay::None, Delay::None];
@@ -174,7 +194,14 @@ impl Program {
         let evicts = rng.percent(20);
         let names_late = rng.percent(50);
         let tardy = rng.percent(33);
+        let mut extra = Rng::new(!seed);
+        let from_first = !one_for_each && extra.percent(33);
+        let stale = careless && !late && !evicts && tells.slots() && extra.percent(33);
         let mut program = Self {
+            from_first,
+            stale,
+            stale_uses: 0,
+            extra,
             seed,
             rng,
             forgetful: careless,
@@ -254,7 +281,7 @@ impl Program {
     }
 
     fn list_id(&self, number: u64) -> Option<ListId> {
-        ListId::new(number).filter(|_| self.tells != Tells::Little)
+        ListId::new(number).filter(|_| self.tells.lists())
     }
 
     /// The memory is dead, and nothing uses it for too long.
@@ -300,6 +327,9 @@ impl Program {
             11 => self.move_one(),
             12 => self.give_up(),
             _ => self.complete(),
+        }
+        if self.stale && self.extra.below(8) == 0 {
+            self.use_old_memory();
         }
         if !self.untold.is_empty() && self.one_in(4) {
             self.tell_end();
@@ -426,7 +456,7 @@ impl Program {
     }
 
     fn free(&mut self, id: SlotId) {
-        if self.evicts && !self.late && self.tells == Tells::Everything {
+        if self.evicts && !self.late && self.tells.slots() {
             // Too early for these lists. Later, nobody could name it any more.
             let owner = self.slots[id].owner;
             for q in 0..QUEUES {
@@ -485,7 +515,7 @@ impl Program {
 
     /// Says which slot a list uses, at once or later.
     fn name(&mut self, queue: usize, list: u64, owner: Owner, slot: SlotId) {
-        if self.tells == Tells::Everything {
+        if self.tells.slots() {
             self.unnamed.push((queue, list, owner, slot));
             if !(self.names_late && self.one_in(2)) {
                 self.name_all(|_| true);
@@ -510,6 +540,7 @@ impl Program {
                     1 => place.1 += 256,
                     2 => id = 1 + (id + self.below(4)) % 5,
                     // A list that has never used the resource, if there is one.
+                    3 if !self.tells.lists() => place.0 += 100,
                     3 => list = 1 + (list + self.below(3)) % 4,
                     4 => queue = (queue + 1) % QUEUES,
                     _ => {
@@ -518,10 +549,17 @@ impl Program {
                         place = other.map_or((100, 0), |place| (place.0, place.1 * UNIT));
                     }
                 }
-                if id == owner.0 && self.touched.contains(&(queue, list, id)) {
+                let key = if self.tells.lists() { list } else { 0 };
+                if id == owner.0 && self.touched.contains(&(queue, key, id)) {
                     let same = self.slots[slot].place;
                     if place == (same.0, same.1 * UNIT) {
-                        list += 1_000;
+                        // Without lists, a wrong queue would look right.
+                        if self.tells.lists() {
+                            list += 1_000;
+                        } else {
+                            queue = name.0;
+                            place.0 += 100;
+                        }
                     }
                 }
             }
@@ -541,7 +579,7 @@ impl Program {
 
     /// The position of a list that is open, or of a new one.
     fn some_list(&mut self, queue: usize) -> usize {
-        let most = if self.tells == Tells::Little { 1 } else { 3 };
+        let most = if self.tells.lists() { 3 } else { 1 };
         let open: Vec<usize> = (0..self.lists[queue].len())
             .filter(|i| !self.lists[queue][*i].submitted)
             .collect();
@@ -577,8 +615,9 @@ impl Program {
         let i = self.some_list(q);
         let number = self.lists[q][i].number;
         let owner = self.resources[&id].owner;
-        self.touched.insert((q, number, id));
-        self.name_all(|name| (name.0, name.1, name.2) == (q, number, owner));
+        let lists = self.tells.lists();
+        self.touched.insert((q, if lists { number } else { 0 }, id));
+        self.name_all(|name| (name.0, name.2) == (q, owner) && (name.1 == number || !lists));
         let (queue, list) = (QueueId(q as u32), self.list_id(number));
         let overwritten = self.one_in(4);
         let resource = ResourceId(id);
@@ -644,6 +683,56 @@ impl Program {
         }
     }
 
+    /// Uses memory that a resource had before and that is not its own any more.
+    fn use_old_memory(&mut self) {
+        let old: Vec<SlotId> = (0..self.slots.len())
+            .filter(|&id| {
+                let slot = &self.slots[id];
+                let places = self.heaps.get(&slot.place.0);
+                let now = places.and_then(|places| places[slot.place.1 as usize]);
+                let current = self.resources.get(&slot.owner.0);
+                // A record can only mean the last one that the resource had there.
+                let same = |s: &Slot| (s.owner, s.place) == (slot.owner, slot.place);
+                slot.freed
+                    && !self.slots[id + 1..].iter().any(same)
+                    && current.is_some_and(|r| r.owner == slot.owner)
+                    && now.is_none_or(|now| self.slots[now].owner != slot.owner)
+            })
+            .collect();
+        if old.is_empty() {
+            return;
+        }
+        let slot = old[self.extra.below(old.len() as u64) as usize];
+        let (owner, place) = (self.slots[slot].owner, self.slots[slot].place);
+        let q = self.some_queue();
+        let i = self.some_list(q);
+        // With other uses of the resource, a change of those could not be named.
+        if self.lists[q][i].uses.iter().any(|(o, _)| *o == owner) {
+            return;
+        }
+        self.name_all(|name| (name.0, name.2) == (q, owner));
+        let number = self.lists[q][i].number;
+        let key = if self.tells.lists() { number } else { 0 };
+        self.touched.insert((q, key, owner.0));
+        let (queue, list) = (QueueId(q as u32), self.list_id(number));
+        let resource = ResourceId(owner.0);
+        self.input(Input::FirstUse {
+            id: resource,
+            queue,
+            kind: UseKind::View,
+            list,
+        });
+        self.lists[q][i].uses.push((owner, Some(slot)));
+        self.outcome(Outcome::SlotUsed {
+            resource,
+            queue,
+            list,
+            heap: HeapId(place.0),
+            offset: place.1 * UNIT,
+        });
+        self.stale_uses += 1;
+    }
+
     fn submit(&mut self) {
         let q = self.some_queue();
         let open: Vec<usize> = (0..self.lists[q].len())
@@ -662,9 +751,12 @@ impl Program {
                     self.complete_on(q, false);
                 }
             }
+            if self.from_first {
+                self.now += 2_000_000 + self.extra.below(10_000_000);
+            }
             self.submit_list(q, open[(n + 1) % open.len()], false);
         }
-        self.lists[q].retain(|list| !list.submitted || self.tells != Tells::Little);
+        self.lists[q].retain(|list| !list.submitted || self.tells.lists());
     }
 
     fn submit_list(&mut self, q: usize, i: usize, new_number: bool) {
@@ -865,7 +957,7 @@ impl Program {
 
     /// Every completion belongs to certain work.
     fn tells_completions(&self) -> bool {
-        self.numbers == u64::MAX || self.delay == Delay::Measured
+        !self.from_first && (self.numbers == u64::MAX || self.delay == Delay::Measured)
     }
 
     fn number(&self, submission: u64) -> SubmissionId {
@@ -910,7 +1002,9 @@ impl Program {
         self.running.retain(|r| {
             let other = (r.queue, r.submission) != (q, submission);
             if !other {
-                since = r.since;
+                if !self.from_first {
+                    since = r.since;
+                }
                 lists += 1;
             }
             other
@@ -941,7 +1035,7 @@ impl Program {
         let owner = self.slots[id].owner;
         // With an older slot, it would go back to that. Only a name tells.
         let others = self.slots.iter().filter(|s| s.owner == owner && !s.freed);
-        let several = others.count() > 1 && self.tells != Tells::Everything;
+        let several = others.count() > 1 && !self.tells.slots();
         if several || !self.resources.values().any(|r| r.slot == Some(id)) {
             return;
         }
@@ -1031,7 +1125,7 @@ fn compare(program: &Program, verdict: &Verdict, rule: Rule) -> Count {
         }
     };
     let certain = certain && program.tells == Tells::Everything && program.tells_completions();
-    let certain = certain && !program.left_out && program.slipped == 0;
+    let certain = certain && !program.left_out && program.slipped + program.stale_uses == 0;
     let of_rule = |list: &[Violation]| -> Vec<String> {
         let list = list.iter().filter(|v| v.rule == rule);
         list.map(|v| v.message.clone()).collect()
@@ -1117,13 +1211,21 @@ impl std::fmt::Display for Line {
 }
 
 fn check(careless: bool) {
-    for tells in [Tells::Everything, Tells::Lists, Tells::Little] {
+    for tells in [Tells::Everything, Tells::Lists, Tells::Slots, Tells::Little] {
         let rules = [Rule::ReuseAfterFence, Rule::ReclaimInTime];
         let mut lines = rules.map(|rule| (rule, Line::default()));
         for seed in seeds() {
             let program = Program::new(seed, tells, careless);
             let verdict = program.judge();
-            assert_eq!(verdict.ignored_names, program.slipped, "{seed}");
+            let wrong_names = verdict.ignored_names + verdict.lost_slots_named;
+            let expected = program.slipped + program.stale_uses;
+            assert_eq!(
+                wrong_names,
+                expected,
+                "{tells:?} {seed}\n{:?}\n{}",
+                verdict.first_ignored_names,
+                program.text()
+            );
             for (rule, line) in &mut lines {
                 let count = compare(&program, &verdict, *rule);
                 assert!(careless || count.wrong == 0, "{seed}");

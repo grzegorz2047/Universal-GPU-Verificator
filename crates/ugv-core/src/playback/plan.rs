@@ -4,7 +4,7 @@
 //! the slot is freed before the submission, and whether anything is submitted after
 //! something was thrown away. So this happens before the observers see anything.
 
-use crate::{Access, AccessKind, BackendOp, PlacementId, Unclear};
+use crate::{Access, AccessKind, BackendOp, Nanos, PlacementId, Unclear};
 use std::collections::{BTreeMap, BTreeSet};
 use ugv_trace::{
     HeapId, Input, ListId, Outcome, QueueId, Record, Recorded, ResourceId, SubmissionId, UseKind,
@@ -47,6 +47,8 @@ struct Slot {
     /// The records at which it was allocated and freed.
     since: usize,
     freed: usize,
+    /// The sequence number and the time of the record at which it was freed.
+    freed_by: (u64, Nanos),
     /// The first record since then that reports the resource as dead.
     ended: usize,
     /// The code reported this one as dead, and not another slot of the resource.
@@ -82,7 +84,13 @@ struct Use {
     perhaps_until: usize,
     /// The slots that it can mean if nothing names one.
     slots: Vec<PlacementId>,
-    /// One of them that is older than the newest one, which was dead.
+    /// Slots that it can mean if the work uses memory that the resource had lost before, and
+    /// why, if that is not because of a record that fits nowhere.
+    lost_slots: Vec<PlacementId>,
+    lost_why: Option<Unclear>,
+    /// The last slot of the resource, if it had none any more when the use was recorded.
+    had: Option<PlacementId>,
+    /// One of `slots` that is older than the newest one, which was dead.
     older: Option<PlacementId>,
     /// The next slot of the resource is one of them.
     waiting: bool,
@@ -137,6 +145,8 @@ struct Notes {
     slots_of: BTreeMap<ResourceId, Vec<PlacementId>>,
     /// The newest slot of each resource, even if it was freed.
     latest: BTreeMap<ResourceId, PlacementId>,
+    /// The last slot that a resource has lost in each place.
+    lost: BTreeMap<(ResourceId, u64, HeapId, u64), PlacementId>,
     /// Resources whose creation was seen, with the number of others that had the id.
     created: BTreeMap<ResourceId, u64>,
     /// Resources that the code reported as dead.
@@ -147,6 +157,8 @@ struct Notes {
     batches: Vec<Batch>,
     /// The current batch of every list. If it was submitted, it can be submitted again.
     lists: BTreeMap<List, usize>,
+    /// The last batch without a list that uses a resource, for each queue.
+    without_list: BTreeMap<(QueueId, ResourceId, u64), usize>,
     /// Uses for which it matters what else happens to their resource.
     open: BTreeMap<ResourceId, Vec<usize>>,
     /// Those whose resource has no slot, or had none at the submission, until memory is
@@ -164,11 +176,13 @@ struct Notes {
     /// The same uses for each resource.
     unnamed_of: BTreeMap<ResourceId, Vec<usize>>,
     /// Lists and resources with a name that cannot be used, perhaps for a use that is
-    /// still to come.
-    misnamed: BTreeSet<(List, ResourceId)>,
+    /// still to come. If the resource had such a slot before, this is it.
+    misnamed: BTreeMap<(List, ResourceId), Option<PlacementId>>,
     names_ignored: Vec<(usize, BackendOp)>,
     points: BTreeMap<QueueId, u64>,
     submissions: Vec<Submission>,
+    /// The sequence number and the time of the current record.
+    now: (u64, Nanos),
 }
 
 impl Plan {
@@ -179,12 +193,14 @@ impl Plan {
         };
         notes.look_ahead(records);
         for (at, record) in records.iter().enumerate() {
+            notes.now = (record.seq, record.at_ns.max(notes.now.1));
             match &record.what {
                 Record::Input(input) => notes.input(at, input),
                 Record::Outcome(outcome) => notes.outcome(at, outcome),
                 Record::Other(_) => {}
             }
         }
+        notes.add_uses_without_memory();
         notes.add_uses_of_mixed_lists();
         let later = notes.uses_of_freed_and_later_slots();
         notes.who_took_the_memory(records);
@@ -426,10 +442,13 @@ impl Notes {
             || self.gone.contains_key(&resource)
             || slot != self.latest.get(&resource).copied();
         let older = slot.and_then(|slot| self.alive_before(slot));
+        let creation = self.created.get(&resource).copied().unwrap_or(0);
+        let had = self.latest.get(&resource).copied();
+        let had = had.filter(|had| self.slots[index(*had)].creation == creation);
         let i = self.uses.len();
         self.uses.push(Use {
             resource,
-            creation: self.created.get(&resource).copied().unwrap_or(0),
+            creation,
             kind,
             batch,
             begin: at,
@@ -437,6 +456,9 @@ impl Notes {
             end: NEVER,
             perhaps_until: 0,
             slots: older.into_iter().chain(slot).collect(),
+            lost_slots: Vec::new(),
+            lost_why: None,
+            had: had.filter(|_| slot.is_none()),
             older,
             waiting: slot.is_none() || given_up,
             unclear_since: if slot.is_some() && given_up {
@@ -450,6 +472,10 @@ impl Notes {
             named: Vec::new(),
         });
         self.batches[batch].uses.push(i);
+        if list.1.is_none() {
+            let entry = (list.0, resource, creation);
+            self.without_list.insert(entry, batch);
+        }
         let uses = &self.uses;
         let open = self.open.entry(resource).or_default();
         if open.len() >= 64 {
@@ -467,8 +493,9 @@ impl Notes {
             }
             unnamed.push(i);
             self.unnamed_of.entry(resource).or_default().push(i);
-            if self.misnamed.contains(&(list, resource)) {
+            if let Some(&lost) = self.misnamed.get(&(list, resource)) {
                 self.perhaps_misnamed(i, at);
+                self.can_mean_lost(i, lost);
             }
         }
     }
@@ -587,6 +614,7 @@ impl Notes {
                     bytes: bytes.max(1),
                     since: at,
                     freed: NEVER,
+                    freed_by: (0, 0),
                     ended: NEVER,
                     dead: false,
                     needed: 0,
@@ -603,6 +631,9 @@ impl Notes {
                 if let Some(slot) = self.placed.remove(&(heap, offset)) {
                     let freed = &mut self.slots[index(slot)];
                     freed.freed = at;
+                    freed.freed_by = self.now;
+                    let owner = (freed.resource, freed.creation);
+                    self.lost.insert((owner.0, owner.1, heap, offset), slot);
                     if let Some(slots) = self.slots_of.get_mut(&freed.resource) {
                         slots.retain(|other| *other != slot);
                     }
@@ -676,6 +707,22 @@ impl Notes {
         // Otherwise it was only moved. That happens to dead ones, too.
         if wanted {
             self.wanted(resource);
+        }
+    }
+
+    /// Work was submitted for a resource that had lost its memory and got no other. If the use
+    /// was not left out, the work uses what the resource had before.
+    fn add_uses_without_memory(&mut self) {
+        for open in &mut self.uses {
+            let submitted = open.end != NEVER && self.batches[open.batch].submitted;
+            if !submitted || !open.slots.is_empty() || !open.lost_slots.is_empty() {
+                continue;
+            }
+            if let Some(slot) = open.had {
+                open.lost_slots.push(slot);
+                open.lost_why = open.misnamed_at_all().then_some(Unclear::WrongName);
+                open.lost_why = open.lost_why.or(Some(Unclear::NoSlotLeft));
+            }
         }
     }
 
@@ -890,7 +937,7 @@ impl Notes {
                 match slot {
                     Some(slot) => add(batch, *slot, mixed, from, to),
                     None => {
-                        let unclear = mixed.or(Some(Unclear::WrongName));
+                        let unclear = mixed.or(Some(open.wrong_name()));
                         for slot in &open.slots {
                             add(batch, *slot, unclear, from, to);
                         }
@@ -918,10 +965,10 @@ impl Use {
         let before = self.named.iter().rev().find(|(when, _)| *when < at);
         let unclear = match before.or(self.named.first()) {
             Some((_, Some(slot))) => return tell(*slot, None),
-            Some((_, None)) => Some(Unclear::WrongName),
+            Some((_, None)) => Some(self.wrong_name()),
             None => self.unclear(),
         };
-        for slot in &self.slots {
+        for slot in self.slots.iter().chain(&self.lost_slots) {
             tell(*slot, unclear);
         }
     }
@@ -929,9 +976,19 @@ impl Use {
     /// Why it is not certain that it means all of its slots, if nothing names one.
     fn unclear(&self) -> Option<Unclear> {
         if self.misnamed.is_some() {
-            return Some(Unclear::WrongName);
+            return Some(self.wrong_name());
         }
-        (self.unclear_since != NEVER).then_some(Unclear::Slot)
+        let several = (self.unclear_since != NEVER).then_some(Unclear::Slot);
+        self.lost_why.or(several)
+    }
+
+    /// Why it is not certain what it means after a name that cannot be used.
+    fn wrong_name(&self) -> Unclear {
+        self.lost_why.unwrap_or(Unclear::WrongName)
+    }
+
+    fn misnamed_at_all(&self) -> bool {
+        self.misnamed.is_some() || !self.named.is_empty()
     }
 
     fn doubt_since(&mut self, at: usize) {
