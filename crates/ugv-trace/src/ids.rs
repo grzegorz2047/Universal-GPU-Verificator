@@ -20,23 +20,33 @@ macro_rules! id {
 
 id!(
     /// A resource, numbered by whoever records it. Never a pointer.
-    ResourceId, u64, "r"
+    ResourceId,
+    u64,
+    "r"
 );
 id!(
     /// A queue. Queues are numbered from 0.
-    QueueId, u32, "q"
+    QueueId,
+    u32,
+    "q"
 );
 id!(
     /// A memory pool: its position in the list of pools in the settings.
-    PoolId, u32, "pool"
+    PoolId,
+    u32,
+    "pool"
 );
 id!(
     /// A piece of work the application submitted, unique within a recording.
-    SubmissionId, u64, "s"
+    SubmissionId,
+    u64,
+    "s"
 );
 id!(
     /// A heap, numbered by the backend that created it.
-    HeapId, u64, "h"
+    HeapId,
+    u64,
+    "h"
 );
 
 /// An address relative to a base of 0.

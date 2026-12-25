@@ -148,8 +148,8 @@ impl<W: Write> TraceWriter<W> {
 
     pub(crate) fn words(&mut self, words: &Words) -> io::Result<()> {
         let mut block = [0; BLOCK];
-        for (bytes, word) in block.chunks_exact_mut(8).zip(words) {
-            bytes.copy_from_slice(&word.to_le_bytes());
+        for (bytes, word) in block.as_chunks_mut().0.iter_mut().zip(words) {
+            *bytes = word.to_le_bytes();
         }
         self.checksum.add(&block);
         self.records += 1;
@@ -236,7 +236,7 @@ fn parse(bytes: &[u8]) -> Result<Recording, TraceError> {
     let settings: Settings = serde_json::from_slice(json)
         .map_err(|_| TraceError::Damaged("the settings are not valid"))?;
     let start = BLOCK + length.next_multiple_of(BLOCK);
-    let blocks = contents[start..].chunks_exact(BLOCK);
+    let blocks = contents[start..].as_chunks::<BLOCK>().0.iter();
     if blocks.len() as u64 != word(footer, 1) {
         return Err(TraceError::Damaged("record count mismatch"));
     }
