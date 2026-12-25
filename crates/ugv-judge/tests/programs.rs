@@ -145,6 +145,8 @@ struct Program {
     /// Sometimes it uses memory that the resource had before, and says so. This often it did.
     stale: bool,
     stale_uses: u64,
+    /// It often looks at several fences together and records the newest submission first.
+    newest_first: bool,
     /// For what was added later, so that the other programs stay as they were.
     extra: Rng,
     records: Vec<Recorded<Record>>,
@@ -197,7 +199,9 @@ impl Program {
         let mut extra = Rng::new(!seed);
         let from_first = !one_for_each && extra.percent(33);
         let stale = careless && !late && !evicts && tells.slots() && extra.percent(33);
+        let newest_first = extra.percent(25);
         let mut program = Self {
+            newest_first,
             from_first,
             stale,
             stale_uses: 0,
@@ -966,6 +970,10 @@ impl Program {
 
     fn complete(&mut self) {
         let q = self.some_queue();
+        if self.newest_first && self.extra.percent(50) {
+            self.complete_newest_first(q);
+            return;
+        }
         // With one number for different work, it would mean something else.
         let twice = self.numbers == u64::MAX && self.one_in(2);
         self.complete_on(q, twice);
@@ -985,6 +993,39 @@ impl Program {
             submission: self.number(submission),
             delay_ns,
         });
+    }
+
+    /// Finishes up to three submissions of a queue, or the lists of them that are not finished,
+    /// and records the newest one first. So none of them have the same number.
+    fn complete_newest_first(&mut self, q: usize) {
+        let running = self.running.iter().filter(|r| r.queue == q);
+        let submissions: BTreeSet<u64> = running.map(|r| r.submission).collect();
+        let most = self.numbers.min(3);
+        let count = 1 + self.extra.below(most) as usize;
+        let mut clear = !self.unclear_last[q] || !submissions.is_empty();
+        let submissions: Vec<u64> = submissions.into_iter().take(count).collect();
+        for submission in submissions.into_iter().rev() {
+            let is_one = |r: &&Running| (r.queue, r.submission) == (q, submission);
+            let mut since: Vec<u64> = self
+                .running
+                .iter()
+                .filter(is_one)
+                .map(|r| r.since)
+                .collect();
+            self.running.retain(|r| !is_one(&r));
+            if !self.one_for_each {
+                clear &= since.len() == 1;
+                since = if self.from_first {
+                    since[..1].to_vec()
+                } else {
+                    since.split_off(since.len() - 1)
+                };
+            }
+            for since in since {
+                self.completed(q, submission, since);
+            }
+        }
+        self.unclear_last[q] = !clear;
     }
 
     /// Finishes the oldest submission of a queue with all its lists, or only the first list.

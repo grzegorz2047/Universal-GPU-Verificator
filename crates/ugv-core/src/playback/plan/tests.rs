@@ -44,7 +44,7 @@ fn a_list_that_is_submitted_often_keeps_its_uses_once() {
         text.push(r#"{"type":"end"}"#.to_owned());
         let recording = Recording::read(text.join("\n").as_bytes()).unwrap();
         let records = recording.records();
-        let mut plan = Plan::new(&records, false);
+        let mut plan = Plan::new(&records, &BTreeMap::new(), false);
         assert!(kept(&plan) <= 4 * (USES + SUBMISSIONS), "{}", kept(&plan));
         for (at, record) in records.iter().enumerate() {
             if matches!(record.what, Record::Input(Input::Submitted { .. })) {

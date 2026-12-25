@@ -1,7 +1,7 @@
 //! What the recording says about the slots that lists use.
 
-use super::{List, Notes, index};
-use crate::{BackendOp, Misnamed, PlacementId, Unclear};
+use super::{List, NEVER, Notes, index};
+use crate::{BackendOp, MemoryNow, Misnamed, PlacementId, Unclear};
 use std::collections::{BTreeMap, BTreeSet};
 use ugv_trace::{HeapId, ResourceId};
 
@@ -41,6 +41,13 @@ impl Notes {
             return;
         }
         let (creation, since) = (of_slot.creation, of_slot.since);
+        if self.names_other_work(list, resource, slot) {
+            self.note_ignored(at, list, resource, place, Misnamed::TooLate);
+            for i in self.unnamed.remove(&(list, resource)).unwrap_or_default() {
+                self.perhaps_misnamed(i, at);
+            }
+            return;
+        }
         let current = self.current(list, resource, creation);
         let mut unnamed = self.unnamed.get(&(list, resource)).into_iter().flatten();
         let last = unnamed.rfind(|i| self.uses[**i].creation == creation);
@@ -203,10 +210,19 @@ impl Notes {
         let mut before = self.placed.range((slot.heap, 0)..(slot.heap, end));
         let now = before.next_back().map(|(_, now)| &self.slots[index(*now)]);
         let now = now.filter(|now| now.overlaps(slot));
+        let gone = self.heaps_gone.get(&slot.heap);
+        let now = match now {
+            _ if gone.is_some_and(|gone| slot.freed < *gone) => MemoryNow::HeapDestroyed,
+            None => MemoryNow::Nobodys,
+            Some(now) if (now.resource, now.creation) == (slot.resource, slot.creation) => {
+                MemoryNow::InAnotherSlot
+            }
+            Some(now) => MemoryNow::Of(now.resource),
+        };
         Misnamed::Lost {
             freed_seq: slot.freed_by.0,
             freed_at_ns: slot.freed_by.1,
-            now_of: now.map(|now| now.resource),
+            now,
         }
     }
 
@@ -295,6 +311,57 @@ impl Notes {
         (meant, perhaps)
     }
 
+    /// Without lists, nothing is submitted again. So a name after the submission does not fit
+    /// if the work has another slot by name, or was finished before this one was allocated.
+    fn names_other_work(&self, list: List, resource: ResourceId, slot: PlacementId) -> bool {
+        let of_slot = &self.slots[index(slot)];
+        let current = self.current(list, resource, of_slot.creation);
+        let last = current.map(|batch| &self.batches[batch]);
+        let Some(last) = last.filter(|last| list.1.is_none() && last.submitted) else {
+            return false;
+        };
+        let owner = (resource, of_slot.creation);
+        let unnamed = self.unnamed.get(&(list, resource)).into_iter().flatten();
+        let mut unnamed = unnamed.map(|i| &self.uses[*i]);
+        if let Some(open) = unnamed.rfind(|open| open.creation == owner.1) {
+            let finished = self.finished.get(&list.0).into_iter().flatten();
+            let mut finished = finished.filter(|(point, _)| *point >= last.point);
+            let finished = finished.next().map_or(NEVER, |(_, at)| *at);
+            return Some(open.batch) == current && finished < of_slot.since;
+        }
+        let uses = last.uses.iter().map(|i| &self.uses[*i]);
+        let mut uses = uses.filter(|open| (open.resource, open.creation) == owner);
+        // One that is not known can be this one.
+        uses.all(|open| {
+            let last = open.named.last();
+            let mut names = open.named.iter();
+            last.is_some_and(|(_, name)| name.is_some())
+                && !names.any(|(_, name)| *name == Some(slot))
+        })
+    }
+
+    /// Work was thrown away, so names are about the work before it, if there is any.
+    pub(super) fn forget_unnamed(&mut self, list: List, batch: usize) {
+        let before = std::mem::take(&mut self.batches[batch].before);
+        let uses = self.batches[batch].uses.iter();
+        let owners = uses.map(|i| (self.uses[*i].resource, self.uses[*i].creation));
+        for owner in owners.collect::<BTreeSet<_>>() {
+            if let Some(before) = before.get(&owner) {
+                let entry = (list.0, owner.0, owner.1);
+                self.without_list.insert(entry, *before);
+            }
+            let Some(unnamed) = self.unnamed.get_mut(&(list, owner.0)) else {
+                continue;
+            };
+            let uses = &self.uses;
+            let of_owner = |i: &&usize| uses[**i].creation == owner.1;
+            let mut others = unnamed.iter().filter(of_owner);
+            if before.contains_key(&owner) || others.any(|i| uses[*i].batch != batch) {
+                unnamed.retain(|i| uses[*i].batch != batch || uses[*i].creation != owner.1);
+            }
+        }
+    }
+
     /// Whether the first name of a use came after the submission, for a slot that the work
     /// did perhaps not get. Then it can mean the next submission of the list, too.
     fn comes_too_late(&self, i: usize, slot: PlacementId) -> bool {
@@ -318,16 +385,7 @@ impl Notes {
         why: Misnamed,
         lost: Option<PlacementId>,
     ) {
-        let (queue, number) = list;
-        let op = BackendOp::NameIgnored {
-            resource,
-            queue,
-            list: number,
-            heap,
-            offset,
-            why,
-        };
-        self.names_ignored.push((at, op));
+        self.note_ignored(at, list, resource, (heap, offset), why);
         // The use can still come.
         let before = self.misnamed.entry((list, resource)).or_default();
         *before = lost.or(*before);
@@ -360,6 +418,25 @@ impl Notes {
                 self.can_mean_lost(i, lost);
             }
         }
+    }
+
+    fn note_ignored(
+        &mut self,
+        at: usize,
+        (queue, list): List,
+        resource: ResourceId,
+        (heap, offset): (HeapId, u64),
+        why: Misnamed,
+    ) {
+        let op = BackendOp::NameIgnored {
+            resource,
+            queue,
+            list,
+            heap,
+            offset,
+            why,
+        };
+        self.names_ignored.push((at, op));
     }
 
     /// From a record on, a use means a slot that is not known.

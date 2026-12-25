@@ -85,9 +85,25 @@ pub enum Misnamed {
         freed_seq: u64,
         /// Its time.
         freed_at_ns: Nanos,
-        /// The resource that has the memory now, or some of it.
-        now_of: Option<ResourceId>,
+        /// What became of the memory.
+        now: MemoryNow,
     },
+    /// Work without a list that was submitted before is the last that uses the resource. It has
+    /// another slot by name, or was finished before this one was allocated.
+    TooLate,
+}
+
+/// What became of memory that a resource has lost.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum MemoryNow {
+    /// Nobody has it.
+    Nobodys,
+    /// Another resource has it, or some of it. It can have the same id.
+    Of(ResourceId),
+    /// The resource itself has got it again, or some of it, in another slot.
+    InAnotherSlot,
+    /// The heap was destroyed. Another one can have its number.
+    HeapDestroyed,
 }
 
 /// Something that happened at the backend.
