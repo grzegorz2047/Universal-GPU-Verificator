@@ -4,7 +4,7 @@ use crate::books::Books;
 use crate::{Bug, Config};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use ugv_core::{AccessKind, Harness, MemoryReport, Subject, Work};
-use ugv_trace::{Input, Outcome, QueueId, UseKind};
+use ugv_trace::{Input, ListId, Outcome, QueueId, UseKind};
 
 /// How often shutdown tries to get everything back.
 const SHUTDOWN_TRIES: u32 = 100;
@@ -28,19 +28,19 @@ impl Reference {
         self.books.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Submits everything recorded for `queue`.
+    /// Submits a command list.
     ///
     /// The lock is not held while the queue gets the work. Until the batch is
     /// closed, its slots are safe from maintenance on another thread. The fence
     /// value is chosen after the submit and together with the signal, so whoever
     /// signals that value or a later one covers this work, too.
-    fn submit(&self, queue: QueueId) {
+    fn submit(&self, queue: QueueId, list: Option<ListId>) {
         let index = queue.0 as usize;
         let mut books = self.books();
         if index >= books.queues.len() {
             return;
         }
-        let batch = books.prepare(index);
+        let batch = books.prepare(index, list);
         let too_early = self.bug == Some(Bug::FencePublishedBeforeSignal);
         if too_early {
             let value = books.queues[index].next_value();
@@ -88,21 +88,27 @@ impl Subject for Reference {
             Input::Pinned { id } => self.books().pin(id),
             Input::Unpinned { id } => self.books().unpin(id),
             Input::Released { id } => self.books().release(id),
-            Input::WholeUpload { id, queue, .. } => {
-                self.books().record(id, queue, AccessKind::WriteAll);
+            Input::WholeUpload { id, queue, list } => {
+                let list = (queue, list);
+                self.books().record(id, list, AccessKind::WriteAll);
             }
             Input::FirstUse {
-                id, queue, kind, ..
+                id,
+                queue,
+                kind,
+                list,
             } => {
                 let kind = match kind {
                     UseKind::Upload => AccessKind::WritePart,
                     UseKind::View | UseKind::Copy => AccessKind::Read,
                     UseKind::Barrier => AccessKind::Touch,
                 };
-                self.books().record(id, queue, kind);
+                self.books().record(id, (queue, list), kind);
             }
-            Input::Submitted { queue, .. } => self.submit(queue),
-            Input::Discarded { queue, .. } => self.books().throw_away(queue.0 as usize),
+            Input::Submitted { queue, list, .. } => self.submit(queue, list),
+            Input::Discarded { queue, list } => {
+                self.books().throw_away(queue.0 as usize, list);
+            }
             // Addresses do not matter here, and the backend tells the rest.
             _ => {}
         }

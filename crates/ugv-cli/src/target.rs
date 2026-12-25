@@ -120,6 +120,9 @@ impl Target for ReferenceTarget {
             Bug::OneUnpinEndsAll => (Rule::ReuseAfterFence, Profile::None, ALL),
             Bug::WaitsInOrder => (Rule::ReclaimInTime, Profile::None, ALL),
             Bug::DiscardedUploadTrusted => (Rule::CleanBeforeRead, Profile::None, ALL),
+            Bug::DiscardDropsOtherHolds => (Rule::ReuseAfterFence, Profile::None, NO_GRACE),
+            Bug::WriteIgnoresWrites => (Rule::ReuseAfterFence, Profile::None, ALL),
+            Bug::ResubmissionForgotten => (Rule::ReuseAfterFence, Profile::None, NO_GRACE),
         };
         let scenario = |bug| match bug {
             // These need several queues that use the same memory.
@@ -129,7 +132,12 @@ impl Target for ReferenceTarget {
             // Here, resources stay pinned for long after they were released, some twice.
             Bug::PinsIgnored | Bug::OneUnpinEndsAll => Scenario::Sharing,
             // Only here, a queue overwrites what others read, and one is busy for long.
-            Bug::WriteIgnoresReads | Bug::WaitsInOrder => Scenario::Sharing,
+            Bug::WriteIgnoresReads | Bug::WriteIgnoresWrites | Bug::WaitsInOrder => {
+                Scenario::Sharing
+            }
+            // Here, resources go away while a list still uses them, or right after it was
+            // submitted again.
+            Bug::DiscardDropsOtherHolds | Bug::ResubmissionForgotten => Scenario::Sharing,
             _ => Scenario::Streaming,
         };
         let known = |bug: Bug| {

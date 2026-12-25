@@ -524,7 +524,7 @@ impl World {
         let mut open = std::mem::take(&mut lists.open);
         let slow = lists.slow;
         if let Some(slow) = slow
-            && self.rng.percent(10)
+            && self.rng.percent(30)
         {
             // Something is drawn once more, but then the list is not needed.
             let list = self.tape.open();

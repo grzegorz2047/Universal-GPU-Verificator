@@ -69,6 +69,8 @@ struct World {
     covered: Vec<(Shared, ResourceId, bool)>,
     /// Pinned until the given frame. Contains those with two pins twice.
     pinned: Vec<Shared>,
+    /// Command lists that are submitted in the given frame.
+    held: Vec<(u64, QueueId, ListId)>,
     /// The queue with the long job, and when that is done.
     busy: Option<(QueueId, u64)>,
 }
@@ -89,11 +91,13 @@ enum Write {
 /// with it. Half of the resources are read without being written first, on one queue
 /// right after the other. Some come back shortly after they went away, and some are
 /// pinned, once or twice, and stay so after the application has let go of them. Now
-/// and then, a queue overwrites a resource while another one still reads it.
+/// and then, a queue overwrites a resource while another one still reads it, or while
+/// another one still writes it.
 ///
 /// The work of a queue is sometimes split into two command lists. In some frames, all
 /// queues record their work at the same time and submit it afterwards. Some lists are
-/// submitted twice, and some extra ones are thrown away.
+/// submitted twice, where the second time can take longer, and some extra ones are thrown
+/// away. A few stay open for some frames, while what they use is released.
 ///
 /// Towards the end, one queue gets a job that takes several seconds, and no other
 /// work until it is done. The resources of that job die at once. The other queues
@@ -107,6 +111,7 @@ pub fn sharing(settings: Sharing) -> InputTrace {
         live: Vec::new(),
         covered: Vec::new(),
         pinned: Vec::new(),
+        held: Vec::new(),
         busy: None,
     };
     let queues = u64::from(settings.layout.queues.max(1));
@@ -179,6 +184,23 @@ impl World {
             let at = self.rng.below(self.live.len() as u64) as usize;
             self.share(self.live[at].id, &queues, &mut uses, Write::Last);
         }
+        if self.rng.percent(6) && !self.live.is_empty() && count > 0 {
+            let at = self.rng.below(self.live.len() as u64) as usize;
+            let other = others[self.rng.below(count) as usize];
+            self.write_twice(self.live[at].id, late, other);
+        }
+        let held = std::mem::take(&mut self.held);
+        for (due, queue, list) in held {
+            // Nothing goes to a queue that has the long job.
+            if due <= frame && Some(queue) != busy {
+                self.submit(queue, &[list], false);
+            } else {
+                self.held.push((due, queue, list));
+            }
+        }
+        if self.rng.percent(10) {
+            self.hold(frame, late);
+        }
         let together = self.rng.percent(30);
         let mut recorded = Vec::new();
         for (at, uses) in uses.into_iter().enumerate() {
@@ -193,6 +215,41 @@ impl World {
         for (queue, lists) in recorded {
             self.submit(queue, &lists, queue == late);
         }
+    }
+
+    /// The late queue fills a resource, and another one does the same right after that.
+    /// Nothing else makes the second queue wait for the first.
+    fn write_twice(&mut self, id: ResourceId, late: QueueId, other: QueueId) {
+        for queue in [late, other] {
+            let list = self.tape.open();
+            let upload = Input::WholeUpload {
+                id,
+                queue,
+                list: Some(list),
+            };
+            self.tape.event(500, upload);
+            self.submit(queue, &[list], queue == late);
+        }
+    }
+
+    /// Records a command list that is submitted a few frames later. Another one with the
+    /// same uses is thrown away at once.
+    fn hold(&mut self, frame: u64, queue: QueueId) {
+        let [kept, extra] = [(); 2].map(|()| self.tape.open());
+        for id in self.live.iter().rev().take(3).map(|r| r.id) {
+            for list in [kept, extra] {
+                let view = Input::FirstUse {
+                    id,
+                    queue,
+                    kind: UseKind::View,
+                    list: Some(list),
+                };
+                self.tape.event(500, view);
+            }
+        }
+        self.tape.discard(queue, extra);
+        let due = frame + self.rng.between(4, 20);
+        self.held.push((due, queue, kept));
     }
 
     /// Writes down what a queue does in a frame. Returns the command lists.
@@ -227,6 +284,7 @@ impl World {
         };
         self.tape.submit(queue, lists, delay);
         if self.rng.percent(3) {
+            let delay = delay + self.rng.below(60) * MS;
             self.tape.submit(queue, lists, delay);
         }
     }

@@ -124,7 +124,12 @@ fn the_first_upload_is_not_trusted_too_early() {
     let submitted = r#""type":"submitted","queue":0,"submission":2"#;
     let again = r#""type":"submitted","queue":0,"submission":3"#;
     let other = r#""type":"submitted","queue":1,"submission":4"#;
-    let fails = FaultPlan {
+    let upload_1 = r#""type":"whole-upload","id":ID,"queue":0,"list":1"#;
+    let view_2 = r#""type":"first-use","id":ID,"queue":0,"kind":"view","list":2"#;
+    let discarded_1 = r#""type":"discarded","queue":0,"list":1"#;
+    let submitted_1 = r#""type":"submitted","queue":0,"submission":5,"list":1"#;
+    let submitted_2 = r#""type":"submitted","queue":0,"submission":6,"list":2"#;
+    let fails = || FaultPlan {
         failing_calls: vec![FailCall {
             call: Call::Submit,
             nth: 1,
@@ -149,7 +154,22 @@ fn the_first_upload_is_not_trusted_too_early() {
             vec![upload, covered, submitted, pinned, other_view, other],
             none(),
         ),
-        ("refused", vec![upload, submitted, view, again], fails),
+        ("refused", vec![upload, submitted, view, again], fails()),
+        (
+            "in a list that is submitted later",
+            vec![upload_1, view_2, submitted_2, submitted_1],
+            none(),
+        ),
+        (
+            "in one of two lists that is thrown away",
+            vec![upload_1, view_2, discarded_1, submitted_2],
+            none(),
+        ),
+        (
+            "refused, then the same list again",
+            vec![upload_1, submitted_1, submitted_1, view_2, submitted_2],
+            fails(),
+        ),
     ];
     let rules = RuleSettings::default();
     for (name, steps, faults) in cases {
@@ -169,6 +189,42 @@ fn the_first_upload_is_not_trusted_too_early() {
                 "{name}: {clean:?}"
             );
         }
+    }
+}
+
+/// Two lists use a texture. One is thrown away, the other one is submitted much later, and
+/// once more after that. The texture stays until the last work is done, and not longer.
+#[test]
+fn every_open_list_keeps_its_textures() {
+    let text = r#"{"ugv":1,"contains":["resources","uses","submissions","fences"]}
+{"t":0,"type":"resource-created","id":1,"desc":{"bytes":65536}}
+{"t":0,"type":"first-use","id":1,"queue":0,"kind":"view","list":1}
+{"t":0,"type":"first-use","id":1,"queue":0,"kind":"view","list":2}
+{"t":1000000,"type":"released","id":1}
+{"t":2000000,"type":"discarded","queue":0,"list":1}
+{"t":3000000000,"type":"submitted","queue":0,"submission":1,"list":2}
+{"t":3001000000,"type":"submitted","queue":0,"submission":2,"list":2}
+{"t":3010000000,"type":"fence-completed","queue":0,"submission":1,"delay_ns":10000000}
+{"t":6000000000,"type":"fence-completed","queue":0,"submission":2,"delay_ns":2999000000}
+{"t":9000000000,"type":"discarded","queue":0,"list":2}
+"#;
+    #[derive(Default)]
+    struct Destroyed(Mutex<Vec<u64>>);
+    impl Observer for Destroyed {
+        fn observe(&self, event: &Event) {
+            if let Observed::Op(BackendOp::Unplaced { .. }) = event.what {
+                self.0.lock().unwrap().push(event.at_ns / 1_000_000);
+            }
+        }
+    }
+    let inputs = Recording::read(text.as_bytes()).unwrap().inputs;
+    for config in CacheTarget.configs() {
+        let factory = CacheTarget.factory(&config, None).unwrap();
+        let destroyed = Arc::new(Destroyed::default());
+        let watch: [Arc<dyn Observer>; 1] = [destroyed.clone()];
+        replay(&inputs, &ReplayConfig::default(), &*factory, &watch).unwrap();
+        let at = destroyed.0.lock().unwrap().clone();
+        assert!(matches!(at[..], [6000..=6020]), "{config}: {at:?} ms");
     }
 }
 

@@ -79,8 +79,17 @@ pub trait Subject: Send + Sync {
     ///
     /// [`Input::Maintenance`] never arrives here, but calls
     /// [`maintain`](Self::maintain). [`Input::FenceCompleted`] and
-    /// [`Input::OutOfMemory`] do not arrive either. They tell the fake backend how to behave, and the code under test learns
-    /// about them the way it does in reality: from the backend.
+    /// [`Input::OutOfMemory`] do not arrive either. They tell the fake backend how to
+    /// behave, and the code under test learns about them the way it does in reality: from
+    /// the backend.
+    ///
+    /// Nothing here makes one queue wait for another. If the code under test leaves that to
+    /// its caller, the adapter has to do it, with
+    /// [`Backend::queue_wait`](crate::Backend::queue_wait).
+    ///
+    /// [`Input::Discarded`] means that a command list was reset. If it was not submitted
+    /// before, the GPU never sees its work, and nothing has to be kept for it any more. If
+    /// it was, its work goes on.
     fn input(&self, input: &Input);
 
     /// One maintenance step: whatever the code does regularly in the background.

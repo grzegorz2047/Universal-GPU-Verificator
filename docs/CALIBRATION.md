@@ -138,9 +138,11 @@ programs:
 
 **Why the decisions.** Memory alone does not show that the order is lost: the second row
 would pass. If two threads come within microseconds, a recorder outside of the lock does
-not know which of them got the lock first. The region allocator depends on that order. A
-test makes the same comparison, and fails if the allocator records before it takes its
-lock, or if two inputs are swapped.
+not know which of them got the lock first. The region allocator depends on that order. One
+test makes the same comparison and fails if two inputs are swapped, but it does not always
+notice that the allocator records outside of its lock. Another test does: it holds one
+thread just before or just after its record is written, and lets a second one overtake it
+if it can.
 
 **Why 1 MiB.** An input that arrives between the end of a maintenance step and the
 snapshot can count in one run and not in the other. Before the generated frames were
