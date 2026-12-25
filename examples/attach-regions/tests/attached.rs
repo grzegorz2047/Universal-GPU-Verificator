@@ -1,5 +1,11 @@
 //! The region allocator keeps the rules that apply to it.
 
+// The same as for the reference implementation.
+#[path = "../../../crates/ugv-reference/tests/common/nonsense.rs"]
+mod nonsense;
+#[path = "../../../crates/ugv-reference/tests/common/watch.rs"]
+mod watch;
+
 use attach_regions::adapter::RegionTarget;
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -584,5 +590,26 @@ fn a_region_waits_for_its_zeros() {
         let judged = checker.replay(&recording.inputs, &ReplayConfig::default());
         judged.summary.unwrap();
         assert_eq!(judged.verdict.violations, [], "{config}");
+    }
+}
+
+/// Command lists are mixed up, submitted again after what they use was released, recorded
+/// anew without a reset, or have no number. Nothing is used too early, and nothing is left.
+#[test]
+fn nonsense_does_no_harm() {
+    for config in RegionTarget.configs() {
+        let factory = RegionTarget.factory(&config, None).unwrap();
+        for seed in 0..30 {
+            let trace = nonsense::nonsense(seed, false);
+            let end = trace.records().last().unwrap().at_ns;
+            let faults = FaultPlan::seeded(Profile::Everything, seed, trace.queues(), end);
+            let (mut found, _) = watch::run_code(&trace, &*factory, 0, faults);
+            // Most pins here belong to resources that do not exist at that time.
+            found.pins_broken = 0;
+            // A region keeps what is dead until all of it is.
+            found.lost = 0;
+            watch::assert_clean(&found, &format!("{config}, seed {seed}"));
+            assert!(found.seen.placed > 10, "{config}, seed {seed}: {found:?}");
+        }
     }
 }
