@@ -780,7 +780,40 @@ fn a_long_recording_takes_no_longer_for_each_record() {
         }
         records.join("\n")
     };
-    let shapes: [&dyn Fn(u64) -> String; 3] = [&numbers, &names, &large];
+    // An id is used again and again, and the names do not fit. Half as often is enough.
+    let ids = |n: u64| {
+        let round = |i: u64| {
+            format!(
+                r#"{{"type":"resource-created","id":1,"desc":{{"bytes":65536}}}}
+                {{"type":"slot-allocated","resource":1,"heap":0,"offset":0,"bytes":65536}}
+                {{"type":"first-use","id":1,"queue":0,"kind":"view"}}
+                {{"type":"slot-used","resource":1,"queue":0,"heap":0,"offset":4096}}
+                {{"type":"submitted","queue":0,"submission":{i}}}
+                {{"type":"fence-completed","queue":0,"submission":{i},"delay_ns":10000}}
+                {{"type":"slot-freed","resource":1,"heap":0,"offset":0,"bytes":65536}}
+                {{"type":"released","id":1}}"#
+            )
+        };
+        (1..=n / 2).map(round).collect::<Vec<_>>().join("\n")
+    };
+    // Work is thrown away again and again, and there are no names.
+    let thrown = |n: u64| {
+        let mut records = vec![
+            r#"{"type":"slot-allocated","resource":1,"heap":0,"offset":0,"bytes":65536}"#
+                .to_owned(),
+        ];
+        for i in 1..=n {
+            records.push(format!(
+                r#"{{"type":"first-use","id":1,"queue":0,"kind":"view"}}
+                {{"type":"discarded","queue":0}}
+                {{"type":"first-use","id":1,"queue":0,"kind":"view"}}
+                {{"type":"submitted","queue":0,"submission":{i}}}
+                {{"type":"fence-completed","queue":0,"submission":{i},"delay_ns":9000}}"#
+            ));
+        }
+        records.join("\n")
+    };
+    let shapes: [&dyn Fn(u64) -> String; 5] = [&numbers, &names, &large, &ids, &thrown];
     for (shape, records) in shapes.into_iter().enumerate() {
         // The best of several runs, as something else can slow down any of them.
         let time = |n: u64| -> Nanos {

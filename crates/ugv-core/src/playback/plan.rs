@@ -163,7 +163,7 @@ struct Notes {
     batches: Vec<Batch>,
     /// The current batch of every list. If it was submitted, it can be submitted again.
     lists: BTreeMap<List, usize>,
-    /// The batches without a list that use a resource, for each queue.
+    /// The batches without a list that use a resource, for each queue, if names matter.
     without_list: BTreeMap<(QueueId, ResourceId, u64), Vec<usize>>,
     /// Uses for which it matters what else happens to their resource.
     open: BTreeMap<ResourceId, Vec<usize>>,
@@ -175,7 +175,7 @@ struct Notes {
     /// Uses that perhaps belong to the next submission of the queue.
     perhaps: BTreeMap<QueueId, Vec<usize>>,
     /// Uses for which nothing has named a slot, without a list only those of the last work,
-    /// and the slot that was named last.
+    /// and the slot that was named last. Nothing stays here without uses.
     unnamed: BTreeMap<(List, ResourceId, u64), Vec<usize>>,
     last_named: BTreeMap<(List, ResourceId, u64), (usize, Option<PlacementId>)>,
     /// The lists in which each slot of a resource was named, perhaps not as the last one.
@@ -493,10 +493,6 @@ impl Notes {
         let uses = self.batches[batch].uses.entry(owner).or_default();
         let first = uses.is_empty();
         uses.push(i);
-        if first && list.1.is_none() {
-            let work = self.without_list.entry((list.0, resource, creation));
-            work.or_default().push(batch);
-        }
         let uses = &self.uses;
         let open = self.open.entry(resource).or_default();
         if open.len() >= 64 {
@@ -508,6 +504,10 @@ impl Notes {
             self.without_slot.push(i);
         }
         if self.names_slots {
+            if first && list.1.is_none() {
+                let work = self.without_list.entry((list.0, resource, creation));
+                work.or_default().push(batch);
+            }
             let unnamed = self.unnamed.entry((list, resource, creation));
             let unnamed = unnamed.or_default();
             if first && (list.1.is_none() || unnamed.len() >= 64) {
