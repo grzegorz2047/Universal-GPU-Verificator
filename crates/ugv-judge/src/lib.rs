@@ -24,8 +24,9 @@
 //!   resource or is zeroed. Also broken by a write that does not wait for a read or a
 //!   write of the same resource on another queue, as the reader may then see the new
 //!   contents, or the last writer may be the wrong one. It is reported once for every
-//!   earlier read or write, and each write after one on another queue is a check. Recorded uses and pinned resources are part of this rule, too, see
-//!   below.
+//!   earlier read or write, and not again if the memory changed hands too early or was
+//!   still being zeroed. Each write after a read or a write on another queue is a check.
+//!   Recorded uses and pinned resources are part of this rule, too, see below.
 //! * **Rule 2** counts every wrong read that the fake GPU reports, also in memory
 //!   that was never reused: a queue that does not wait for an upload on another
 //!   one reads the wrong contents either way. A check is counted for each read of
@@ -101,13 +102,17 @@
 //!
 //! * A `slot-used` that says nothing is counted in [`Verdict::ignored_names`]. The uses that
 //!   it was perhaps meant for can mean every slot of the resource.
+//! * Work can have the number of earlier work that still runs. If the completions tell by
+//!   their `delay_ns` which work they are about, everything is certain.
 //! * If several lists have the same submission number and a completion each, the first one
 //!   can also be the end of all of them. So memory of a later list that is reused between
-//!   the completions is an open case. Rule 3 counts from the completion of the list.
+//!   the completions is an open case. Rule 3 counts from the completion of the list. If there
+//!   is not one for each, dead memory that is due after one that perhaps means the list is an
+//!   open case, too.
 //!
 //! A replay has open cases only for a `ResourceEnded` that comes when a new resource has
 //! the same id: as long as both have a slot that is not dead, either can be meant.
-//! Until there is a report for each, rule 3 blames nobody for them, and the dead memory
+//! Until there is a report for each slot, rule 3 blames nobody for them, and the dead memory
 //! is not compared with the figures. If one of them loses its last slot, that explains one
 //! of the reports.
 //!
@@ -216,6 +221,10 @@
 //!
 //! * Rule 2, and zeroing and writes that do not wait for a read in rule 1: the
 //!   recording does not say what waits for what.
+//! * Which work a completion finishes, if a number is used again while earlier work with it
+//!   still runs and no `delay_ns` tells it. If there are fewer completions than lists, and
+//!   never two without a submission in between, each counts for everything so far. A
+//!   completion that is recorded twice then counts for the next list.
 //! * Memory that is given away while it is still being zeroed. Nothing tells when such a
 //!   copy ends, or whether the new resource waits for it. Rule 3 does count the copy: a
 //!   slot may stay until something is finished that was submitted on the same queue after
@@ -226,7 +235,7 @@
 //!   `submission`, if the recording ends or is cut off before the second one. A single
 //!   completion counts as the end of everything that was submitted with this number until
 //!   then.
-//! * Dead memory that stays until the last of several completions with the same
+//! * Dead memory that stays until its own of as many completions as lists with the same
 //!   `submission`, although the first one meant all lists.
 //! * A `slot-used` that names the wrong slot, if the resource has that one, too.
 //! * The memory figures of snapshots. They are compared in a replay only.

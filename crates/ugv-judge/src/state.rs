@@ -54,14 +54,20 @@ struct Placed {
     resource: Option<ResourceId>,
     /// The last wrong read, to report each mistake once.
     stale: Option<StaleCause>,
-    /// The last zeroing copy that ran into its writes, for the same reason.
-    race: Option<Work>,
     /// The resources whose recorded uses refer to it. A buffer can hold several.
     recorded_for: BTreeSet<Owner>,
     /// The last reads on every queue since the last write.
     reads: Points,
-    /// The last reads and the last writes that a write ran into, to report each once.
-    overwritten: [Points; 2],
+    /// The last write.
+    written: Option<Work>,
+    /// The last zeroing of its memory before one of its writes. Later writes have to wait
+    /// for that write.
+    zeroed: Points,
+    /// The last reads that a write ran into, to report each once.
+    overwritten_reads: Points,
+    /// The same for writes. Also what was submitted before it was placed and may still
+    /// run: that is reported when the memory changes hands, or as zeroing.
+    overwritten_writes: Points,
 }
 
 /// Memory of a resource, as the code reported it.
@@ -143,7 +149,7 @@ struct Heap {
     /// Resources that are gone while work still used them, if that is allowed.
     flying: RangeMap<Flying>,
     /// The same if it is not certain that the work used them.
-    doubts: RangeMap<Doubt>,
+    doubts: RangeMap<Vec<Doubt>>,
     /// The last zeroing copy of each range, while any may still run.
     zeros: RangeMap<Work>,
     /// The last zeroing copy on each queue.
@@ -190,13 +196,21 @@ struct Queue {
     submitted: u64,
     /// When fences reached which position.
     reached: Vec<(u64, Nanos)>,
+    /// In a recording: when completions reached which position that also have another
+    /// meaning, unless there is one for each submission.
+    perhaps_reached: Vec<(u64, Nanos)>,
 }
 
 impl Queue {
-    /// When a fence first told that `point` is finished.
-    fn finished_at(&self, point: u64) -> Option<Nanos> {
-        let i = self.reached.partition_point(|(p, _)| *p < point);
-        self.reached.get(i).map(|(_, at)| *at)
+    /// When a fence first told that `point` is finished, for certain or perhaps.
+    fn finished_at(&self, point: u64, perhaps: bool) -> Option<Nanos> {
+        let first = |reached: &[(u64, Nanos)]| {
+            let i = reached.partition_point(|(p, _)| *p < point);
+            reached.get(i).map(|(_, at)| *at)
+        };
+        let certain = first(&self.reached);
+        let sooner = first(&self.perhaps_reached).filter(|_| perhaps);
+        certain.into_iter().chain(sooner).min()
     }
 }
 
@@ -594,8 +608,17 @@ impl State {
                     });
                 }
             }
-            BackendOp::PerhapsFinished { queue, point } => {
-                self.queues.entry(queue).or_default().trail.push(note);
+            BackendOp::PerhapsFinished {
+                queue,
+                point,
+                one_for_each,
+            } => {
+                let q = self.queues.entry(queue).or_default();
+                q.trail.push(note);
+                let last = q.perhaps_reached.last().map_or(0, |(last, _)| *last);
+                if !one_for_each && last < point {
+                    q.perhaps_reached.push((point, self.now));
+                }
                 self.perhaps_known.raise(queue, point);
             }
             BackendOp::Signaled { queue, .. } | BackendOp::QueueWaited { queue, .. } => {
@@ -690,6 +713,12 @@ impl State {
         }
         h.placed.insert(start, end, id);
         let resource = h.resource_at(start, end);
+        let mut earlier = Points::default();
+        for (queue, q) in &self.queues {
+            if q.submitted > self.known.get(*queue) {
+                earlier.raise(*queue, q.submitted);
+            }
+        }
         self.placements.insert(
             id,
             Placed {
@@ -704,10 +733,12 @@ impl State {
                 slot: None,
                 resource,
                 stale: None,
-                race: None,
                 recorded_for: BTreeSet::new(),
                 reads: Points::default(),
-                overwritten: [Points::default(), Points::default()],
+                written: None,
+                zeroed: Points::default(),
+                overwritten_reads: Points::default(),
+                overwritten_writes: earlier,
             },
         );
         self.changed.placements.insert(id);
@@ -796,7 +827,7 @@ impl State {
             }
         }
         if let Some(doubt) = &p.doubt {
-            h.doubts.join(start, end, doubt, Doubt::join);
+            h.add_doubt(start, end, doubt);
             for slot in h.slots.overlapping_mut(start, end) {
                 add_doubt(&mut slot.doubt, doubt);
             }
@@ -858,7 +889,8 @@ impl State {
             }
             AccessKind::WritePart | AccessKind::WriteAll => {
                 let reads = std::mem::take(&mut p.reads);
-                if !self.config.recorded && reads.iter().any(|(reader, _)| reader != queue) {
+                let mut earlier = reads.iter().chain(p.written.replace((queue, point)));
+                if !self.config.recorded && earlier.any(|(other, _)| other != queue) {
                     self.findings.check(Rule::ReuseAfterFence);
                 }
             }
@@ -870,24 +902,31 @@ impl State {
             h.zeros.clear();
             return;
         }
-        let running = {
-            let mut zeros = h.zeros.overlapping(start, end).map(|(_, _, work)| *work);
-            zeros.find(|w| !ordered(&self.known, queue, after, *w))
-        };
-        let Some(copy) = running else {
-            return;
-        };
-        if p.race.replace(copy) == Some(copy) {
+        let mut running = Points::default();
+        for (_, _, &copy) in h.zeros.overlapping(start, end) {
+            let (other, at) = copy;
+            if at > p.zeroed.get(other) {
+                p.zeroed.raise(other, at);
+                if !ordered(&self.known, queue, after, copy) {
+                    running.raise(other, at);
+                }
+            }
+        }
+        if running.is_empty() {
             return;
         }
+        // The fake GPU tells it, too.
+        p.overwritten_writes.join(&running);
         let resource = h.resource_at(start, end).or(p.resource);
         let about = About::Range(heap, start, end);
-        let queues = [copy, (queue, point)];
+        let copies: Vec<Work> = running.iter().collect();
+        let mut queues = copies.clone();
+        queues.push((queue, point));
         self.broken(Rule::ReuseAfterFence, about, &queues, resource, || {
             format!(
                 "{queue} #{point} writes {id} while the zeroing of its memory at {} may still \
                  run and erase the new contents",
-                list(&[copy])
+                list(&copies)
             )
         });
     }
@@ -970,7 +1009,10 @@ impl State {
         let Some(p) = self.placements.get_mut(&id) else {
             return;
         };
-        let known = &mut p.overwritten[usize::from(earlier == Earlier::Writes)];
+        let known = match earlier {
+            Earlier::Reads => &mut p.overwritten_reads,
+            Earlier::Writes => &mut p.overwritten_writes,
+        };
         if known.get(other.0) >= other.1 {
             return;
         }

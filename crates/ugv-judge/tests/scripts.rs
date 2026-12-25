@@ -1,14 +1,16 @@
 //! Event streams written by hand, for one rule after the other.
 
 use std::cell::Cell;
+use std::sync::Arc;
 use ugv_core::{
-    Access, AccessKind, BackendError, BackendOp, Call, Earlier, Event, Observed, Observer,
-    PlacementId, QueuePoints, Stage, StaleCause,
+    Access, AccessKind, Backend, BackendError, BackendOp, Call, Earlier, Event, FakeBackend,
+    FaultPlan, Journal, Observed, Observer, Placement, PlacementId, QueuePoints, Stage, StaleCause,
+    VirtualClock, Work,
 };
 use ugv_judge::{Judge, JudgeConfig, Rule, Status, Verdict};
 use ugv_trace::{
     Content, HeapId, Input, Kind, ListId, Memory, Offset, Outcome, PoolId, QueueId, ResourceDesc,
-    ResourceId, Snapshot, SubmissionId, UseKind,
+    ResourceId, Settings, Snapshot, SubmissionId, UseKind,
 };
 
 const MS: u64 = 1_000_000;
@@ -346,17 +348,138 @@ fn a_state_change_before_the_zeroing_is_fine() {
     s.clean();
 }
 
+/// The judge watches what the real fake GPU emits. There are three queues.
+struct OnTheGpu {
+    judge: Arc<Judge>,
+    gpu: FakeBackend,
+    heap: HeapId,
+}
+
+impl OnTheGpu {
+    fn new() -> Self {
+        let judge = Arc::new(Judge::new(JudgeConfig::default()));
+        let clock = Arc::new(VirtualClock::new());
+        let journal = Arc::new(Journal::new(clock.clone(), vec![judge.clone()]));
+        let settings = Arc::new(Settings::default());
+        let gpu = FakeBackend::new(clock, journal, settings, 3, MS, FaultPlan::default());
+        let heap = gpu.create_heap(PoolId(0), 1 << 20).unwrap();
+        Self { judge, gpu, heap }
+    }
+
+    fn place(&self, offset: u64, bytes: u64) -> PlacementId {
+        let placement = Placement {
+            heap: self.heap,
+            offset,
+            bytes,
+            token: 0,
+        };
+        self.gpu.place(&placement).unwrap()
+    }
+
+    fn zero(&self, queue: QueueId, offset: u64, bytes: u64) {
+        self.gpu
+            .copy_zeros(queue, self.heap, offset, bytes)
+            .unwrap();
+    }
+
+    fn submit(&self, queue: QueueId, placement: PlacementId, kind: AccessKind) {
+        let accesses = &[Access { placement, kind }];
+        let work = Work { accesses, token: 0 };
+        self.gpu.submit(queue, &work).unwrap();
+    }
+
+    /// `queue` waits for everything on `other`.
+    fn wait_for(&self, queue: QueueId, other: QueueId) {
+        self.gpu.signal(other, 1).unwrap();
+        self.gpu.queue_wait(queue, other, 1).unwrap();
+    }
+
+    fn found(&self) -> Vec<String> {
+        let violations = self.judge.verdict().violations;
+        violations.into_iter().map(|v| v.message).collect()
+    }
+
+    fn checks(&self) -> u64 {
+        match self.judge.verdict().status(Rule::ReuseAfterFence) {
+            Some(Status::Passed { checks }) => *checks,
+            _ => 0,
+        }
+    }
+}
+
 #[test]
 fn writing_while_the_memory_is_still_being_zeroed_is_reported_once() {
-    for (after, times) in [([0, 1], 0), ([0, 0], 1)] {
-        let s = Script::new();
-        s.call(|s| {
-            s.place(1, 0, 4096);
-            s.zero(Q1, 1, 0, 4096, [0, 0]);
-            s.submit(Q0, 1, 1, AccessKind::WriteAll, after);
-            s.submit(Q0, 2, 1, AccessKind::WritePart, after);
-        });
-        assert_eq!(s.times(Rule::ReuseAfterFence), times);
+    for waits in [true, false] {
+        let g = OnTheGpu::new();
+        let p = g.place(0, 1 << 17);
+        // In two parts.
+        g.zero(Q1, 0, 1 << 16);
+        g.zero(Q1, 1 << 16, 1 << 16);
+        if waits {
+            g.wait_for(Q0, Q1);
+        }
+        g.submit(Q0, p, AccessKind::WriteAll);
+        g.submit(Q0, p, AccessKind::WritePart);
+        let found = g.found();
+        assert_eq!(found.len(), usize::from(!waits), "{found:#?}");
+        assert!(found.iter().all(|m| m.contains("zeroing")), "{found:#?}");
+    }
+}
+
+#[test]
+fn a_write_that_waits_for_neither_the_zeroing_nor_the_first_write_is_reported_once() {
+    let g = OnTheGpu::new();
+    let p = g.place(0, 1 << 16);
+    g.zero(Q1, 0, 1 << 16);
+    g.submit(Q1, p, AccessKind::WriteAll);
+    g.submit(Q0, p, AccessKind::WriteAll);
+    let found = g.found();
+    assert_eq!(found.len(), 1, "{found:#?}");
+    assert!(found[0].contains("q1 #2 may still write"), "{found:#?}");
+}
+
+#[test]
+fn memory_that_is_taken_too_early_is_reported_once() {
+    let g = OnTheGpu::new();
+    let old = g.place(0, 1 << 16);
+    g.submit(Q1, old, AccessKind::WriteAll);
+    g.gpu.unplace(old).unwrap();
+    let new = g.place(0, 1 << 16);
+    g.submit(Q0, new, AccessKind::WriteAll);
+    let found = g.found();
+    assert_eq!(found.len(), 1, "{found:#?}");
+    assert!(found[0].contains("was destroyed"), "{found:#?}");
+    // The new resource has a mistake of its own.
+    g.submit(Q1, new, AccessKind::WriteAll);
+    g.submit(Q0, new, AccessKind::WriteAll);
+    let found = g.found();
+    assert_eq!(found.len(), 3, "{found:#?}");
+    assert!(found[1].contains("q1 #2 writes"), "{found:#?}");
+    assert!(found[2].contains("q0 #2 writes"), "{found:#?}");
+}
+
+#[test]
+fn a_write_after_a_write_on_another_queue_is_a_check() {
+    let other = QueueId(2);
+    for kind in [AccessKind::WriteAll, AccessKind::WritePart] {
+        let g = OnTheGpu::new();
+        let p = g.place(0, 1 << 16);
+        g.submit(Q1, p, AccessKind::WriteAll);
+        // On the same queue there is nothing to wait for.
+        g.submit(Q1, p, kind);
+        assert_eq!(g.checks(), 0);
+        g.wait_for(Q0, Q1);
+        g.submit(Q0, p, kind);
+        assert_eq!(g.checks(), 1);
+        g.submit(Q0, p, kind);
+        assert_eq!(g.checks(), 1);
+        // After a read and a write it is one check.
+        g.wait_for(other, Q0);
+        g.submit(other, p, AccessKind::Read);
+        g.wait_for(Q1, other);
+        g.submit(Q1, p, kind);
+        assert_eq!(g.checks(), 2);
+        assert_eq!(g.found(), [""; 0]);
     }
 }
 

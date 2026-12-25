@@ -34,6 +34,14 @@ pub(super) fn add_doubt(to: &mut Option<Doubt>, more: &Doubt) {
     }
 }
 
+/// Adds a doubt about memory. Each slot that was there is a mistake of its own.
+fn add_slot(to: &mut Vec<Doubt>, more: &Doubt) {
+    match to.iter_mut().find(|doubt| doubt.slot == more.slot) {
+        Some(doubt) => doubt.join(more),
+        None => to.push(more.clone()),
+    }
+}
+
 /// Work that is recorded and not submitted and needs a slot.
 #[derive(Default)]
 pub(super) struct Needs {
@@ -107,7 +115,7 @@ pub(super) fn reason(why: Unclear, queues: &[QueueId]) -> String {
         Unclear::Completion => {
             "several lists were submitted with the same number, and there is more than one \
              completion with it, so this one can mean the first list or all of them; a single \
-             `fence-completed` for all would settle it"
+             `fence-completed` for all, or another number for later work, would settle it"
                 .to_owned()
         }
         Unclear::Slot => "the work can use another slot of the resource, or none; a record \
@@ -191,7 +199,7 @@ impl State {
         // As if it had been freed right after the submission. The resource may have got
         // the same memory again.
         if let Some(doubt) = doubt {
-            h.doubts.join(start, end, &doubt, Doubt::join);
+            h.add_doubt(start, end, &doubt);
             for slot in h.slots.overlapping_mut(start, end) {
                 add_doubt(&mut slot.doubt, &doubt);
             }
@@ -260,12 +268,11 @@ impl State {
         &mut self,
         new: PlacementId,
         (heap, start, end): (HeapId, u64, u64),
-        doubts: Vec<(u64, u64, Doubt)>,
+        doubts: Vec<(u64, u64, Vec<Doubt>)>,
     ) {
-        for (_, _, doubt) in doubts {
+        for doubt in doubts.into_iter().flat_map(|(_, _, doubts)| doubts) {
             let running = doubt.uses.beyond(&self.known);
-            let slot = doubt.slot;
-            if running.is_empty() || self.doubts.reported(slot) {
+            if running.is_empty() || self.doubts.reported(doubt.slot) {
                 continue;
             }
             let (rule, about) = (Rule::ReuseAfterFence, About::Range(heap, start, end));
@@ -280,7 +287,7 @@ impl State {
                     reason(doubt.why, &queues)
                 )
             });
-            self.doubts.open.insert(slot, case);
+            self.doubts.open.insert(doubt.slot, case);
         }
     }
 
@@ -355,10 +362,19 @@ pub(super) fn not_certain(mut case: Violation, why: &str) -> Violation {
 
 impl Heap {
     /// Takes the work that perhaps uses a range out of the books.
-    pub(super) fn take_doubts(&mut self, start: u64, end: u64) -> Vec<(u64, u64, Doubt)> {
+    pub(super) fn take_doubts(&mut self, start: u64, end: u64) -> Vec<(u64, u64, Vec<Doubt>)> {
         if self.doubts.is_empty() {
             return Vec::new();
         }
         self.doubts.cut(start, end)
+    }
+
+    pub(super) fn add_doubt(&mut self, start: u64, end: u64, doubt: &Doubt) {
+        let doubt = vec![doubt.clone()];
+        self.doubts.join(start, end, &doubt, |to, more| {
+            for doubt in more {
+                add_slot(to, doubt);
+            }
+        });
     }
 }

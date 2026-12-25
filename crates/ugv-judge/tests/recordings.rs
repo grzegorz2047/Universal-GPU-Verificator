@@ -1566,3 +1566,161 @@ fn a_first_name_after_the_submission_can_mean_the_next_one() {
     assert_eq!(with(&[A, MOVED, USED, WORK, IN_A]), Nothing);
     assert_eq!(with(&[A, MOVED, USED, WORK, IN_MOVED]), Broken(1));
 }
+
+/// The submission and the completion of a frame. There is one every 16 ms, and each takes
+/// 20 ms.
+fn frame(n: u64, numbers: u64) -> (String, String) {
+    let number = n % numbers;
+    let submitted = format!(
+        r#"{{"t":{},"type":"submitted","queue":0,"submission":{number},"list":{}}}"#,
+        n * 16_000_000,
+        n + 1
+    );
+    let took = 20_000_000;
+    let done = format!(
+        r#"{{"t":{},"type":"fence-completed","queue":0,"submission":{number},"delay_ns":{took}}}"#,
+        n * 16_000_000 + took
+    );
+    (submitted, done)
+}
+
+#[test]
+fn a_submission_number_can_be_used_again() {
+    // Every frame uses a slot of its own. It is free again after the frame, or too early.
+    let slot = |what: &str, n: u64, resource: u64| {
+        format!(
+            r#"{{"type":"slot-{what}","resource":{resource},"heap":0,"offset":{},"bytes":65536}}"#,
+            n * 65536
+        )
+    };
+    // Always the same number, and the index of the frame modulo 3.
+    for numbers in [1, 3] {
+        for early in [None, Some(1), Some(2), Some(4)] {
+            let mut records = Vec::new();
+            let free = |records: &mut Vec<String>, n: u64| {
+                records.push(slot("freed", n, n + 1));
+                records.push(slot("allocated", n, n + 100));
+            };
+            for n in 0..6 {
+                records.push(slot("allocated", n, n + 1));
+                let used = USED.replace(r#""id":1"#, &format!(r#""id":{}"#, n + 1));
+                records.push(in_list(n + 1, &used));
+            }
+            // The next frame is submitted before this one is finished.
+            for n in 0..6 {
+                records.push(frame(n, numbers).0);
+                if early == Some(n) {
+                    free(&mut records, n);
+                }
+                if n > 0 {
+                    records.push(frame(n - 1, numbers).1);
+                    if early != Some(n - 1) {
+                        free(&mut records, n - 1);
+                    }
+                }
+            }
+            records.push(frame(5, numbers).1);
+            let records: Vec<&str> = records.iter().map(String::as_str).collect();
+            let expected = early.map_or(Nothing, |_| Broken(1));
+            assert_eq!(as_it_is(&records), expected, "{numbers} {early:?}");
+        }
+    }
+}
+
+#[test]
+fn dead_memory_is_an_open_case_if_no_completion_is_certain_to_mean_its_work() {
+    // Three lists have the same number, and there are two completions.
+    let (work, other) = (in_list(1, WORK), in_list(2, WORK));
+    let third = in_list(3, WORK);
+    let used = in_list(3, USED);
+    let start = [A, &used, &work, &other, &third, DEAD, DONE, DONE];
+    let rule_3 = |end: &str| found(Rule::ReclaimInTime, &[&start[..], &[end]].concat());
+    assert_eq!(rule_3(&at(1_900, FREE_A)), Nothing);
+    assert_eq!(rule_3(&at(2_100, FREE_A)), Open(1, "`fence-completed`"));
+}
+
+#[test]
+fn a_new_resource_in_one_place_does_not_hide_a_doubt_about_the_slot_before_it() {
+    let (use_1, work_1) = (in_list(1, USED), in_list(1, WORK));
+    let (use_2, work_2) = (in_list(2, USED), in_list(2, NEXT));
+    // The first slot is given away for certain while list 1 uses it, and list 2 was
+    // recorded with it, too.
+    let start = [A, &use_1, &work_1, &use_2, FREE_A, A, &work_2];
+    let (new, dead) = (for_3(A), FREE_A);
+    let verdict = |records: &[&str]| {
+        let records = [&start[..], records].concat();
+        let verdict = judge(&LIFE.replace(r#","shutdown""#, ""), &records);
+        (broken(&verdict), verdict.open)
+    };
+    let rule = Rule::ReuseAfterFence;
+    assert_eq!(verdict(&[]), (vec![(rule, 1)], vec![]));
+    // The second one is given away, too.
+    assert_eq!(verdict(&[dead, &new]), (vec![(rule, 1)], vec![(rule, 1)]));
+}
+
+#[test]
+fn a_dead_slot_may_stay_while_it_is_not_known_which_one_new_work_will_use() {
+    // The use is recorded when the resource is dead, and the slot is only chosen at the
+    // submission.
+    let (use_1, work_1, in_new) = (in_list(1, USED), in_list(1, WORK), in_list(1, IN_MOVED));
+    let (free, new) = (at(2_100, FREE_A), at(2_200, MOVED));
+    let (work_1, in_new) = (at(2_200, &work_1), at(2_200, &in_new));
+    let done = at(2_300, &DONE.replace(r#""t":5000,"#, ""));
+    let rule_3 = |records: &[&str]| found(Rule::ReclaimInTime, records);
+    let end = [&free[..], &work_1, &new, &in_new, &done];
+    let waits = [&[A, DEAD, &use_1, PIN, UNPIN], &end[..]].concat();
+    assert_eq!(rule_3(&waits), Open(1, "`slot-used`"));
+    // It has chosen at once.
+    let (use_1, moved) = (at(1_000, &use_1), at(1_000, MOVED));
+    let in_new = at(1_000, &in_list(1, IN_MOVED));
+    let end = [&free[..], &work_1, &done];
+    let at_once = [&[A, DEAD, &use_1, &moved, &in_new], &end[..]].concat();
+    assert_eq!(rule_3(&at_once), Broken(1));
+}
+
+#[test]
+fn two_reports_for_one_resource_are_not_held_against_an_older_one_with_its_id() {
+    // The first resource was moved and still has a slot. The second one has two slots, and
+    // both reports can mean it.
+    let start = [
+        NEW, A, USED, WORK, DONE, GIVE_UP, NEW, MOVED, DEAD, THIRD, DEAD,
+    ];
+    let rule_3 = |records: &[&str]| {
+        let records = [&start[..], records].concat();
+        found(Rule::ReclaimInTime, &records)
+    };
+    let end = at(3_000, r#"{"type":"maintenance"}"#);
+    assert_eq!(
+        rule_3(&[FREE_MOVED, FREE_THIRD, &end]),
+        Open(1, "an id for each")
+    );
+    // A third one says that all are dead.
+    assert_eq!(rule_3(&[FREE_MOVED, FREE_THIRD, DEAD, &end]), Broken(1));
+}
+
+#[test]
+fn a_report_that_becomes_certain_late_can_have_meant_the_slot_before() {
+    let (dead, free) = (at(1_500, DEAD), at(2_500, FREE_MOVED));
+    let start = [NEW, A, USED, WORK, DONE, GIVE_UP, NEW, MOVED, DEAD];
+    let rule_3 = |records: &[&str]| {
+        let records = [&start[..], records].concat();
+        found(Rule::ReclaimInTime, &records)
+    };
+    let free_a = at(1_600, FREE_A);
+    assert_eq!(rule_3(&[&dead, &free_a, &free]), Open(1, "an id for each"));
+    let late = at(3_600, FREE_MOVED);
+    assert_eq!(rule_3(&[&dead, &free_a, &late]), Broken(1));
+    let soon = at(1_900, FREE_MOVED);
+    assert_eq!(rule_3(&[&dead, &free_a, &soon]), Nothing);
+}
+
+#[test]
+fn the_time_after_the_last_pin_leaves_nothing_open() {
+    let unpin = at(1_500, UNPIN);
+    let rule_3 = |free: &str| {
+        let records = [A, USED, WORK, DONE, PIN, COVER, DEAD, &unpin, free];
+        found(Rule::ReclaimInTime, &records)
+    };
+    assert_eq!(rule_3(&at(3_000, FREE_A)), Nothing);
+    assert_eq!(rule_3(&at(3_600, FREE_A)), Broken(1));
+}

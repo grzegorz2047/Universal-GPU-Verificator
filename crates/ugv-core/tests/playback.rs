@@ -286,6 +286,67 @@ fn a_completion_that_is_not_the_only_one_finishes_one_list_for_certain() {
 }
 
 #[test]
+fn the_time_tells_which_work_a_completion_is_about() {
+    // `S5` is a submission after 5 ms, and `F7-5` a completion after 7 ms of what was
+    // submitted after 5 ms, all with the same number.
+    let reach = |script: &str| {
+        let ns = |ms: &str| (ms.parse::<f64>().unwrap() * 1e6) as u64;
+        let records = script.split(' ').map(|record| match record.split_once('-') {
+            None => {
+                let t = ns(&record[1..]);
+                format!(r#"{{"t":{t},"type":"submitted","queue":0,"submission":1}}"#)
+            }
+            Some((at, since)) => {
+                let t = ns(&at[1..]);
+                let ran = t - ns(since);
+                format!(
+                    r#"{{"t":{t},"type":"fence-completed","queue":0,"submission":1,"delay_ns":{ran}}}"#
+                )
+            }
+        });
+        let watch = watch(&records.collect::<Vec<_>>().join("\n"), END);
+        let ops = watch.ops.lock().unwrap();
+        let told = ops.iter().filter_map(|op| match op {
+            BackendOp::FenceObserved { value, .. } => Some(format!("{value}")),
+            BackendOp::PerhapsFinished { point, .. } => Some(format!("{point}?")),
+            _ => None,
+        });
+        told.collect::<Vec<_>>().join(" ")
+    };
+    for (script, expected) in [
+        // The number is used again, also while the earlier work still runs.
+        ("S0 F5-0 S10 F15-10", "1 2"),
+        ("S0 S10 F15-0 S20 F25-10 F35-20", "1 2 3"),
+        ("S0 S10 F15-0.5 S20 F25-10.5 F35-19.5", "1 2 3"),
+        // The end is missing.
+        ("S0 S10 F15-0 S20 F25-10 S30", "1 2"),
+        // Two lists each time, with one completion.
+        (
+            "S0 S0.1 S10 S10.1 F15-0.1 S20 S20.1 F25-10.1 F35-20.1",
+            "2 4 6",
+        ),
+        ("S0 S2 S10 S12 F15-2 S20 S22 F25-12 F35-22", "2 4? 4 6? 6"),
+        // And with one for each.
+        (
+            "S0 S0.1 S10 S10.1 F15-0 F15-0.1 F25-10 F35-10.1",
+            "1 2? 2 3 4? 4",
+        ),
+        // It can be the only one for both, with the wrong time.
+        ("S0 S10 F15-0", "1 2?"),
+        ("S0 S10 F15-10", "2"),
+        // The time is wrong or does not tell enough.
+        ("S0 S10 F15-5 F16-10", "1 2? 2"),
+        ("S0 S0.5 F15-0 F16-0.5", "1 2? 2"),
+        ("S0 S10 F15-10 F16-0", "1 2? 2"),
+        ("S0 S10 F15-5", "2"),
+        // Nothing was measured.
+        ("S0 S10 F11-11 S20 F21-21 F22-22", "1 2? 2 3? 3"),
+    ] {
+        assert_eq!(reach(script), expected, "{script}");
+    }
+}
+
+#[test]
 fn a_name_that_comes_late_belongs_to_the_newest_work_that_it_fits() {
     // The second submission is about something else.
     assert_eq!(used("get-a dead use submit in-a submit"), ["1", ""]);

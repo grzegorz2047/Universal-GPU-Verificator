@@ -11,6 +11,8 @@ use ugv_trace::{
 };
 
 mod names;
+#[cfg(test)]
+mod tests;
 
 /// Later than every record.
 const NEVER: usize = usize::MAX;
@@ -18,13 +20,20 @@ const NEVER: usize = usize::MAX;
 /// A command list of a queue, or everything without a list.
 type List = (QueueId, Option<ListId>);
 
+/// Submissions that use a slot which is allocated later, by the record of the allocation.
+/// For each slot and queue, only the last one is needed.
+type Later = BTreeMap<usize, BTreeMap<(PlacementId, QueueId, Option<Unclear>), usize>>;
+
 /// What to show at which record, by the position of the record.
-#[derive(Default)]
+///
+/// A list can have many uses and be submitted many times. So what a submission uses is
+/// worked out when it is shown, and only its uses in general are kept.
 pub(super) struct Plan {
-    /// What a submission uses for certain, in slots that exist then.
-    pub accesses: BTreeMap<usize, Vec<Access>>,
-    /// To be shown after everything else that belongs to the record.
-    pub ops: BTreeMap<usize, Vec<BackendOp>>,
+    notes: Notes,
+    later: Later,
+    /// What the submission that was shown last uses besides its accesses.
+    shown: Vec<BackendOp>,
+    ops: BTreeMap<usize, Vec<BackendOp>>,
 }
 
 /// A slot. Its placement is its position in the order of all allocations, from 1.
@@ -63,6 +72,8 @@ struct Use {
     kind: AccessKind,
     batch: usize,
     begin: usize,
+    /// The next record about something that the application did.
+    next_input: usize,
     /// The record at which the list was first submitted, or thrown away.
     end: usize,
     /// If it was perhaps not thrown away: the submission that it can belong to.
@@ -101,7 +112,10 @@ struct Submission {
     at: usize,
     queue: QueueId,
     point: u64,
-    uses: Vec<(usize, Option<Unclear>)>,
+    /// The list that is submitted.
+    batch: Option<usize>,
+    /// Uses that perhaps belong to it, too.
+    perhaps: Vec<(usize, Unclear)>,
 }
 
 /// Goes through the records once and notes everything about uses and slots.
@@ -164,19 +178,52 @@ impl Plan {
             }
         }
         notes.add_uses_of_mixed_lists();
-        let mut plan = Self::default();
+        let later = notes.uses_of_freed_and_later_slots();
+        notes.who_took_the_memory(records);
+        let mut plan = Self {
+            later,
+            shown: Vec::new(),
+            ops: BTreeMap::new(),
+            notes: Notes::default(),
+        };
         for (at, op) in std::mem::take(&mut notes.names_ignored) {
             plan.add(at, op);
         }
-        let elsewhere = notes.certain_uses(&mut plan);
-        notes.who_took_the_memory(records);
-        notes.uses_elsewhere(elsewhere, &mut plan);
         notes.recorded_uses(&mut plan);
+        plan.notes = notes;
         plan
     }
 
     fn add(&mut self, at: usize, op: BackendOp) {
         self.ops.entry(at).or_default().push(op);
+    }
+
+    /// What a submission uses for certain, in slots that exist then.
+    pub fn submitted(&mut self, at: usize) -> Vec<Access> {
+        let submissions = &self.notes.submissions;
+        let Ok(found) = submissions.binary_search_by_key(&at, |s| s.at) else {
+            return Vec::new();
+        };
+        let submission = &submissions[found];
+        let (accesses, elsewhere) = self.notes.used_by(submission);
+        for (placement, unclear) in elsewhere {
+            if self.notes.slots[index(placement)].since < submission.at {
+                let op = self.notes.uses_slot(submission, placement, unclear);
+                self.shown.push(op);
+            }
+        }
+        accesses
+    }
+
+    /// What to show after everything else that belongs to a record.
+    pub fn after(&mut self, at: usize) -> Vec<BackendOp> {
+        let mut ops = std::mem::take(&mut self.shown);
+        for ((placement, _, unclear), s) in self.later.remove(&at).into_iter().flatten() {
+            let submission = &self.notes.submissions[s];
+            ops.push(self.notes.uses_slot(submission, placement, unclear));
+        }
+        ops.extend(self.ops.remove(&at).into_iter().flatten());
+        ops
     }
 }
 
@@ -207,6 +254,9 @@ impl Notes {
     }
 
     fn input(&mut self, at: usize, input: &Input) {
+        if let Some(open) = self.uses.last_mut() {
+            open.next_input = open.next_input.min(at);
+        }
         match *input {
             Input::FirstUse {
                 id,
@@ -362,6 +412,7 @@ impl Notes {
             kind,
             batch,
             begin: at,
+            next_input: NEVER,
             end: NEVER,
             perhaps_until: 0,
             slots: slot.into_iter().collect(),
@@ -406,7 +457,7 @@ impl Notes {
         *point += 1;
         let point = *point;
         let mixed = self.mixed.contains(&queue);
-        let mut uses = Vec::new();
+        let mut perhaps = Vec::new();
         if number.is_none() || mixed {
             let why = if mixed {
                 Unclear::MixedLists
@@ -415,13 +466,12 @@ impl Notes {
             };
             for i in self.perhaps.remove(&queue).unwrap_or_default() {
                 self.uses[i].perhaps_until = at;
-                uses.push((i, Some(why)));
+                perhaps.push((i, why));
             }
         }
-        if let Some(batch) = self.lists.get(&list).copied() {
+        let batch = self.lists.get(&list).copied();
+        if let Some(batch) = batch {
             let again = std::mem::replace(&mut self.batches[batch].submitted, true);
-            let why = mixed.then_some(Unclear::MixedLists);
-            uses.extend(self.batches[batch].uses.iter().map(|i| (*i, why)));
             if !again {
                 self.batches[batch].number = Some(submission);
                 self.end(at, batch, mixed);
@@ -434,7 +484,8 @@ impl Notes {
             at,
             queue,
             point,
-            uses,
+            batch,
+            perhaps,
         });
     }
 
@@ -608,7 +659,9 @@ impl Notes {
                 continue;
             }
             let submissions = of_queue.get(&queue).map_or(&[][..], Vec::as_slice);
-            for (slot, _) in open.meant_at(NEVER) {
+            let mut meant = Vec::new();
+            open.meant_at(NEVER, |slot, _| meant.push(slot));
+            for slot in meant {
                 let freed = self.slots[index(slot)].freed;
                 if freed >= open.end {
                     continue;
@@ -618,55 +671,71 @@ impl Notes {
                 for &s in &submissions[around] {
                     let submission = &mut self.submissions[s];
                     if (open.begin..open.end).contains(&submission.at) {
-                        submission.uses.push((i, Some(Unclear::MixedLists)));
+                        submission.perhaps.push((i, Unclear::MixedLists));
                     }
                 }
             }
         }
     }
 
-    /// Notes what each submission uses for certain, and returns the rest: the
-    /// submission and the slot.
-    fn certain_uses(&mut self, plan: &mut Plan) -> Vec<(usize, PlacementId, Option<Unclear>)> {
-        let mut rest = Vec::new();
-        for (s, submission) in self.submissions.iter().enumerate() {
-            let at = submission.at;
-            let mut accesses: Vec<Access> = Vec::new();
-            let mut elsewhere: BTreeMap<PlacementId, Option<Unclear>> = BTreeMap::new();
-            for &(i, why) in &submission.uses {
-                let open = &self.uses[i];
-                let kind = open.kind;
-                let no_list = self.batches[open.batch].list.1.is_none();
-                for (placement, doubt) in open.meant_at(at) {
-                    let slot = &self.slots[index(placement)];
-                    let freed = slot.freed < at;
-                    let unclear = why
-                        .or(doubt)
-                        .or((no_list && freed).then_some(Unclear::NoList));
-                    if unclear.is_none() && !freed && slot.since < at {
-                        accesses.push(Access { placement, kind });
-                        continue;
-                    }
-                    let before = elsewhere.entry(placement).or_insert(unclear);
-                    // One certain use is enough.
-                    *before = before.and(unclear);
+    /// What a submission uses for certain in slots that exist then, and the rest.
+    fn used_by(
+        &self,
+        submission: &Submission,
+    ) -> (Vec<Access>, BTreeMap<PlacementId, Option<Unclear>>) {
+        let at = submission.at;
+        let mixed = self.mixed.contains(&submission.queue);
+        let mixed = mixed.then_some(Unclear::MixedLists);
+        let own = submission.batch.map(|batch| &self.batches[batch].uses);
+        let own = own.into_iter().flatten().map(|i| (*i, mixed));
+        let perhaps = submission.perhaps.iter().map(|(i, why)| (*i, Some(*why)));
+        let mut accesses: Vec<Access> = Vec::new();
+        let mut elsewhere: BTreeMap<PlacementId, Option<Unclear>> = BTreeMap::new();
+        for (i, why) in perhaps.chain(own) {
+            let open = &self.uses[i];
+            let kind = open.kind;
+            let no_list = self.batches[open.batch].list.1.is_none();
+            open.meant_at(at, |placement, doubt| {
+                let slot = &self.slots[index(placement)];
+                let freed = slot.freed < at;
+                let unclear = why
+                    .or(doubt)
+                    .or((no_list && freed).then_some(Unclear::NoList));
+                if unclear.is_none() && !freed && slot.since < at {
+                    accesses.push(Access { placement, kind });
+                    return;
                 }
-            }
+                let before = elsewhere.entry(placement).or_insert(unclear);
+                // One certain use is enough.
+                *before = before.and(unclear);
+            });
+        }
+        if !elsewhere.is_empty() {
             for access in &accesses {
                 elsewhere.remove(&access.placement);
             }
-            for (placement, unclear) in elsewhere {
+        }
+        (accesses, elsewhere)
+    }
+
+    /// Notes until when slots are needed after their release. Returns the uses of slots
+    /// that are allocated only after the submission.
+    fn uses_of_freed_and_later_slots(&mut self) -> Later {
+        let mut later = Later::new();
+        for s in 0..self.submissions.len() {
+            let submission = &self.submissions[s];
+            let (at, queue) = (submission.at, submission.queue);
+            for (placement, unclear) in self.used_by(submission).1 {
                 let slot = &mut self.slots[index(placement)];
                 if slot.freed < at {
                     slot.needed = at;
+                } else if slot.since > at {
+                    let uses = later.entry(slot.since).or_default();
+                    uses.insert((placement, queue, unclear), s);
                 }
-                rest.push((s, placement, unclear));
-            }
-            if !accesses.is_empty() {
-                plan.accesses.insert(at, accesses);
             }
         }
-        rest
+        later
     }
 
     /// For slots that are used after their release: finds out who got the memory.
@@ -713,25 +782,26 @@ impl Notes {
         }
     }
 
-    fn uses_elsewhere(&self, uses: Vec<(usize, PlacementId, Option<Unclear>)>, plan: &mut Plan) {
-        for (s, placement, unclear) in uses {
-            let submission = &self.submissions[s];
-            let at = submission.at;
-            let slot = &self.slots[index(placement)];
-            let taken_by = slot.taken.filter(|(when, _)| *when < at);
-            let op = BackendOp::UsesSlot {
-                queue: submission.queue,
-                point: submission.point,
-                placement,
-                resource: slot.resource,
-                heap: slot.heap,
-                offset: slot.offset,
-                bytes: slot.bytes,
-                taken_by: taken_by.map(|(_, by)| by),
-                heap_gone: slot.heap_gone < at,
-                unclear,
-            };
-            plan.add(at.max(slot.since), op);
+    fn uses_slot(
+        &self,
+        submission: &Submission,
+        placement: PlacementId,
+        unclear: Option<Unclear>,
+    ) -> BackendOp {
+        let at = submission.at;
+        let slot = &self.slots[index(placement)];
+        let taken_by = slot.taken.filter(|(when, _)| *when < at);
+        BackendOp::UsesSlot {
+            queue: submission.queue,
+            point: submission.point,
+            placement,
+            resource: slot.resource,
+            heap: slot.heap,
+            offset: slot.offset,
+            bytes: slot.bytes,
+            taken_by: taken_by.map(|(_, by)| by),
+            heap_gone: slot.heap_gone < at,
+            unclear,
         }
     }
 
@@ -762,6 +832,17 @@ impl Notes {
                     add(batch, *slot, unclear, doubt.max(open.begin), open.end);
                 }
             }
+            if let Some(&(at, Some(named))) = open.named.first() {
+                // Until the code chose this slot, it may have wanted to keep another one,
+                // unless it chose at once.
+                let chosen = at.min(open.end).min(self.slots[index(named)].since);
+                if open.next_input < chosen {
+                    for slot in open.slots.iter().filter(|slot| **slot != named) {
+                        let unclear = mixed.or(Some(Unclear::Slot));
+                        add(batch, *slot, unclear, open.begin, chosen);
+                    }
+                }
+            }
             for (n, (at, slot)) in open.named.iter().enumerate() {
                 let from = if n == 0 { open.begin } else { *at };
                 let next = open.named.get(n + 1).map_or(NEVER, |(at, _)| *at);
@@ -777,9 +858,9 @@ impl Notes {
                 }
             }
             let why = mixed.or(Some(Unclear::Discarded));
-            for (slot, _) in open.meant_at(NEVER) {
+            open.meant_at(NEVER, |slot, _| {
                 add(batch, slot, why, open.end, open.perhaps_until);
-            }
+            });
         }
         for ((_, placement, unclear, to), from) in recorded {
             plan.add(from, BackendOp::Recorded { placement, unclear });
@@ -791,16 +872,18 @@ impl Notes {
 }
 
 impl Use {
-    /// The slots that it means in a submission, each with the reason if that is not
+    /// Tells the slots that it means in a submission, each with the reason if that is not
     /// certain.
-    fn meant_at(&self, at: usize) -> Vec<(PlacementId, Option<Unclear>)> {
+    fn meant_at(&self, at: usize, mut tell: impl FnMut(PlacementId, Option<Unclear>)) {
         let before = self.named.iter().rev().find(|(when, _)| *when < at);
         let unclear = match before.or(self.named.first()) {
-            Some((_, Some(slot))) => return vec![(*slot, None)],
+            Some((_, Some(slot))) => return tell(*slot, None),
             Some((_, None)) => Some(Unclear::WrongName),
             None => self.unclear(),
         };
-        self.slots.iter().map(|slot| (*slot, unclear)).collect()
+        for slot in &self.slots {
+            tell(*slot, unclear);
+        }
     }
 
     /// Why it is not certain that it means all of its slots, if nothing names one.

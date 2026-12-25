@@ -30,7 +30,10 @@ mod plan;
 ///   that all earlier work on the same queue is finished. It finishes what was
 ///   submitted with this number so far. But if there are several completions for several
 ///   lists with the same number, each finishes one list, in the order of the submissions,
-///   and only [perhaps](BackendOp::PerhapsFinished) the others, too.
+///   and only [perhaps](BackendOp::PerhapsFinished) the others, too. If later work has the
+///   same number while the earlier work still runs, `delay_ns` tells which work a completion
+///   is about: the submissions have to be at least 1 ms apart, and the time may be off by a
+///   quarter of the distance. If it does not tell, the completions are counted.
 /// * Zeroing and waits between queues are not derived. So nothing is said about reads
 ///   of old contents or about writes that do not wait for earlier work.
 /// * [`Stage::Finish`] comes at the end if the recording contains
@@ -118,7 +121,7 @@ pub fn play_back(
             Record::Outcome(outcome) => player.outcome(&outcome),
             Record::Other(_) => {}
         }
-        let more = player.plan.as_mut().and_then(|plan| plan.ops.remove(&at));
+        let more = player.plan.as_mut().map(|plan| plan.after(at));
         for op in more.into_iter().flatten() {
             player.op(op);
         }
@@ -176,7 +179,7 @@ impl Player<'_> {
             kind: AccessKind::Touch,
         });
         let accesses = match &mut self.plan {
-            Some(plan) => plan.accesses.remove(&at).unwrap_or_default(),
+            Some(plan) => plan.submitted(at),
             None => assumed.collect(),
         };
         self.op(BackendOp::Submitted {
@@ -215,7 +218,11 @@ impl Player<'_> {
         }
         let point = reach.perhaps;
         if self.finished[queue.0 as usize] < point {
-            self.op(BackendOp::PerhapsFinished { queue, point });
+            self.op(BackendOp::PerhapsFinished {
+                queue,
+                point,
+                one_for_each: reach.one_for_each,
+            });
         }
     }
 

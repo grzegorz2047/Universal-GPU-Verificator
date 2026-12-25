@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
 use ugv_core::{Observer, play_back};
-use ugv_judge::{Judge, JudgeConfig, Rule, Verdict};
+use ugv_judge::{Judge, JudgeConfig, Rule, Verdict, Violation};
 use ugv_trace::{
     HeapId, Input, Kind, ListId, Memory, Outcome, PoolId, QueueId, Record, Recorded, Recording,
     ResourceDesc, ResourceId, Rng, Settings, SubmissionId, UseKind,
@@ -13,6 +13,8 @@ use ugv_trace::{
 const UNIT: u64 = 4096;
 const PLACES: u64 = 4;
 const QUEUES: usize = 2;
+/// How long dead memory may stay when nothing uses it.
+const LIMIT: u64 = 2_000_000_000;
 const CONTAINS: [&str; 7] = [
     "resources",
     "allocations",
@@ -36,14 +38,24 @@ enum Tells {
 
 /// A slot by the order of the allocations.
 type SlotId = usize;
+/// A heap, and the number of the place in it.
+type Place = (u64, u64);
+/// Where something went wrong, and with which slots.
+type Mistake = (Place, BTreeSet<SlotId>);
 /// A resource, and how many others had its id before.
 type Owner = (u64, u32);
 
 struct Slot {
     owner: Owner,
-    place: (u64, u64),
+    place: Place,
     freed: bool,
-    dead: bool,
+    /// Since when it is dead.
+    dead: Option<u64>,
+    /// When it was used last.
+    used: u64,
+    /// The program does not think of freeing it in time.
+    forgotten: bool,
+    overdue: bool,
     /// Somebody else has got the memory, or the heap was destroyed.
     taken: bool,
 }
@@ -67,19 +79,30 @@ struct List {
 struct Running {
     queue: usize,
     submission: u64,
+    since: u64,
     slots: BTreeSet<SlotId>,
 }
 
 struct Program {
+    seed: u64,
     rng: Rng,
     tells: Tells,
     /// It sometimes frees memory that is in use.
     careless: bool,
     /// It looks for memory only when work is submitted.
     late: bool,
+    /// It sometimes keeps dead memory for too long.
+    forgetful: bool,
+    /// The longest time between two steps.
+    pause: u64,
+    /// The numbers of submissions begin again after this many.
+    numbers: u64,
+    /// It records how long the work took.
+    measures: bool,
     /// It records a completion for each list, also if several have the same number.
     one_for_each: bool,
-    /// Sometimes the slot that it names is wrong. This often it was.
+    /// Sometimes the slot that it names is wrong: of another resource, or of none. This
+    /// often it was.
     slips: bool,
     slipped: u64,
     records: Vec<Recorded<Record>>,
@@ -98,8 +121,14 @@ struct Program {
     unnamed: Vec<(usize, u64, Owner, SlotId)>,
     /// Slots whose memory somebody else got too early.
     wrong: BTreeSet<SlotId>,
-    /// How often that happened. A slot that was given away counts once.
-    mistakes: u64,
+    /// Where that happened, each time. A slot that was given away counts once.
+    mistakes: Vec<Mistake>,
+    /// Dead slots that nothing used for too long.
+    overdue: Vec<Mistake>,
+    /// It said that a resource ended while there was memory of an older one with its id.
+    unclear_end: bool,
+    /// Work was recorded for a resource without saying which memory it will use.
+    waited: bool,
     /// A use was left out because there was no memory.
     left_out: bool,
 }
@@ -110,8 +139,16 @@ impl Program {
         let late = rng.percent(25);
         let one_for_each = rng.percent(33);
         let slips = tells == Tells::Everything && rng.percent(33);
+        let pause = if rng.percent(50) { 20 } else { 200 } * 1_000_000;
+        let numbers = [u64::MAX, u64::MAX, 3, 1][rng.below(4) as usize];
+        let measures = rng.percent(75);
         let mut program = Self {
+            seed,
             rng,
+            forgetful: careless,
+            pause,
+            numbers,
+            measures,
             late,
             one_for_each,
             slips,
@@ -131,7 +168,10 @@ impl Program {
             running: VecDeque::new(),
             unnamed: Vec::new(),
             wrong: BTreeSet::new(),
-            mistakes: 0,
+            mistakes: Vec::new(),
+            overdue: Vec::new(),
+            unclear_end: false,
+            waited: false,
             left_out: false,
         };
         for _ in 0..60 {
@@ -139,7 +179,8 @@ impl Program {
         }
         program.name_all(|_| true);
         // A completion that is missing could belong to any list of the submission.
-        while program.one_for_each && !program.running.is_empty() {
+        let whole = program.one_for_each || program.numbers < u64::MAX;
+        while whole && !program.running.is_empty() {
             program.complete();
         }
         program
@@ -156,6 +197,13 @@ impl Program {
     fn write(&mut self, what: Record) {
         let seq = self.records.len() as u64;
         let at_ns = self.now;
+        for slot in 0..self.slots.len() {
+            if self.is_overdue(slot, self.now) && !self.slots[slot].overdue {
+                self.slots[slot].overdue = true;
+                let place = self.slots[slot].place;
+                self.overdue.push((place, BTreeSet::from([slot])));
+            }
+        }
         self.records.push(Recorded { seq, at_ns, what });
     }
 
@@ -171,8 +219,40 @@ impl Program {
         ListId::new(number).filter(|_| self.tells != Tells::Little)
     }
 
+    /// The memory is dead, and nothing uses it for too long.
+    fn is_overdue(&self, id: SlotId, now: u64) -> bool {
+        let slot = &self.slots[id];
+        let since = slot.dead.map(|dead| dead.max(slot.used));
+        !slot.freed && since.is_some_and(|since| now > since + LIMIT) && !self.is_wanted(id)
+    }
+
+    /// In use, or somebody will use it.
+    fn is_wanted(&self, id: SlotId) -> bool {
+        let owner = self.slots[id].owner;
+        let mut open = self.lists.iter().flatten().flat_map(|list| &list.uses);
+        let current = self.resources.values().any(|r| r.slot == Some(id));
+        // The GPU still uses what was freed too early and then given to the same resource.
+        let place = self.slots[id].place;
+        let same = |s: &Slot| s.freed && !s.taken && (s.owner, s.place) == (owner, place);
+        let mut before = (0..id).filter(|old| same(&self.slots[*old]));
+        self.in_use(id)
+            || current && open.any(|used| *used == (owner, None))
+            || before.any(|old| self.is_running(old))
+    }
+
     fn step(&mut self) {
-        self.now += self.below(20_000_000);
+        // The time has to tell which work a completion is about.
+        let least = if self.numbers < u64::MAX {
+            5_000_000
+        } else {
+            0
+        };
+        self.now += least + self.below(self.pause - least);
+        for id in 0..self.slots.len() {
+            if self.is_wanted(id) {
+                self.slots[id].used = self.now;
+            }
+        }
         match self.below(16) {
             0 | 1 => self.create(),
             2..=6 => self.uses(),
@@ -259,7 +339,7 @@ impl Program {
             0
         };
         let place = free[n];
-        let mut in_use = false;
+        let mut in_use = BTreeSet::new();
         for old in 0..self.slots.len() {
             let slot = &mut self.slots[old];
             if slot.freed && !slot.taken && slot.place == place {
@@ -269,18 +349,23 @@ impl Program {
                     // That work is counted now.
                     if running.slots.remove(&old) {
                         self.wrong.insert(old);
-                        in_use = true;
+                        in_use.insert(old);
                     }
                 }
             }
         }
-        self.mistakes += u64::from(in_use);
+        if !in_use.is_empty() {
+            self.mistakes.push((place, in_use));
+        }
         let new = self.slots.len();
         self.slots.push(Slot {
             owner,
             place,
             freed: false,
-            dead: false,
+            dead: None,
+            used: 0,
+            forgotten: false,
+            overdue: false,
             taken: false,
         });
         if let Some(places) = self.heaps.get_mut(&place.0) {
@@ -356,7 +441,12 @@ impl Program {
             let (mut heap, mut offset) = (HeapId(place.0), place.1 * UNIT);
             if self.slips && self.one_in(6) {
                 self.slipped += 1;
-                if self.one_in(2) {
+                let other = |s: &&Slot| s.owner.0 != owner.0 && !s.freed;
+                let other = self.slots.iter().find(other).map(|s| s.place);
+                if let Some(place) = other.filter(|_| self.one_in(2)) {
+                    // Of another resource.
+                    (heap, offset) = (HeapId(place.0), place.1 * UNIT);
+                } else if self.one_in(2) {
                     heap.0 += 100;
                 } else {
                     offset += 256;
@@ -434,6 +524,7 @@ impl Program {
         }
         if self.late {
             self.lists[q][i].uses.push((owner, None));
+            self.waited = true;
             return;
         }
         let had = self.resources[&id].slot;
@@ -442,6 +533,7 @@ impl Program {
             if had.is_none() && self.one_in(4) {
                 // At the submission.
                 self.lists[q][i].uses.push((owner, None));
+                self.waited = true;
                 return;
             }
             if !self.allocate(id) && had.is_none() {
@@ -452,7 +544,8 @@ impl Program {
         let Some(slot) = self.resources[&id].slot else {
             return;
         };
-        if std::mem::take(&mut self.slots[slot].dead) {
+        self.slots[slot].overdue = false;
+        if self.slots[slot].dead.take().is_some() {
             self.outcome(Outcome::ResourceRevived { resource });
         }
         let list = &mut self.lists[q][i];
@@ -493,7 +586,7 @@ impl Program {
         let number = self.lists[q][i].number;
         self.input(Input::Submitted {
             queue: QueueId(q as u32),
-            submission: SubmissionId(submission),
+            submission: self.number(submission),
             list: self.list_id(number),
         });
         self.lists[q][i].submitted = true;
@@ -501,6 +594,7 @@ impl Program {
         self.running.push_back(Running {
             queue: q,
             submission,
+            since: self.now,
             slots: uses.iter().filter_map(|(_, slot)| *slot).collect(),
         });
         for (owner, slot) in uses {
@@ -523,11 +617,13 @@ impl Program {
             };
             self.lists[q][i].uses.push((owner, Some(slot)));
             if self.slots[slot].taken && self.wrong.insert(slot) {
-                self.mistakes += 1;
+                let place = self.slots[slot].place;
+                self.mistakes.push((place, BTreeSet::from([slot])));
             }
             if let Some(running) = self.running.back_mut().filter(|_| !known) {
                 running.slots.insert(slot);
             }
+            self.slots[slot].used = self.now;
         }
     }
 
@@ -560,7 +656,7 @@ impl Program {
             return;
         };
         let Resource { owner, slot, .. } = self.resources[&id];
-        let Some(old) = slot.filter(|old| !self.slots[*old].dead) else {
+        let Some(old) = slot.filter(|old| self.slots[*old].dead.is_none()) else {
             return;
         };
         if !self.allocate(id) {
@@ -610,53 +706,76 @@ impl Program {
             }
         }
         if let Some(slot) = slot
-            && !std::mem::replace(&mut self.slots[slot].dead, true)
+            && self.slots[slot].dead.is_none()
         {
+            let older = |s: &Slot| s.owner.0 == id && s.owner != owner && !s.freed;
+            self.unclear_end |= self.slots.iter().any(|s| older(s) && s.dead.is_none());
+            self.slots[slot].dead = Some(self.now);
+            self.slots[slot].forgotten = self.forgetful && self.one_in(3);
             let resource = ResourceId(id);
             self.outcome(Outcome::ResourceEnded { resource });
         }
     }
 
+    /// Every completion belongs to certain work.
+    fn tells_completions(&self) -> bool {
+        self.numbers == u64::MAX || self.measures
+    }
+
+    fn number(&self, submission: u64) -> SubmissionId {
+        SubmissionId(submission % self.numbers)
+    }
+
     fn complete(&mut self) {
         let q = self.some_queue();
-        let twice = self.one_in(2);
+        // With one number for different work, it would mean something else.
+        let twice = self.numbers == u64::MAX && self.one_in(2);
         self.complete_on(q, twice);
+    }
+
+    fn completed(&mut self, q: usize, submission: u64, since: u64) {
+        let late = self.below(500_000);
+        let measured = (self.now - since + late).saturating_sub(250_000);
+        self.input(Input::FenceCompleted {
+            queue: QueueId(q as u32),
+            submission: self.number(submission),
+            delay_ns: if self.measures { measured } else { 1 },
+        });
     }
 
     /// Finishes the oldest submission of a queue with all its lists, or only the first list.
     fn complete_on(&mut self, q: usize, once_for_each: bool) {
-        let Some(first) = self.running.iter().find(|r| r.queue == q) else {
+        let Some(first) = self.running.iter().position(|r| r.queue == q) else {
             return;
         };
-        let submission = first.submission;
+        let (submission, mut since) = (self.running[first].submission, self.running[first].since);
         if self.one_for_each {
-            let first = self.running.iter().position(|r| r.queue == q);
-            first.and_then(|i| self.running.remove(i));
-            self.input(Input::FenceCompleted {
-                queue: QueueId(q as u32),
-                submission: SubmissionId(submission),
-                delay_ns: 1,
-            });
+            self.running.remove(first);
+            self.completed(q, submission, since);
             return;
         }
-        let before = self.running.len();
-        self.running
-            .retain(|r| (r.queue, r.submission) != (q, submission));
-        let lists = before - self.running.len();
+        let mut lists = 0;
+        self.running.retain(|r| {
+            let other = (r.queue, r.submission) != (q, submission);
+            if !other {
+                since = r.since;
+                lists += 1;
+            }
+            other
+        });
         for _ in 0..if once_for_each { lists } else { 1 } {
-            self.input(Input::FenceCompleted {
-                queue: QueueId(q as u32),
-                submission: SubmissionId(submission),
-                delay_ns: 1,
-            });
+            self.completed(q, submission, since);
         }
+    }
+
+    fn is_running(&self, slot: SlotId) -> bool {
+        self.running.iter().any(|r| r.slots.contains(&slot))
     }
 
     fn in_use(&self, slot: SlotId) -> bool {
         let open = self.lists.iter().flatten().filter(|list| !list.submitted);
         let mut recorded = open.flat_map(|list| &list.uses);
-        self.running.iter().any(|r| r.slots.contains(&slot))
-            || recorded.any(|(_, other)| *other == Some(slot))
+        self.is_running(slot) || recorded.any(|(_, other)| *other == Some(slot))
     }
 
     fn maintain(&mut self) {
@@ -666,9 +785,16 @@ impl Program {
                 continue;
             }
             let current = self.resources.values().any(|r| r.slot == Some(id));
-            let chance = if slot.dead || !current { 2 } else { 40 };
+            let (dead, forgotten) = (slot.dead.is_some(), slot.forgotten);
+            let chance = match dead || !current {
+                true if self.pause > 20_000_000 => 10,
+                true => 2,
+                false => 40,
+            };
             let careless = self.careless && self.one_in(12);
-            if self.one_in(chance) && (careless || !self.in_use(id)) {
+            let last_chance = !forgotten && self.is_overdue(id, self.now + self.pause);
+            let forgets = forgotten && !self.slots[id].overdue;
+            if (last_chance || !forgets && self.one_in(chance)) && (careless || !self.in_use(id)) {
                 self.free(id);
             }
         }
@@ -681,7 +807,10 @@ impl Program {
         };
         let recording =
             Recording::new(settings, self.records.clone(), 0, true).expect("a valid recording");
-        let judge = Arc::new(Judge::new(JudgeConfig::for_recording(&recording)));
+        let judge = Arc::new(Judge::new(JudgeConfig {
+            list_at_most: 1_000,
+            ..JudgeConfig::for_recording(&recording)
+        }));
         let observers: [Arc<dyn Observer>; 1] = [judge.clone()];
         play_back(&recording, &observers).expect("few queues");
         judge.verdict()
@@ -693,85 +822,150 @@ impl Program {
     }
 }
 
+/// `UGV_PROGRAMS` is the number of programs, or a range of seeds such as `70..80`.
 fn seeds() -> std::ops::Range<u64> {
-    let more = std::env::var("UGV_PROGRAMS").ok();
-    0..more.and_then(|n| n.parse().ok()).unwrap_or(2_000)
+    let programs = std::env::var("UGV_PROGRAMS").unwrap_or("2000".to_owned());
+    let (first, end) = programs.split_once("..").unwrap_or(("0", &programs));
+    let number = |n: &str| n.parse().expect("a number");
+    number(first)..number(end)
 }
 
-fn times(list: &[(Rule, u64)]) -> u64 {
-    let of_rule = list.iter().find(|(r, _)| *r == Rule::ReuseAfterFence);
-    of_rule.map_or(0, |(_, times)| *times)
+/// How many of the mistakes of a program were found, and how many are only open cases.
+struct Count {
+    wrong: usize,
+    found: usize,
+    open: usize,
 }
 
-fn violations(verdict: &Verdict) -> u64 {
-    match verdict.status(Rule::ReuseAfterFence) {
-        Some(ugv_judge::Status::Broken { times }) => *times,
-        _ => 0,
+/// Compares what the judge says about a rule with the truth, for each place in memory.
+fn compare(program: &Program, verdict: &Verdict, rule: Rule) -> Count {
+    let (truth, certain) = match rule {
+        Rule::ReuseAfterFence => (&program.mistakes, true),
+        // Dead memory that waits for a use is only named once it is used, and a completion
+        // can be the end of several lists.
+        _ => {
+            let unclear = program.unclear_end || program.waited || program.one_for_each;
+            (&program.overdue, !unclear)
+        }
+    };
+    let certain = certain && program.tells == Tells::Everything && program.tells_completions();
+    let certain = certain && !program.left_out && program.slipped == 0;
+    let of_rule = |list: &[Violation]| -> Vec<String> {
+        let list = list.iter().filter(|v| v.rule == rule);
+        list.map(|v| v.message.clone()).collect()
+    };
+    let (found, open) = (of_rule(&verdict.violations), of_rule(&verdict.open_cases));
+    let explain = || {
+        format!(
+            "{rule:?}\n{}truth: {truth:?}\nfound: {found:#?}\nopen: {open:#?}\n{:?} {}",
+            program.text(),
+            program.tells,
+            program.seed
+        )
+    };
+    let mut blamed = 0;
+    for (heap, n) in (0..program.next_heap).flat_map(|heap| (0..PLACES).map(move |n| (heap, n))) {
+        let here = truth.iter().filter(|(place, _)| *place == (heap, n));
+        let slots: Vec<_> = here.map(|(_, slots)| slots).collect();
+        let wrong = slots.len();
+        let again = |i: &usize| {
+            slots[i + 1..]
+                .iter()
+                .any(|later| !later.is_disjoint(slots[*i]))
+        };
+        // A slot that is blamed for certain is no open case any more, and the same doubt about
+        // a slot is only one.
+        let repeated = (0..wrong).filter(again).count();
+        let here = format!("{:#x}..{:#x} of h{heap}", n * UNIT, (n + 1) * UNIT);
+        let about = |list: &[String]| list.iter().filter(|m| m.contains(&here)).count();
+        let (found, open) = (about(&found), about(&open));
+        blamed += found;
+        // Two slots that were given away at once are two mistakes if the recording tells that
+        // only for one of them, and for the other one later.
+        let all: BTreeSet<_> = slots.iter().copied().flatten().collect();
+        let most = wrong.max(all.len());
+        assert!(found <= most, "blamed at {here}: {}", explain());
+        let least = if found == 0 && certain {
+            wrong
+        } else {
+            wrong - repeated
+        };
+        assert!(found + open >= least, "missed at {here}: {}", explain());
+        if certain {
+            let most = if program.one_for_each { most } else { wrong };
+            assert!(found + open <= most, "at {here}: {}", explain());
+        }
+    }
+    assert_eq!(blamed, found.len(), "{}", explain());
+    if certain && !program.one_for_each {
+        assert_eq!(open.len(), 0, "{}", explain());
+    }
+    Count {
+        wrong: truth.len(),
+        found: found.len(),
+        open: open.len(),
+    }
+}
+
+/// One line of the table: programs with mistakes, how many of them were blamed, and how
+/// many have only open cases.
+#[derive(Default)]
+struct Line([u64; 5]);
+
+impl Line {
+    fn add(&mut self, count: &Count) {
+        let Count { wrong, found, open } = *count;
+        self.0[0] += u64::from(wrong == 0 && found > 0);
+        self.0[1] += u64::from(wrong == 0 && open > 0);
+        self.0[2] += u64::from(wrong > 0);
+        self.0[3] += u64::from(found > 0);
+        self.0[4] += u64::from(wrong > 0 && found == 0);
+    }
+}
+
+impl std::fmt::Display for Line {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let [innocent, in_doubt, wrong, found, open] = self.0;
+        write!(
+            f,
+            "correct: {innocent} blamed, {in_doubt} with open cases; wrong: {wrong}, {found} \
+             blamed, {open} only open"
+        )
+    }
+}
+
+fn check(careless: bool) {
+    for tells in [Tells::Everything, Tells::Lists, Tells::Little] {
+        let rules = [Rule::ReuseAfterFence, Rule::ReclaimInTime];
+        let mut lines = rules.map(|rule| (rule, Line::default()));
+        for seed in seeds() {
+            let program = Program::new(seed, tells, careless);
+            let verdict = program.judge();
+            assert_eq!(verdict.ignored_names, program.slipped, "{seed}");
+            for (rule, line) in &mut lines {
+                let count = compare(&program, &verdict, *rule);
+                assert!(careless || count.wrong == 0, "{seed}");
+                line.add(&count);
+            }
+            let others = verdict
+                .violations
+                .iter()
+                .filter(|v| !rules.contains(&v.rule));
+            assert_eq!(others.count(), 0, "{seed}");
+        }
+        for (rule, line) in lines {
+            println!("{tells:?}, rule {}: {line}", rule.number().unwrap_or(0));
+            assert!(!careless || line.0[3] > 0 || seeds().count() < 1_000);
+        }
     }
 }
 
 #[test]
 fn correct_programs_are_never_blamed() {
-    for tells in [Tells::Everything, Tells::Lists, Tells::Little] {
-        let mut open = 0;
-        for seed in seeds() {
-            let program = Program::new(seed, tells, false);
-            assert_eq!(program.mistakes, 0);
-            let verdict = program.judge();
-            assert_eq!(
-                verdict.violations,
-                [],
-                "{tells:?} {seed}\n{}",
-                program.text()
-            );
-            assert_eq!(verdict.ignored_names, program.slipped, "{seed}");
-            if tells == Tells::Everything && !program.left_out && program.slipped == 0 {
-                let cases = &verdict.open_cases;
-                assert_eq!(*cases, [], "{seed}\n{}", program.text());
-            }
-            open += u64::from(!verdict.open.is_empty());
-        }
-        println!("{tells:?}: {open} with open cases");
-    }
+    check(false);
 }
 
 #[test]
-fn memory_that_is_given_away_too_early_is_always_found() {
-    for tells in [Tells::Everything, Tells::Lists, Tells::Little] {
-        let (mut wrong, mut blamed) = (0, 0);
-        for seed in seeds() {
-            let program = Program::new(seed, tells, true);
-            let verdict = program.judge();
-            let (found, open) = (violations(&verdict), times(&verdict.open));
-            let expected = program.mistakes;
-            let text = || {
-                let slots = program.wrong.iter().map(|s| s + 1).collect::<Vec<_>>();
-                let messages = verdict.violations.iter().chain(&verdict.open_cases);
-                let messages: Vec<_> = messages.map(|v| &v.message).collect();
-                format!(
-                    "{tells:?} {seed} {slots:?}\n{}{messages:#?}",
-                    program.text()
-                )
-            };
-            assert_eq!(verdict.ignored_names, program.slipped, "{seed}");
-            if tells == Tells::Everything && !program.left_out && program.slipped == 0 {
-                // A slot that was blamed is no open case later.
-                let blamed = if program.one_for_each && found > 0 {
-                    expected.min(found + open)
-                } else {
-                    expected
-                };
-                assert_eq!(found + open, blamed, "{}", text());
-                assert!(open == 0 || program.one_for_each, "{}", text());
-            } else {
-                // The judge does not know which mistakes belong together.
-                assert!(found == 0 || expected > 0, "{}", text());
-                assert!(found + open > 0 || expected == 0, "{}", text());
-            }
-            wrong += u64::from(expected > 0);
-            blamed += u64::from(found > 0);
-        }
-        println!("{tells:?}: {wrong} wrong, {blamed} blamed for certain");
-        assert!(wrong > 0);
-    }
+fn each_mistake_is_found_or_open() {
+    check(true);
 }

@@ -262,7 +262,7 @@ impl State {
         let now = self.now;
         self.change_slots(owner, |slot| {
             if let Some(death) = slot.dead.as_mut().filter(|_| slot.number >= from) {
-                death.since = death.since.max(now);
+                death.restart(now);
             }
         });
     }

@@ -235,6 +235,9 @@ pub enum BackendOp {
         queue: QueueId,
         /// The last work that is perhaps finished.
         point: u64,
+        /// There are as many completions as lists with this number. So a later one tells
+        /// for certain when the rest was finished.
+        one_for_each: bool,
     },
     /// A queue was told to signal its fence.
     Signaled {
