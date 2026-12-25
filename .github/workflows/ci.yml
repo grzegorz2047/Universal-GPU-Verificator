@@ -33,6 +33,20 @@ jobs:
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - name: Tests
         run: cargo test --workspace --locked
+      - name: Live tests many times (temporary)
+        run: |
+          failed=0
+          for i in $(seq 40); do
+            cargo test -q --locked -p attach-regions --test attached live_run > "live-$i.txt" 2>&1 || { failed=$((failed + 1)); cat "live-$i.txt"; }
+          done
+          echo "FAILED $failed of 40"
+          for i in $(seq 8); do
+            cargo test -q --locked -p attach-regions --test attached live_run > "a-$i.txt" 2>&1 & pids="$pids $!"
+          done
+          failed=0
+          for p in $pids; do wait "$p" || failed=$((failed + 1)); done
+          echo "AT ONCE FAILED $failed of 8"
+          grep -h "panicked" -A8 a-*.txt || true
       - name: Tests without the named points for thread switches
         run: cargo test -p ugv-core --no-default-features --locked
       - name: Build
