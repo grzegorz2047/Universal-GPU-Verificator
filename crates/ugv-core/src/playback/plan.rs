@@ -6,7 +6,11 @@
 
 use crate::{Access, AccessKind, BackendOp, PlacementId, Unclear};
 use std::collections::{BTreeMap, BTreeSet};
-use ugv_trace::{HeapId, Input, ListId, Outcome, QueueId, Record, Recorded, ResourceId, UseKind};
+use ugv_trace::{
+    HeapId, Input, ListId, Outcome, QueueId, Record, Recorded, ResourceId, SubmissionId, UseKind,
+};
+
+mod names;
 
 /// Later than every record.
 const NEVER: usize = usize::MAX;
@@ -69,9 +73,19 @@ struct Use {
     waiting: bool,
     /// The record since which it is not certain that it means all of them.
     unclear_since: usize,
+    /// Perhaps a name that cannot be used was meant for it. Then nothing else about the
+    /// slot is certain, unless there is another name.
+    misnamed: bool,
+    /// Perhaps such a name was for a change of its slot. Then later names for changes do
+    /// not tell either.
+    lost: bool,
+    /// The record after which a new slot of the resource is not the answer to the
+    /// submission any more.
+    answered: usize,
     /// Slots that the recording names, and where. The first one counts from the
-    /// beginning, each other one from its record.
-    named: Vec<(usize, PlacementId)>,
+    /// beginning, each other one from its record. `None` is one that is not known, and then
+    /// it can be any of `slots`.
+    named: Vec<(usize, Option<PlacementId>)>,
 }
 
 /// The uses of a command list, from its first record to its last.
@@ -79,6 +93,8 @@ struct Batch {
     list: List,
     uses: Vec<usize>,
     submitted: bool,
+    /// The number of the first submission.
+    number: Option<SubmissionId>,
 }
 
 struct Submission {
@@ -115,13 +131,20 @@ struct Notes {
     lists: BTreeMap<List, usize>,
     /// Uses for which it matters what else happens to their resource.
     open: BTreeMap<ResourceId, Vec<usize>>,
-    /// Those whose resource has no slot, until memory is refused or work is submitted.
+    /// Those whose resource has no slot, or had none at the submission, until memory is
+    /// refused or other work is submitted.
     without_slot: Vec<usize>,
     /// Uses that perhaps belong to the next submission of the queue.
     perhaps: BTreeMap<QueueId, Vec<usize>>,
     /// Uses for which nothing has named a slot, and the slot that was named last.
     unnamed: BTreeMap<(List, ResourceId), Vec<usize>>,
-    last_named: BTreeMap<(List, ResourceId, u64), PlacementId>,
+    last_named: BTreeMap<(List, ResourceId, u64), (usize, Option<PlacementId>)>,
+    /// The same uses for each resource.
+    unnamed_of: BTreeMap<ResourceId, Vec<usize>>,
+    /// Lists and resources with a name that cannot be used, perhaps for a use that is
+    /// still to come.
+    misnamed: BTreeSet<(List, ResourceId)>,
+    names_ignored: Vec<(usize, BackendOp)>,
     points: BTreeMap<QueueId, u64>,
     submissions: Vec<Submission>,
 }
@@ -142,6 +165,9 @@ impl Plan {
         }
         notes.add_uses_of_mixed_lists();
         let mut plan = Self::default();
+        for (at, op) in std::mem::take(&mut notes.names_ignored) {
+            plan.add(at, op);
+        }
         let elsewhere = notes.certain_uses(&mut plan);
         notes.who_took_the_memory(records);
         notes.uses_elsewhere(elsewhere, &mut plan);
@@ -198,9 +224,13 @@ impl Notes {
             Input::WholeUpload { id, queue, list } => {
                 self.uses(at, (queue, list), id, AccessKind::WriteAll);
             }
-            Input::Submitted { queue, list, .. } => {
-                self.not_the_answer(at, false);
-                self.submitted(at, (queue, list));
+            Input::Submitted {
+                queue,
+                submission,
+                list,
+            } => {
+                self.other_work(at, queue, submission);
+                self.submitted(at, (queue, list), submission);
             }
             Input::Discarded { queue, list } => self.discarded(at, (queue, list)),
             Input::ResourceCreated { id, .. } => {
@@ -233,20 +263,44 @@ impl Notes {
             Input::RangeAssigned { id, .. } | Input::Pinned { id } | Input::Unpinned { id } => {
                 self.something_about(at, id);
             }
-            Input::OutOfMemory { .. } => self.not_the_answer(at, true),
+            Input::OutOfMemory { .. } => self.refused(at),
             _ => {}
         }
     }
 
     /// If a resource has not got a slot for its uses by now, a slot that comes later can
-    /// have another reason: memory was refused, or other work is being submitted.
-    fn not_the_answer(&mut self, at: usize, refused: bool) {
+    /// have another reason.
+    fn refused(&mut self, at: usize) {
         for i in std::mem::take(&mut self.without_slot) {
             let open = &mut self.uses[i];
-            if open.slots.is_empty() || refused && open.waiting {
+            if open.slots.is_empty() || open.waiting {
                 open.doubt_since(at);
             }
         }
+    }
+
+    /// The same if work is submitted. But a program can hand in several lists, or work for
+    /// several queues, before it looks for the memory of the first.
+    fn other_work(&mut self, at: usize, queue: QueueId, number: SubmissionId) {
+        let mut waiting = std::mem::take(&mut self.without_slot);
+        waiting.retain(|&i| {
+            let open = &mut self.uses[i];
+            let batch = &self.batches[open.batch];
+            let same = batch.list.0 != queue || batch.number == Some(number);
+            if batch.submitted && same && open.waiting {
+                return true;
+            }
+            if batch.submitted {
+                open.answered = at.min(open.answered);
+            } else if open.slots.is_empty() {
+                open.doubt_since(at);
+            }
+            false
+        });
+        // A program can use one number for everything. Then the old ones are over.
+        let old = waiting.len().saturating_sub(4096);
+        waiting.drain(..old);
+        self.without_slot = waiting;
     }
 
     /// The code had time to give the resource memory, and did not. So it may have left
@@ -259,6 +313,9 @@ impl Notes {
             let open = &mut self.uses[i];
             if open.slots.is_empty() {
                 open.doubt_since(at);
+            }
+            if open.end != NEVER {
+                open.answered = at.min(open.answered);
             }
             // What was submitted with a slot does not get another one any more.
             open.slots.is_empty() || open.end == NEVER
@@ -287,6 +344,7 @@ impl Notes {
                 list,
                 uses: Vec::new(),
                 submitted: false,
+                number: None,
             });
             self.batches.len() - 1
         });
@@ -313,6 +371,9 @@ impl Notes {
             } else {
                 NEVER
             },
+            misnamed: false,
+            lost: false,
+            answered: NEVER,
             named: Vec::new(),
         });
         self.batches[batch].uses.push(i);
@@ -332,10 +393,14 @@ impl Notes {
                 unnamed.retain(|other| uses[*other].batch == batch);
             }
             unnamed.push(i);
+            self.unnamed_of.entry(resource).or_default().push(i);
+            if self.misnamed.contains(&(list, resource)) {
+                self.perhaps_misnamed(i);
+            }
         }
     }
 
-    fn submitted(&mut self, at: usize, list: List) {
+    fn submitted(&mut self, at: usize, list: List, submission: SubmissionId) {
         let (queue, number) = list;
         let point = self.points.entry(queue).or_default();
         *point += 1;
@@ -358,6 +423,7 @@ impl Notes {
             let why = mixed.then_some(Unclear::MixedLists);
             uses.extend(self.batches[batch].uses.iter().map(|i| (*i, why)));
             if !again {
+                self.batches[batch].number = Some(submission);
                 self.end(at, batch, mixed);
             }
             if number.is_none() {
@@ -392,7 +458,9 @@ impl Notes {
     /// certain about that, the uses can belong to the `next` submission.
     fn end(&mut self, at: usize, batch: usize, next: bool) {
         let submitted = self.batches[batch].submitted;
-        let queue = self.batches[batch].list.0;
+        let list = self.batches[batch].list;
+        let queue = list.0;
+        self.forget_misnamed(list);
         let certain = submitted && !next;
         for i in self.batches[batch].uses.clone() {
             let last = self.uses[i].slots.last();
@@ -406,6 +474,9 @@ impl Notes {
             if open.waiting {
                 // The code may look for memory only now.
                 open.doubt_since(at);
+                if submitted {
+                    self.without_slot.push(i);
+                }
             } else if submitted && without {
                 // The same, but then the slot that it had until now is not the one. There
                 // is no sign of that until the resource gets the next one or none.
@@ -521,49 +592,6 @@ impl Notes {
         }
     }
 
-    /// The recording says which slot a list uses.
-    fn slot_named(&mut self, at: usize, list: List, resource: ResourceId, place: (HeapId, u64)) {
-        let Some(&slot) = self.placed.get(&place) else {
-            return;
-        };
-        let of_slot = &self.slots[index(slot)];
-        if of_slot.resource != resource {
-            return;
-        }
-        let creation = of_slot.creation;
-        let current = self.lists.get(&list).copied();
-        let uses = &self.uses;
-        let unnamed = self.unnamed.entry((list, resource)).or_default();
-        let last = unnamed.iter().rfind(|i| uses[**i].creation == creation);
-        let newest = last.map(|i| uses[*i].batch);
-        let mut meant = Vec::new();
-        unnamed.retain(|i| {
-            let open = &uses[*i];
-            // Work without a list that was submitted already must fit otherwise.
-            let mine = open.creation == creation
-                && Some(open.batch) == newest
-                && (newest == current || open.waiting || open.slots.contains(&slot));
-            if mine {
-                meant.push(*i);
-            }
-            !mine
-        });
-        if meant.is_empty() {
-            // The program has changed the recorded work.
-            let last = self.last_named.get(&(list, resource, creation)).copied();
-            let recorded = current.map(|batch| &self.batches[batch].uses);
-            meant.extend(recorded.into_iter().flatten().filter(|i| {
-                let open = &uses[**i];
-                (open.resource, open.creation) == (resource, creation)
-                    && open.named.last().map(|(_, s)| *s) == last
-            }));
-        }
-        for i in meant {
-            self.uses[i].named.push((at, slot));
-        }
-        self.last_named.insert((list, resource, creation), slot);
-    }
-
     /// Where lists are mixed, a use can also be part of the submissions between its
     /// record and that of its own list. That matters only if a slot is freed before.
     fn add_uses_of_mixed_lists(&mut self) {
@@ -609,11 +637,11 @@ impl Notes {
                 let open = &self.uses[i];
                 let kind = open.kind;
                 let no_list = self.batches[open.batch].list.1.is_none();
-                for (placement, certain) in open.meant_at(at) {
+                for (placement, doubt) in open.meant_at(at) {
                     let slot = &self.slots[index(placement)];
                     let freed = slot.freed < at;
                     let unclear = why
-                        .or((!certain).then_some(Unclear::Slot))
+                        .or(doubt)
                         .or((no_list && freed).then_some(Unclear::NoList));
                     if unclear.is_none() && !freed && slot.since < at {
                         accesses.push(Access { placement, kind });
@@ -726,8 +754,9 @@ impl Notes {
             let mixed = self.mixed.contains(&self.batches[batch].list.0);
             let mixed = mixed.then_some(Unclear::MixedLists);
             if open.named.is_empty() {
-                let unclear = mixed.or(Some(Unclear::Slot));
-                let doubt = open.unclear_since.min(open.end);
+                let unclear = mixed.or(open.unclear());
+                let since = if open.misnamed { 0 } else { open.unclear_since };
+                let doubt = since.min(open.end);
                 for slot in &open.slots {
                     add(batch, *slot, mixed, open.begin, doubt);
                     add(batch, *slot, unclear, doubt.max(open.begin), open.end);
@@ -736,7 +765,16 @@ impl Notes {
             for (n, (at, slot)) in open.named.iter().enumerate() {
                 let from = if n == 0 { open.begin } else { *at };
                 let next = open.named.get(n + 1).map_or(NEVER, |(at, _)| *at);
-                add(batch, *slot, mixed, from, open.end.min(next));
+                let to = open.end.min(next);
+                match slot {
+                    Some(slot) => add(batch, *slot, mixed, from, to),
+                    None => {
+                        let unclear = mixed.or(Some(Unclear::WrongName));
+                        for slot in &open.slots {
+                            add(batch, *slot, unclear, from, to);
+                        }
+                    }
+                }
             }
             let why = mixed.or(Some(Unclear::Discarded));
             for (slot, _) in open.meant_at(NEVER) {
@@ -753,16 +791,24 @@ impl Notes {
 }
 
 impl Use {
-    /// The slots that it means in a submission, and whether that is certain.
-    fn meant_at(&self, at: usize) -> Vec<(PlacementId, bool)> {
+    /// The slots that it means in a submission, each with the reason if that is not
+    /// certain.
+    fn meant_at(&self, at: usize) -> Vec<(PlacementId, Option<Unclear>)> {
         let before = self.named.iter().rev().find(|(when, _)| *when < at);
-        match before.or(self.named.first()) {
-            Some((_, slot)) => vec![(*slot, true)],
-            None => {
-                let certain = self.unclear_since == NEVER;
-                self.slots.iter().map(|slot| (*slot, certain)).collect()
-            }
+        let unclear = match before.or(self.named.first()) {
+            Some((_, Some(slot))) => return vec![(*slot, None)],
+            Some((_, None)) => Some(Unclear::WrongName),
+            None => self.unclear(),
+        };
+        self.slots.iter().map(|slot| (*slot, unclear)).collect()
+    }
+
+    /// Why it is not certain that it means all of its slots, if nothing names one.
+    fn unclear(&self) -> Option<Unclear> {
+        if self.misnamed {
+            return Some(Unclear::WrongName);
         }
+        (self.unclear_since != NEVER).then_some(Unclear::Slot)
     }
 
     fn doubt_since(&mut self, at: usize) {

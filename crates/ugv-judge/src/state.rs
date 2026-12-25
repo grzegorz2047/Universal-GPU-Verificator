@@ -4,7 +4,7 @@ use crate::points::{self, Points};
 use crate::ranges::{RangeMap, end_of};
 use crate::trail::{self, Trail};
 use crate::verdict::Findings;
-use crate::{JudgeConfig, Rule, Status, Verdict, Violation};
+use crate::{IgnoredName, JudgeConfig, Rule, Status, Verdict, Violation};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use ugv_core::{
@@ -105,24 +105,24 @@ struct Region {
 #[derive(Clone)]
 struct Flying {
     uses: Points,
-    /// The same for each slot or placement that was freed.
-    freed: Vec<(PlacementId, Points)>,
+    /// The same for each slot or placement that was freed, with its resource.
+    freed: Vec<(PlacementId, Option<ResourceId>, Points)>,
 }
 
 impl Flying {
-    fn new(id: PlacementId, uses: Points) -> Self {
+    fn new(id: PlacementId, resource: Option<ResourceId>, uses: Points) -> Self {
         Self {
             uses: uses.clone(),
-            freed: vec![(id, uses)],
+            freed: vec![(id, resource, uses)],
         }
     }
 
     fn join(&mut self, other: &Self) {
         self.uses.join(&other.uses);
-        for (id, uses) in &other.freed {
-            match self.freed.iter_mut().find(|(other, _)| other == id) {
-                Some((_, mine)) => mine.join(uses),
-                None => self.freed.push((*id, uses.clone())),
+        for freed in &other.freed {
+            match self.freed.iter_mut().find(|(id, ..)| *id == freed.0) {
+                Some((.., mine)) => mine.join(&freed.2),
+                None => self.freed.push(freed.clone()),
             }
         }
     }
@@ -243,6 +243,8 @@ pub(crate) struct State {
     queues: BTreeMap<QueueId, Queue>,
     /// All work that the code can know to be finished.
     known: Points,
+    /// In a recording: work that is perhaps finished, too.
+    perhaps_known: Points,
     heaps: BTreeMap<HeapId, Heap>,
     placements: BTreeMap<PlacementId, Placed>,
     /// The creations that were seen: how many others had the id before.
@@ -259,6 +261,9 @@ pub(crate) struct State {
     doubts: Doubts,
     /// Reports of a death that can mean one of several resources with the same id.
     unclear_ends: BTreeMap<ResourceId, u64>,
+    /// In a recording: names of slots that say nothing, and the first of them.
+    ignored_names: u64,
+    first_ignored_names: Vec<IgnoredName>,
     /// The code is told to give everything back.
     finishing: bool,
     /// Slots and heaps that were part of a mistake. Their end is no further one.
@@ -380,6 +385,8 @@ impl State {
             violations: findings.listed().to_vec(),
             open,
             open_cases,
+            ignored_names: self.ignored_names,
+            first_ignored_names: self.first_ignored_names.clone(),
         }
     }
 
@@ -565,6 +572,32 @@ impl State {
                 };
                 self.uses_slot(used, note);
             }
+            BackendOp::NameIgnored {
+                resource,
+                queue,
+                list,
+                heap,
+                offset,
+                why,
+            } => {
+                self.ignored_names += 1;
+                if self.first_ignored_names.len() < self.config.list_at_most {
+                    self.first_ignored_names.push(IgnoredName {
+                        seq: self.seq,
+                        at_ns: self.at,
+                        resource,
+                        queue,
+                        list,
+                        heap,
+                        offset,
+                        why,
+                    });
+                }
+            }
+            BackendOp::PerhapsFinished { queue, point } => {
+                self.queues.entry(queue).or_default().trail.push(note);
+                self.perhaps_known.raise(queue, point);
+            }
             BackendOp::Signaled { queue, .. } | BackendOp::QueueWaited { queue, .. } => {
                 self.queues.entry(queue).or_default().trail.push(note);
             }
@@ -690,10 +723,18 @@ impl State {
             " (the recording does not say what work uses, so all memory allocated at that time is \
              assumed)"
         };
-        if !running.is_empty() {
+        let sure = |running: &[Work]| -> Vec<Work> {
+            let perhaps = |(queue, point): &Work| self.perhaps_known.get(*queue) >= *point;
+            running.iter().filter(|w| !perhaps(w)).copied().collect()
+        };
+        let certain = sure(&running);
+        if certain.is_empty() {
+            self.reused_between_completions(id, (heap, start, end), &running, freed);
+        } else {
+            let running = certain;
             let freed = freed.into_iter();
-            let freed = freed.filter(|(_, uses)| !uses.beyond(&self.known).is_empty());
-            let freed: Vec<_> = freed.map(|(id, _)| id).collect();
+            let freed = freed.filter(|(.., uses)| !sure(&uses.beyond(&self.known)).is_empty());
+            let freed: Vec<_> = freed.map(|(id, ..)| id).collect();
             self.blame_slots(freed);
             self.broken(
                 Rule::ReuseAfterFence,
@@ -710,7 +751,7 @@ impl State {
             );
             return;
         }
-        if reused {
+        if reused && running.is_empty() {
             self.check(Rule::ReuseAfterFence);
         }
         self.reused_in_doubt(id, (heap, start, end), doubts);
@@ -765,7 +806,7 @@ impl State {
             return;
         }
         if self.config.may_free_in_flight {
-            let flying = Flying::new(id, p.uses);
+            let flying = Flying::new(id, p.resource, p.uses);
             h.flying.join(start, end, &flying, Flying::join);
             return;
         }
@@ -1128,7 +1169,7 @@ impl State {
         let heap_bytes = h.real.or(h.reported);
         for (s, _, old) in &below {
             self.forgiven_slots.insert((heap, *s, old.resource));
-            self.forget(old.resource, heap, *s);
+            self.forget(old, heap, *s);
         }
         self.pins.has_moved(resource);
         if !self.any_slot(resource, |_, _, _| true) {
@@ -1193,7 +1234,7 @@ impl State {
             });
             return;
         };
-        self.forget(slot.resource, heap, start);
+        self.forget(&slot, heap, start);
         self.slot_freed_while_pinned((heap, start, end), &slot);
         self.changed.freed.push((heap, start, end, slot.number));
         if slot.dead.is_some_and(|death| death.settled()) {
@@ -1244,13 +1285,15 @@ impl State {
     }
 
     /// Removes a slot from the index by resource.
-    fn forget(&mut self, resource: ResourceId, heap: HeapId, start: u64) {
+    fn forget(&mut self, slot: &Slot, heap: HeapId, start: u64) {
+        let resource = slot.resource;
         if let Some(places) = self.slots_of.get_mut(&resource) {
             places.retain(|place| *place != (heap, start));
             if places.is_empty() {
                 self.slots_of.remove(&resource);
             }
         }
+        self.report_explained(slot);
     }
 
     /// Notes an event at every slot of an id.
@@ -1393,7 +1436,7 @@ impl State {
         if let Some(h) = self.heaps.remove(&heap) {
             for (start, _, slot) in h.slots.iter() {
                 self.forgiven_slots.insert((heap, start, slot.resource));
-                self.forget(slot.resource, heap, start);
+                self.forget(slot, heap, start);
             }
             for (_, _, id) in h.placed.iter() {
                 self.placements.remove(id);

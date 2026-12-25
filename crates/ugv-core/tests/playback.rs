@@ -2,8 +2,8 @@
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
-use ugv_core::{BackendOp, Event, Observed, Observer, Stage, Unclear, play_back};
-use ugv_trace::Recording;
+use ugv_core::{BackendOp, Event, Misnamed, Observed, Observer, Stage, Unclear, play_back};
+use ugv_trace::{Recording, ResourceId};
 
 #[derive(Default)]
 struct Watch {
@@ -188,9 +188,101 @@ fn a_named_slot_is_certain() {
     assert_eq!(used("get-a use in-a get-b free-a submit"), ["1?"]);
     assert_eq!(used("get-a use get-b in-b free-a submit"), ["2"]);
     assert_eq!(used("use submit get-a in-a"), ["1"]);
-    // Something that the resource does not have says nothing.
-    assert_eq!(used("get-a use in-b submit"), ["1"]);
+    // Something that the resource does not have says nothing, and then nothing is certain.
+    assert_eq!(used("get-a use in-b submit"), ["1?"]);
     assert_eq!(used("get-a use free-a other-gets-a in-a submit"), ["1?"]);
+}
+
+#[test]
+fn a_name_that_cannot_be_used_is_told_and_counts_for_nothing() {
+    let ignored = |script: &str| {
+        let ignored = ops(script).into_iter().filter_map(|op| match op {
+            BackendOp::NameIgnored { offset, why, .. } => Some((offset / 4096, why)),
+            _ => None,
+        });
+        ignored.collect::<Vec<_>>()
+    };
+    assert_eq!(
+        ignored("get-a use in-b submit in-c"),
+        [(1, Misnamed::NoSlot), (2, Misnamed::NoSlot)]
+    );
+    let of_2 = Misnamed::SlotOf(ResourceId(2));
+    assert_eq!(
+        ignored("other-gets-a use get-b in-a in-b submit"),
+        [(0, of_2)]
+    );
+    assert_eq!(ignored("get-a in-a use submit"), [(0, Misnamed::NoUse)]);
+    assert_eq!(ignored("get-a use:1 in-a:2"), [(0, Misnamed::NoUse)]);
+    assert_eq!(ignored("get-a use in-a in-a submit submit"), []);
+    for (script, slots) in [
+        ("get-a get-b use:1 in-c:1 submit:1", "1? 2?"),
+        ("get-a get-b in-c:1 use:1 submit:1", "1? 2?"),
+        ("get-a get-b use:1 in-c:1 in-a:1 submit:1", "1"),
+        ("get-a get-b in-c:1 use:1 in-a:1 submit:1", "1"),
+        ("get-a get-b use:1 in-a:1 in-c:1 submit:1", "1? 2?"),
+        // The right one before the use, in another list, or without the list.
+        ("get-a get-b in-a:1 use:1 submit:1", "1? 2?"),
+        ("get-a get-b use:1 in-a:2 submit:1", "1? 2?"),
+        // Another list and another record of the same list have nothing to do with it.
+        ("get-a get-b in-c:2 use:1 submit:1", "2"),
+    ] {
+        assert_eq!(used(script), [slots], "{script}");
+    }
+    let script = "get-a in-c:1 use:1 submit:1 use:1 submit:1";
+    assert_eq!(used(script), ["1?", "1"]);
+    // The first use was perhaps moved with the second one. Only that one has the last name.
+    let start = "get-a use:1 in-a:1 get-b use:1";
+    let script = format!("{start} in-c:1 get-c in-c:1 submit:1");
+    assert_eq!(used(&script), ["1? 2? 3"]);
+    let script = format!("{start} in-c:1 in-c:1 get-c in-c:1 submit:1");
+    assert_eq!(used(&script), ["1? 2? 3"]);
+    // Two names in a row that are not known. The change is about the second use.
+    let script = "get-a get-b use:1 in-c:1 use:1 in-c:1 in-b:1 submit:1";
+    assert_eq!(used(script), ["1? 2"]);
+    // A use of an older resource with the same id does not take the name.
+    let script = "new use:1 release new use:1 get-a in-a:1 get-b in-c:1 submit:1";
+    assert_eq!(used(script), ["1? 2?"]);
+}
+
+#[test]
+fn a_completion_that_is_not_the_only_one_finishes_one_list_for_certain() {
+    // How far the queue is after each completion. `S` is a submission and `F` a completion,
+    // all with the same number.
+    let reach = |script: &str| {
+        let records = script.chars().map(|c| match c {
+            'S' => r#"{"type":"submitted","queue":0,"submission":1}"#,
+            _ => r#"{"type":"fence-completed","queue":0,"submission":1,"delay_ns":1}"#,
+        });
+        let watch = watch(&records.collect::<Vec<_>>().join("\n"), END);
+        let ops = watch.ops.lock().unwrap();
+        let told = ops.iter().filter_map(|op| match op {
+            BackendOp::FenceObserved { value, .. } => Some(format!("{value}")),
+            BackendOp::PerhapsFinished { point, .. } => Some(format!("{point}?")),
+            _ => None,
+        });
+        told.collect::<Vec<_>>().join(" ")
+    };
+    for (script, expected) in [
+        ("SF", "1"),
+        ("SFF", "1"),
+        ("SFSF", "1 2"),
+        // One for all, or one for each.
+        ("SSF", "2"),
+        ("SSFF", "1 2? 2"),
+        ("SSFFF", "1 2? 2"),
+        ("SSSFFF", "1 3? 2 3? 3"),
+        ("SSFSFF", "1 2? 2 3? 3"),
+        // One is missing.
+        ("SSSFF", "1 3? 2 3?"),
+        // The number is used again, always in the same way.
+        ("SSFSSFSSF", "2 4 6"),
+        ("SSFFSSFF", "1 2? 2 3 4? 4"),
+        ("SSFFSSF", "1 2? 2 4"),
+        ("F", ""),
+        ("FSF", "1"),
+    ] {
+        assert_eq!(reach(script), expected, "{script}");
+    }
 }
 
 #[test]
@@ -203,6 +295,12 @@ fn a_name_that_comes_late_belongs_to_the_newest_work_that_it_fits() {
         used("get-a use submit use get-b in-b in-b submit"),
         ["1", "2"]
     );
+    // It is not the answer for work that had none, or can mean either.
+    let start = "get-a cover use:1 submit:1 refused use:1 get-b in-b:1";
+    assert_eq!(used(&format!("{start} get-c in-c:1 submit:1")), ["1?", "3"]);
+    assert_eq!(used(&format!("{start} in-a:1 submit:1")), ["1?", "1? 2?"]);
+    // An older slot, for work without a list.
+    assert_eq!(used("get-a get-b use submit in-a"), ["1"]);
     // A list that is recorded again is another one.
     assert_eq!(
         used("get-a use:1 in-a:1 submit:1 use:1 get-b in-b:1 submit:1"),
@@ -294,9 +392,10 @@ fn a_list_that_is_submitted_again_uses_the_same_slots() {
     // Also if the resource has another one by then.
     let script = "get-a use:1 submit:1 get-b free-a submit:1";
     assert_eq!(used(script), ["1", "1"]);
-    // Unless the recording says something else.
+    // Unless the recording says something else. If that is the first name, the first
+    // submission perhaps used this slot, too.
     let script = "get-a use:1 submit:1 get-b in-b:1 submit:1";
-    assert_eq!(used(script), ["2", "2"]);
+    assert_eq!(used(script), ["1? 2?", "2"]);
     let script = "get-a use:1 in-a:1 submit:1 get-b in-b:1 submit:1";
     assert_eq!(used(script), ["1", "2"]);
     // A new use begins a new list. Resetting it does the same.

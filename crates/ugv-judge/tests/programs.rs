@@ -77,6 +77,11 @@ struct Program {
     careless: bool,
     /// It looks for memory only when work is submitted.
     late: bool,
+    /// It records a completion for each list, also if several have the same number.
+    one_for_each: bool,
+    /// Sometimes the slot that it names is wrong. This often it was.
+    slips: bool,
+    slipped: u64,
     records: Vec<Recorded<Record>>,
     now: u64,
     resources: BTreeMap<u64, Resource>,
@@ -103,9 +108,14 @@ impl Program {
     fn new(seed: u64, tells: Tells, careless: bool) -> Self {
         let mut rng = Rng::new(seed);
         let late = rng.percent(25);
+        let one_for_each = rng.percent(33);
+        let slips = tells == Tells::Everything && rng.percent(33);
         let mut program = Self {
             rng,
             late,
+            one_for_each,
+            slips,
+            slipped: 0,
             tells,
             careless,
             records: Vec::new(),
@@ -128,6 +138,10 @@ impl Program {
             program.step();
         }
         program.name_all(|_| true);
+        // A completion that is missing could belong to any list of the submission.
+        while program.one_for_each && !program.running.is_empty() {
+            program.complete();
+        }
         program
     }
 
@@ -339,12 +353,21 @@ impl Program {
             }
             let (queue, list, owner, slot) = name;
             let place = self.slots[slot].place;
+            let (mut heap, mut offset) = (HeapId(place.0), place.1 * UNIT);
+            if self.slips && self.one_in(6) {
+                self.slipped += 1;
+                if self.one_in(2) {
+                    heap.0 += 100;
+                } else {
+                    offset += 256;
+                }
+            }
             self.outcome(Outcome::SlotUsed {
                 resource: ResourceId(owner.0),
                 queue: QueueId(queue as u32),
                 list: self.list_id(list),
-                heap: HeapId(place.0),
-                offset: place.1 * UNIT,
+                heap,
+                offset,
             });
         }
     }
@@ -600,12 +623,22 @@ impl Program {
         self.complete_on(q, twice);
     }
 
-    /// Finishes the oldest submission of a queue with all its lists.
+    /// Finishes the oldest submission of a queue with all its lists, or only the first list.
     fn complete_on(&mut self, q: usize, once_for_each: bool) {
         let Some(first) = self.running.iter().find(|r| r.queue == q) else {
             return;
         };
         let submission = first.submission;
+        if self.one_for_each {
+            let first = self.running.iter().position(|r| r.queue == q);
+            first.and_then(|i| self.running.remove(i));
+            self.input(Input::FenceCompleted {
+                queue: QueueId(q as u32),
+                submission: SubmissionId(submission),
+                delay_ns: 1,
+            });
+            return;
+        }
         let before = self.running.len();
         self.running
             .retain(|r| (r.queue, r.submission) != (q, submission));
@@ -691,7 +724,8 @@ fn correct_programs_are_never_blamed() {
                 "{tells:?} {seed}\n{}",
                 program.text()
             );
-            if tells == Tells::Everything && !program.left_out {
+            assert_eq!(verdict.ignored_names, program.slipped, "{seed}");
+            if tells == Tells::Everything && !program.left_out && program.slipped == 0 {
                 let cases = &verdict.open_cases;
                 assert_eq!(*cases, [], "{seed}\n{}", program.text());
             }
@@ -719,8 +753,16 @@ fn memory_that_is_given_away_too_early_is_always_found() {
                     program.text()
                 )
             };
-            if tells == Tells::Everything && !program.left_out {
-                assert_eq!((found, open), (expected, 0), "{}", text());
+            assert_eq!(verdict.ignored_names, program.slipped, "{seed}");
+            if tells == Tells::Everything && !program.left_out && program.slipped == 0 {
+                // A slot that was blamed is no open case later.
+                let blamed = if program.one_for_each && found > 0 {
+                    expected.min(found + open)
+                } else {
+                    expected
+                };
+                assert_eq!(found + open, blamed, "{}", text());
+                assert!(open == 0 || program.one_for_each, "{}", text());
             } else {
                 // The judge does not know which mistakes belong together.
                 assert!(found == 0 || expected > 0, "{}", text());

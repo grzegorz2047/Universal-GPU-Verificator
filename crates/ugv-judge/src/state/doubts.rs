@@ -98,6 +98,18 @@ pub(super) fn reason(why: Unclear, queues: &[QueueId]) -> String {
             "what was recorded for {queue} was discarded before the submission, but perhaps not \
              all of it; `list` in the records would settle it"
         ),
+        Unclear::WrongName => {
+            "a record `slot-used` for the use names a slot that the resource does \
+                               not have, or no use, or it comes too late; one with the right \
+                               slot, after the use and before the `submitted`, would settle it"
+                .to_owned()
+        }
+        Unclear::Completion => {
+            "several lists were submitted with the same number, and there is more than one \
+             completion with it, so this one can mean the first list or all of them; a single \
+             `fence-completed` for all would settle it"
+                .to_owned()
+        }
         Unclear::Slot => "the work can use another slot of the resource, or none; a record \
                           `slot-used` would settle it"
             .to_owned(),
@@ -188,7 +200,7 @@ impl State {
             for slot in h.slots.overlapping_mut(start, end) {
                 slot.uses.join(&uses);
             }
-            let flying = Flying::new(used.slot, uses);
+            let flying = Flying::new(used.slot, Some(used.resource), uses);
             h.flying.join(start, end, &flying, Flying::join);
         }
     }
@@ -269,6 +281,37 @@ impl State {
                 )
             });
             self.doubts.open.insert(slot, case);
+        }
+    }
+
+    /// Memory is given out again after a completion that perhaps means the work that used
+    /// it. Each slot in `freed` comes with its resource and that work.
+    pub(super) fn reused_between_completions(
+        &mut self,
+        new: PlacementId,
+        (heap, start, end): (HeapId, u64, u64),
+        running: &[Work],
+        freed: Vec<(PlacementId, Option<ResourceId>, Points)>,
+    ) {
+        let freed = freed.into_iter().filter(|(slot, _, uses)| {
+            !uses.beyond(&self.known).is_empty() && !self.doubts.reported(*slot)
+        });
+        let freed: Vec<_> = freed.map(|(slot, resource, _)| (slot, resource)).collect();
+        let Some(&(first, resource)) = freed.first() else {
+            return;
+        };
+        let (rule, about) = (Rule::ReuseAfterFence, About::Range(heap, start, end));
+        let case = self.unsettled(rule, &about, running, resource, || {
+            format!(
+                "{new} was placed at {start:#x}..{end:#x} of {heap}, but the code can perhaps not \
+                 know that the work at {}, which uses this memory, is finished. Not certain: {}",
+                super::list(running),
+                reason(Unclear::Completion, &[])
+            )
+        });
+        self.doubts.open.insert(first, case);
+        for (slot, _) in &freed[1..] {
+            self.doubts.open.insert(*slot, None);
         }
     }
 

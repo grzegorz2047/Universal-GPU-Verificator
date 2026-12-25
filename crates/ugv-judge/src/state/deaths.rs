@@ -1,7 +1,7 @@
 //! Which slots are dead, and rule 3.
 
 use super::doubts::{add_doubt, reason};
-use super::{About, State, ms};
+use super::{About, Slot, State, ms};
 use crate::Rule;
 use crate::points::Points;
 use std::sync::Arc;
@@ -83,6 +83,21 @@ impl State {
         }
     }
 
+    /// A resource has lost its last slot. If one of the reports that can mean several
+    /// resources can mean this one, then one of them did, most likely.
+    pub(super) fn report_explained(&mut self, slot: &Slot) {
+        let could_be_meant = slot.dead.as_ref().is_some_and(|death| death.unclear);
+        if could_be_meant && self.slots(slot.owner()).next().is_none() {
+            self.take_back_report(slot.resource);
+        }
+    }
+
+    fn take_back_report(&mut self, resource: ResourceId) {
+        if let Some(reports) = self.unclear_ends.get_mut(&resource) {
+            *reports = reports.saturating_sub(1);
+        }
+    }
+
     /// The code wants a resource again and keeps its newest slot.
     pub(super) fn revived(&mut self, resource: ResourceId, note: &Arc<Event>) {
         let newest = self.slots_of.get(&resource).and_then(|slots| slots.last());
@@ -92,11 +107,9 @@ impl State {
         {
             h.region(start, end).push(note);
             let death = h.slots.get_mut(start).and_then(|slot| slot.dead.take());
-            if death.is_some_and(|death| death.unclear)
-                && let Some(reports) = self.unclear_ends.get_mut(&resource)
-            {
+            if death.is_some_and(|death| death.unclear) {
                 // The report meant this one after all, most likely.
-                *reports = reports.saturating_sub(1);
+                self.take_back_report(resource);
             }
         }
         self.code_wants(resource);

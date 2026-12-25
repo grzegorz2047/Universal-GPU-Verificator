@@ -53,9 +53,9 @@ pub(super) struct Pins {
     /// Losses in a recording that could still be part of a move or of the shutdown,
     /// with the index of the event, and with what else is not certain.
     unsure: BTreeMap<ResourceId, (u64, Violation, Option<Unclear>)>,
-    /// Uses, by their command lists, that came after a pin which did not count. Once the
-    /// list is submitted, the code has heard of the use, and of the pin.
-    used_since: BTreeMap<ResourceId, (QueueId, Option<ListId>)>,
+    /// The command lists with uses that came after a pin which did not count. Once one of
+    /// them is submitted, the code has heard of the use, and of the pin.
+    used_since: BTreeMap<ResourceId, BTreeSet<(QueueId, Option<ListId>)>>,
     /// The last thing that the application did, as the index of the event.
     last_input: u64,
 }
@@ -147,7 +147,7 @@ impl State {
                 let pin = self.pins.pinned.get(&id);
                 if self.config.recorded && pin.is_some_and(|pin| !pin.binding) {
                     let uses = &mut self.pins.used_since;
-                    uses.entry(id).or_insert((queue, list));
+                    uses.entry(id).or_default().insert((queue, list));
                 }
             }
             Input::Released { id } => {
@@ -176,12 +176,11 @@ impl State {
             return;
         }
         let mut heard = Vec::new();
-        self.pins.used_since.retain(|id, used| {
-            let ends = *used == list;
-            if ends {
+        self.pins.used_since.retain(|id, lists| {
+            if lists.remove(&list) {
                 heard.push(*id);
             }
-            !ends
+            !lists.is_empty()
         });
         for id in heard.into_iter().filter(|_| submitted) {
             let newest = self.slots(self.owner(id)).next();
