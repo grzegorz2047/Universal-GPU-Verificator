@@ -212,11 +212,8 @@ impl<W: Write + Send + 'static> Observer for Tap<W> {
                         break;
                     };
                     // Several lists that went there together are finished together.
-                    if list
-                        .running
-                        .front()
-                        .is_some_and(|(p, next, _)| *p <= point && *next == submission)
-                    {
+                    let next = list.running.front();
+                    if next.is_some_and(|(_, next, _)| *next == submission) {
                         continue;
                     }
                     let completed = Input::FenceCompleted {

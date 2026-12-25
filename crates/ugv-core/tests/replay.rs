@@ -394,6 +394,32 @@ fn a_live_run_can_be_recorded_and_replayed() {
     .unwrap();
 }
 
+/// Two command lists that are submitted together are finished together, although the live
+/// run hands them to the GPU one after the other.
+#[test]
+fn lists_that_are_submitted_together_have_one_completion() {
+    let text = r#"{"ugv":1}
+        {"t":0,"type":"resource-created","id":1,"desc":{"bytes":4096}}
+        {"t":0,"type":"first-use","id":1,"queue":0,"kind":"view","list":1}
+        {"t":0,"type":"first-use","id":1,"queue":0,"kind":"view","list":2}
+        {"t":0,"type":"submitted","queue":0,"submission":7,"list":1}
+        {"t":0,"type":"submitted","queue":0,"submission":7,"list":2}
+        {"t":100000000,"type":"fence-completed","queue":0,"submission":7,"delay_ns":100000000}
+        {"t":200000000,"type":"released","id":1}"#;
+    let script = Recording::read(text.as_bytes()).unwrap().inputs;
+    let recorder =
+        Arc::new(Recorder::new(Vec::new(), &settings(&script), DEFAULT_MEMORY_BYTES).unwrap());
+    run_and_record(&script, LiveConfig::default(), &Naive::build, &recorder).unwrap();
+    let file = recorder.finish().unwrap().unwrap();
+    let recorded = Recording::read(&file[..]).unwrap().inputs;
+    let ours = recorded.records().iter().filter_map(|r| match r.what {
+        Input::Submitted { list, .. } => Some(list.map_or(0, ListId::number)),
+        Input::FenceCompleted { submission, .. } => Some(submission.0),
+        _ => None,
+    });
+    assert_eq!(ours.collect::<Vec<_>>(), [1, 2, 7]);
+}
+
 #[test]
 fn a_recording_without_uses_cannot_be_replayed() {
     let file = include_bytes!("../../../docs/format-examples/minimal.jsonl");

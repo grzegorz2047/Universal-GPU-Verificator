@@ -219,7 +219,7 @@ its resource is not wanted any more but the memory cannot be reused yet.
 | 8 | `unpinned` | `id` | One pin is over. |
 | 9 | `released` | `id` | The application gave it up for good. |
 | 10 | `submitted` | `queue`, `submission`, `list`? | This command list was submitted, or everything recorded for the queue so far without a list. Only if it succeeded: otherwise the judge waits for a fence that never comes. |
-| 11 | `fence-completed` | `queue`, `submission`, `delay_ns` | The GPU finished it, this long after the submission. |
+| 11 | `fence-completed` | `queue`, `submission`, `delay_ns` | The GPU finished it, this long after the submission, or after the last list of it. |
 | 12 | `out-of-memory` | `pool` (0), `requested_bytes` | The system refused to provide memory. Record every refusal: in a replay, those less than 40 ms apart make one period in which requests of this size or more fail. |
 | 13 | `maintenance` | | The code under test gets time for its regular work now, for example once per frame. Fences recorded right after it, up to 1 ms later, finished while that work ran. Without any of these, a replay does it every 10 ms. |
 | 14 | `discarded` | `queue`, `list`? | What was recorded for this command list, or since the last submission without a list, was thrown away. The GPU never sees it, and it uses nothing any more. If the list was submitted before, that work still runs. |
