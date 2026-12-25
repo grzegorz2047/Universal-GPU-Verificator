@@ -22,6 +22,14 @@ use uses::Uses;
 /// A position on a queue.
 type Work = (QueueId, u64);
 
+/// A resource as the application sees it. An id can be used again for another one.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct Owner {
+    id: ResourceId,
+    /// How many others had this id before.
+    creation: u64,
+}
+
 /// A resource at the backend.
 struct Placed {
     heap: HeapId,
@@ -43,7 +51,7 @@ struct Placed {
     /// The last zeroing copy that ran into its writes, for the same reason.
     race: Option<Work>,
     /// The resource whose recorded, unsubmitted use refers to it.
-    recorded_for: Option<ResourceId>,
+    recorded_for: Option<Owner>,
     /// The last reads on every queue since the last write.
     reads: Points,
     /// The last reads that a write ran into, to report each once.
@@ -57,13 +65,21 @@ struct Slot {
     /// The event that reported it, by index.
     since: u64,
     resource: ResourceId,
-    /// Its resource is gone, and another one got the same id. Pins of that id do not
-    /// concern this slot.
-    outdated: bool,
+    /// Which resource with this id it was given to. See [`Owner`].
+    creation: u64,
     bytes: u64,
     dead: Option<Death>,
     /// Work that uses it, other than that of resources still placed in it.
     uses: Points,
+}
+
+impl Slot {
+    fn owner(&self) -> Owner {
+        Owner {
+            id: self.resource,
+            creation: self.creation,
+        }
+    }
 }
 
 struct Death {
@@ -190,7 +206,9 @@ pub(crate) struct State {
     known: Points,
     heaps: BTreeMap<HeapId, Heap>,
     placements: BTreeMap<PlacementId, Placed>,
-    /// Where the slots of a resource are.
+    /// The creations that were seen: how many others had the id before.
+    creations: BTreeMap<ResourceId, u64>,
+    /// Where the slots of a resource are, in the order of their allocation.
     slots_of: BTreeMap<ResourceId, Vec<(HeapId, u64)>>,
     /// Number for the next slot or death.
     next: u64,
@@ -538,7 +556,7 @@ impl State {
         h.region(start, end).push(note);
         let mut reused = h.used.overlapping(start, end).next().is_some();
         let mut running = Points::default();
-        for (_, _, uses) in h.flying.evict(start, end) {
+        for (_, _, uses) in h.flying.cut(start, end) {
             reused = true;
             running.join(&uses);
         }
@@ -648,8 +666,7 @@ impl State {
             return;
         }
         if self.config.may_free_in_flight {
-            h.flying.evict(start, end);
-            h.flying.insert(start, end, p.uses);
+            h.flying.join(start, end, &p.uses);
             return;
         }
         self.broken(
@@ -963,11 +980,12 @@ impl State {
         let below = h.slots.evict(start, end);
         let number = self.next;
         self.next += 1;
+        let creation = self.creations.get(&resource).copied().unwrap_or(0);
         let slot = Slot {
             number,
             since: self.index,
             resource,
-            outdated: false,
+            creation,
             bytes,
             dead: None,
             uses,
@@ -979,7 +997,7 @@ impl State {
             self.forget(old.resource, heap, *s);
         }
         self.pins.has_moved(resource);
-        self.memory_taken((heap, start, end), resource);
+        self.memory_taken((heap, start, end), self.owner(resource));
         if !self.any_slot(resource, |_, _, _| true) {
             self.code_wants(resource);
         }
@@ -1061,6 +1079,37 @@ impl State {
         }
     }
 
+    /// The resource that has an id now.
+    fn owner(&self, id: ResourceId) -> Owner {
+        let creation = self.creations.get(&id).copied().unwrap_or(0);
+        Owner { id, creation }
+    }
+
+    /// False if the resource of a slot is gone and another one got the same id.
+    fn is_current(&self, slot: &Slot) -> bool {
+        slot.owner() == self.owner(slot.resource)
+    }
+
+    /// The slots of a resource with their places, the newest first.
+    fn slots(&self, owner: Owner) -> impl Iterator<Item = ((HeapId, u64, u64), &Slot)> {
+        let places = self.slots_of.get(&owner.id).into_iter().flatten().rev();
+        places.filter_map(move |&(heap, start)| {
+            let (end, slot) = self.heaps.get(&heap)?.slots.get(start)?;
+            (slot.owner() == owner).then_some(((heap, start, end), slot))
+        })
+    }
+
+    /// Runs `change` for every slot of a resource.
+    fn change_slots(&mut self, owner: Owner, mut change: impl FnMut(&mut Slot)) {
+        for (heap, start) in self.slots_of.get(&owner.id).into_iter().flatten() {
+            let slots = self.heaps.get_mut(heap).map(|h| &mut h.slots);
+            let slot = slots.and_then(|slots| slots.get_mut(*start));
+            if let Some(slot) = slot.filter(|slot| slot.owner() == owner) {
+                change(slot);
+            }
+        }
+    }
+
     /// Removes a slot from the index by resource.
     fn forget(&mut self, resource: ResourceId, heap: HeapId, start: u64) {
         if let Some(places) = self.slots_of.get_mut(&resource) {
@@ -1071,7 +1120,7 @@ impl State {
         }
     }
 
-    /// Runs `change` for every slot of a resource.
+    /// Runs `change` for every slot of an id, and notes the event there.
     fn each_slot(
         &mut self,
         resource: ResourceId,
@@ -1137,8 +1186,8 @@ impl State {
                 continue;
             };
             let limit = self.config.reclaim_within_ns;
-            let held = self.pins.hold(slot.resource) || self.uses.are_open(slot.resource);
-            if held && !slot.outdated {
+            let pinned = self.is_current(slot) && self.pins.hold(slot.resource);
+            if pinned || self.uses.hold(slot) {
                 let due = self.now.saturating_add(limit);
                 self.deadlines.insert((due, number), (heap, start));
                 continue;

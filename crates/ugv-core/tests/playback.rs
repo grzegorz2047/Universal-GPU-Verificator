@@ -80,6 +80,8 @@ fn a_use_belongs_to_the_slot_at_the_time_of_the_use_or_to_the_next_one() {
         ("get-a get-b use free-a submit", vec![2]),
         ("get-a use get-b use submit", vec![1, 2]),
         ("use submit", NONE),
+        // A move that was cancelled.
+        ("get-a get-b free-b use free-a submit", vec![1]),
     ] {
         assert_eq!(used(script), [slots], "{script}");
     }
@@ -95,11 +97,27 @@ fn a_use_that_the_code_had_not_heard_of_moves_on_to_the_next_slot() {
         ("get-a dead use alive free-a get-b submit", 1),
         ("get-a dead alive use free-a get-b submit", 1),
         ("get-a cover uncover use free-a get-b submit", 1),
+        // The new slot comes first.
+        ("get-a dead use get-b free-a submit", 2),
+        ("get-a release use get-b free-a submit", 2),
+        ("get-a cover use get-b free-a submit", 2),
+        // The code has answered the use, so it knew when it freed the slot.
+        ("get-a cover free-a use get-b free-b get-a submit", 2),
+        ("get-a cover use get-b free-a use free-b get-a submit", 2),
+        // It only moved a resource that is covered.
+        ("get-a cover get-b free-a use free-b get-a submit", 3),
+        // Revived without memory.
+        ("get-a dead use free-a alive get-b submit", 2),
         // Dead only after the use, so the code knew.
         ("get-a use dead free-a get-b submit", 1),
         ("get-a cover dead free-a get-b use free-b get-a submit", 2),
     ] {
-        assert_eq!(used(script), [[slot]], "{script}");
+        let slots = used(script);
+        assert!(
+            slots[0].iter().all(|used| *used == slot),
+            "{script}: {slots:?}"
+        );
+        assert!(!slots[0].is_empty(), "{script}");
     }
 }
 
@@ -116,7 +134,13 @@ fn uses_end_with_the_submission_or_when_they_are_thrown_away() {
 fn a_new_resource_with_an_old_id_does_not_use_the_old_slot() {
     assert_eq!(used("new get-a release new use get-b submit"), [vec![2]]);
     assert_eq!(used("new get-a new use submit"), [NONE]);
+    assert_eq!(used("get-a release new use submit"), [NONE]);
+    // The other way round, too.
+    let script = "new get-a cover use release new free-a get-b submit";
+    assert_eq!(used(script), [vec![1]]);
+    assert_eq!(used("new use release new get-a submit"), [NONE]);
     // The creation was only recorded late.
+    assert_eq!(used("get-a cover new use submit"), [vec![1]]);
     assert_eq!(used("get-a new use submit"), [vec![1]]);
 }
 

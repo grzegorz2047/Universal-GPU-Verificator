@@ -19,11 +19,13 @@ use ugv_trace::{
 /// * If the recording does not say what a submission uses, it is taken to use
 ///   every slot that exists at that moment.
 /// * If it does say so, a use belongs to the slot that the resource has when the use
-///   is recorded, or else to the next one that it gets. That stays so if the slot is
-///   freed before the submission, or the resource moves. There is one exception: if
-///   the resource was dead, covered or released when the use was recorded, and loses
-///   its slot before the code has revived it, the code had not heard of the use yet.
-///   Then the use belongs to the next slot, if there is one before the submission.
+///   is recorded (the newest one, if it has several), or else to the next one that it
+///   gets. That stays so if the slot is freed before the submission, or the resource
+///   moves. There is one exception: if the resource was dead, covered or released
+///   when the use was recorded, the code may not have heard of the use yet. If the
+///   resource then gets another slot before the submission, without having been
+///   revived in the old one, the use belongs to that slot. A use never goes to
+///   another resource that gets the same id later.
 /// * A completed fence counts as known to the code at that moment, and as proof
 ///   that all earlier work on the same queue is finished.
 /// * Zeroing and waits between queues are not derived. So nothing is said about reads
@@ -54,7 +56,7 @@ pub fn play_back(
         by_resource: BTreeMap::new(),
         created: BTreeSet::new(),
         ended: BTreeSet::new(),
-        gone: BTreeSet::new(),
+        gone: BTreeMap::new(),
         pending: vec![Vec::new(); queues],
         uses_of: BTreeMap::new(),
         points: vec![0; queues],
@@ -90,10 +92,8 @@ struct Use {
     resource: ResourceId,
     kind: AccessKind,
     placement: Option<PlacementId>,
-    /// Belongs to the next slot that the resource gets.
-    waits: bool,
-    /// The code may not know of it yet.
-    doubtful: bool,
+    /// Belongs to the next slot that the resource gets, if there is one.
+    moves_on: bool,
 }
 
 struct Player<'a> {
@@ -103,13 +103,14 @@ struct Player<'a> {
     next_placement: u64,
     /// Slots that exist, by place.
     slots: BTreeMap<(HeapId, u64), PlacementId>,
-    by_resource: BTreeMap<ResourceId, PlacementId>,
+    /// The slots of every resource, in the order of their allocation.
+    by_resource: BTreeMap<ResourceId, Vec<PlacementId>>,
     /// Resources whose creation was seen.
     created: BTreeSet<ResourceId>,
     /// Resources that the code reported as dead.
     ended: BTreeSet<ResourceId>,
-    /// Resources that the application covered or released.
-    gone: BTreeSet<ResourceId>,
+    /// Resources that the application covered or, if true, released.
+    gone: BTreeMap<ResourceId, bool>,
     /// Uses recorded for the next submission of each queue.
     pending: Vec<Vec<Use>>,
     /// The same by resource: the queue and the position in its list.
@@ -140,14 +141,19 @@ impl Player<'_> {
                 self.take_uses(queue.0 as usize);
             }
             Input::ResourceCreated { id, .. } => {
-                // If this is another resource, the slot of the old one is not its slot.
-                if !self.created.insert(id) || self.gone.contains(&id) {
+                // If this is another resource, the slots and uses of the old one are
+                // not its own.
+                if !self.created.insert(id) || self.gone.get(&id) == Some(&true) {
                     self.by_resource.remove(&id);
+                    self.change_uses(id, |open| open.moves_on = false);
                     self.wanted(id);
                 }
             }
-            Input::Covered { id, .. } | Input::Released { id } => {
-                self.gone.insert(id);
+            Input::Covered { id, .. } => {
+                self.gone.entry(id).or_insert(false);
+            }
+            Input::Released { id } => {
+                self.gone.insert(id, true);
             }
             Input::Uncovered { id, .. } => {
                 self.gone.remove(&id);
@@ -164,15 +170,16 @@ impl Player<'_> {
         let Some(pending) = self.pending.get_mut(index) else {
             return;
         };
-        let placement = self.by_resource.get(&resource).copied();
+        let slots = self.by_resource.get(&resource);
+        let placement = slots.and_then(|slots| slots.last().copied());
+        let given_up = self.ended.contains(&resource) || self.gone.contains_key(&resource);
         let places = self.uses_of.entry(resource).or_default();
         places.push((index, pending.len()));
         pending.push(Use {
             resource,
             kind,
             placement,
-            waits: placement.is_none(),
-            doubtful: self.ended.contains(&resource) || self.gone.contains(&resource),
+            moves_on: placement.is_none() || given_up,
         });
     }
 
@@ -192,7 +199,7 @@ impl Player<'_> {
     }
 
     /// Runs `change` for every open use of a resource.
-    fn change_uses(&mut self, resource: ResourceId, change: impl Fn(&mut Use)) {
+    fn change_uses(&mut self, resource: ResourceId, mut change: impl FnMut(&mut Use)) {
         for &(queue, position) in self.uses_of.get(&resource).into_iter().flatten() {
             let uses = self.pending.get_mut(queue);
             if let Some(open) = uses.and_then(|uses| uses.get_mut(position)) {
@@ -285,13 +292,19 @@ impl Player<'_> {
                 let placement = PlacementId(self.next_placement);
                 self.next_placement += 1;
                 self.slots.insert((heap, offset), placement);
-                self.by_resource.insert(resource, placement);
-                self.wanted(resource);
+                let slots = self.by_resource.entry(resource).or_default();
+                let mut wanted = slots.is_empty();
+                slots.push(placement);
                 self.change_uses(resource, |open| {
-                    if std::mem::take(&mut open.waits) {
+                    if std::mem::take(&mut open.moves_on) {
                         open.placement = Some(placement);
+                        wanted = true;
                     }
                 });
+                // Otherwise it was only moved. That happens to dead ones, too.
+                if wanted {
+                    self.wanted(resource);
+                }
                 self.op(BackendOp::Placed {
                     placement,
                     heap,
@@ -306,12 +319,9 @@ impl Player<'_> {
                 ..
             } => {
                 if let Some(placement) = self.slots.remove(&(heap, offset)) {
-                    if self.by_resource.get(&resource) == Some(&placement) {
-                        self.by_resource.remove(&resource);
+                    if let Some(slots) = self.by_resource.get_mut(&resource) {
+                        slots.retain(|slot| *slot != placement);
                     }
-                    self.change_uses(resource, |open| {
-                        open.waits |= open.doubtful && open.placement == Some(placement);
-                    });
                     self.op(BackendOp::Unplaced { placement });
                 }
             }
@@ -320,7 +330,11 @@ impl Player<'_> {
             }
             Outcome::ResourceRevived { resource } => {
                 self.wanted(resource);
-                self.change_uses(resource, |open| open.doubtful = false);
+                // In the slots that it still has.
+                let slots = self.by_resource.get(&resource).cloned().unwrap_or_default();
+                self.change_uses(resource, |open| {
+                    open.moves_on &= open.placement.is_none_or(|p| !slots.contains(&p));
+                });
             }
             _ => {}
         }

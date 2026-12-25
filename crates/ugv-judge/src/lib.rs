@@ -67,12 +67,18 @@
 //!   changed the recorded work. That is fine.
 //! * Code may leave a use out of its submission, as long as it keeps the memory until
 //!   then.
-//! * If any call failed during a use, or nothing is placed for the resource after it,
-//!   nobody knows whether the code has recorded the use. The same goes for all uses of
+//! * If any call failed during a use, nobody knows whether the code has recorded it.
+//!   The same goes if the resource has no memory after it, or only a slot that is
+//!   still reported dead, or if the code has already submitted something that uses the
+//!   resource, which may have been this use. And it goes for all uses of
 //!   a queue if nothing reached the queue during the call for `Submitted`, as the code
 //!   may try again later. Such a use is not held against the code: the memory may be
 //!   freed, and rule 3 does not ask for it until the use is in a submission, or until
 //!   the next `Submitted` that reaches the queue or `Discarded`.
+//!
+//! For rule 3, a use holds the newest slot that the resource has at that time, and
+//! those that it gets later, as it may move. Older slots are not held. A new resource
+//! with the same id is another one: it neither takes over nor ends a use of the old one.
 //!
 //! In a recording, a slot may be freed early. The mistake is to give the memory to
 //! another resource, whether before the submission or after it but before the fence.
@@ -163,6 +169,9 @@
 //!   has used.
 //! * Memory that is freed too early for work that the code submits later than in the
 //!   call for `Submitted`.
+//! * Which work a submission stands for. In a replay, any submission on the queue that
+//!   uses a resource ends its recorded use, also one from a maintenance step. If the
+//!   recorded work comes later, memory that is freed in between is not noticed.
 //! * A leak of a resource with a use that the code may have recorded but did not, as
 //!   long as nothing more is submitted or discarded on that queue.
 //! * A resource that is destroyed while recorded work uses it and gets new memory for
@@ -179,6 +188,7 @@
 //! * Rule 2, and zeroing and writes that do not wait for a read in rule 1: the
 //!   recording does not say what waits for what.
 //! * Heaps destroyed too early, because freeing may come before the fence.
+//! * The memory figures of snapshots. They are compared in a replay only.
 //! * If the recording does not say what a submission uses, everything allocated at
 //!   that time counts as used. Code that reuses memory at once because it knows
 //!   that no work ever touched it is then blamed wrongly; the message mentions the
@@ -187,8 +197,8 @@
 //!   records. The content `shutdown` does not count then. Lost records can also make
 //!   correct code look wrong, so read the other violations with care.
 //! * A resource that was dead, covered or released when a use of it was recorded, and
-//!   that lost its slot and got another one before the submission. The code may not
-//!   have heard of the use when it freed the slot.
+//!   that got another slot before the submission, although the work uses the old one.
+//!   The code may not have heard of the use when it gave the old one up.
 //! * A leak of a resource with a recorded use, if the work was thrown away and
 //!   `discarded` was not recorded.
 //! * A pinned resource that was dead already when it was pinned, or that is freed

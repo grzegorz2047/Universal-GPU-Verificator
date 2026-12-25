@@ -1,14 +1,18 @@
 //! Uses that are recorded for a queue but not submitted yet.
 
-use super::{About, Placed, State, Work};
+use super::{About, Owner, Placed, Slot, State, Work};
+use crate::points::Points;
 use crate::{Rule, Violation};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use ugv_core::{Access, Event, PlacementId};
-use ugv_trace::{Content, HeapId, Input, QueueId, ResourceId};
+use ugv_trace::{Content, HeapId, Input, QueueId};
 
 /// An open use of a resource.
 struct Use {
+    /// The number of the slot that it needs, or of the first that it can get. The
+    /// resource may move, so later slots are needed, too, but earlier ones are not.
+    from: u64,
     /// What the resource had when the code was done with the use, and must keep. Not
     /// known in a recording, where [`play_back`](ugv_core::play_back) finds it. Also
     /// not known if the code may have left the use out. Then the use only explains why
@@ -19,25 +23,24 @@ struct Use {
     lost: Option<Violation>,
 }
 
-/// A slot in a recording that was freed while uses of its resource were open.
+/// A slot in a recording that was freed while open uses needed it.
 struct Freed {
-    resource: ResourceId,
+    owner: Owner,
+    number: u64,
     heap: HeapId,
     start: u64,
     end: u64,
     /// The resource that got the memory next.
-    taken_by: Option<ResourceId>,
+    taken_by: Option<Owner>,
     blamed: bool,
 }
 
 #[derive(Default)]
 pub(super) struct Uses {
-    open: BTreeMap<QueueId, BTreeMap<ResourceId, Use>>,
-    /// On how many queues a resource has open uses.
-    count: BTreeMap<ResourceId, usize>,
-    /// Inputs in the calls that are open now, with the depth of the call and the index
-    /// of the event.
-    heard: Vec<(u32, u64, Input)>,
+    open: BTreeMap<QueueId, BTreeMap<Owner, Use>>,
+    /// Inputs in the calls that are open now, with the depth of the call, the index of
+    /// the event and the resource.
+    heard: Vec<(u32, u64, Input, Option<Owner>)>,
     /// The last failed call, the last submission that was refused because of what is
     /// in it, and the last submission of every queue, as indices.
     failed_at: u64,
@@ -47,9 +50,14 @@ pub(super) struct Uses {
 }
 
 impl Uses {
-    /// Whether work that uses the resource is recorded and not submitted.
-    pub fn are_open(&self, id: ResourceId) -> bool {
-        self.count.contains_key(&id)
+    /// Whether work that is recorded and not submitted needs a slot.
+    pub fn hold(&self, slot: &Slot) -> bool {
+        self.need(slot.owner(), slot.number)
+    }
+
+    fn need(&self, owner: Owner, number: u64) -> bool {
+        let mut uses = self.open.values().filter_map(|uses| uses.get(&owner));
+        uses.any(|open| open.from <= number)
     }
 
     pub fn call_failed(&mut self, index: u64, refused_submission: bool) {
@@ -62,24 +70,19 @@ impl Uses {
     pub fn submitted(&mut self, queue: QueueId, index: u64) {
         self.submitted_at.insert(queue, index);
     }
-
-    fn remove(&mut self, queue: QueueId, id: ResourceId) -> Option<Use> {
-        self.open.get_mut(&queue)?.remove(&id)
-    }
 }
 
 impl State {
     /// An input that opens or ends uses. That happens when the call returns.
     pub(super) fn hear_of_use(&mut self, input: &Input) {
-        if matches!(
-            input,
-            Input::FirstUse { .. }
-                | Input::WholeUpload { .. }
-                | Input::Submitted { .. }
-                | Input::Discarded { .. }
-        ) && self.has(Content::Uses)
-        {
-            self.uses.heard.push((self.depth, self.index, *input));
+        let owner = match *input {
+            Input::FirstUse { id, .. } | Input::WholeUpload { id, .. } => Some(self.owner(id)),
+            Input::Submitted { .. } | Input::Discarded { .. } => None,
+            _ => return,
+        };
+        if self.has(Content::Uses) {
+            let heard = (self.depth, self.index, *input, owner);
+            self.uses.heard.push(heard);
             if self.depth == 0 {
                 self.uses_heard();
             }
@@ -89,10 +92,12 @@ impl State {
     /// The innermost call returns.
     pub(super) fn uses_heard(&mut self) {
         let depth = self.depth;
-        while let Some((_, index, input)) = self.uses.heard.pop_if(|(d, ..)| *d >= depth) {
+        while let Some((_, index, input, owner)) = self.uses.heard.pop_if(|(d, ..)| *d >= depth) {
             match input {
-                Input::FirstUse { id, queue, .. } | Input::WholeUpload { id, queue } => {
-                    self.open_use(queue, id, index);
+                Input::FirstUse { queue, .. } | Input::WholeUpload { queue, .. } => {
+                    if let Some(owner) = owner {
+                        self.open_use(queue, owner, index);
+                    }
                 }
                 Input::Submitted { queue, .. } => {
                     let last = self.uses.submitted_at.get(&queue).copied().unwrap_or(0);
@@ -112,35 +117,47 @@ impl State {
         }
     }
 
-    fn open_use(&mut self, queue: QueueId, id: ResourceId, since: u64) {
-        let mut placement = None;
+    fn open_use(&mut self, queue: QueueId, owner: Owner, since: u64) {
+        let (from, mut placement) = self.memory_of(owner);
         // After a failed call, nobody knows if the code has recorded the use.
-        if !self.config.recorded && self.uses.failed_at <= since {
-            placement = self.newest_placement(id);
-            if let Some(p) = placement.and_then(|p| self.placements.get_mut(&p)) {
-                p.recorded_for = Some(id);
+        if self.config.recorded || self.uses.failed_at > since {
+            placement = None;
+        }
+        if let Some(p) = placement.and_then(|p| self.placements.get_mut(&p)) {
+            p.recorded_for = Some(owner);
+            // The code may have submitted it already.
+            let submitted = self.uses.submitted_at.get(&queue);
+            if p.last_use > since && submitted.is_some_and(|at| *at > since) {
+                placement = None;
             }
         }
         let uses = self.uses.open.entry(queue).or_default();
-        if let Some(open) = uses.get_mut(&id) {
-            if open.lost.is_none() {
-                open.placement = placement.or(open.placement);
-            }
-            return;
+        let open = uses.entry(owner).or_insert(Use {
+            from,
+            placement,
+            lost: None,
+        });
+        if open.lost.is_none() {
+            open.placement = placement.or(open.placement);
         }
-        let lost = None;
-        uses.insert(id, Use { placement, lost });
-        *self.uses.count.entry(id).or_default() += 1;
     }
 
-    /// What lies in the last slot that a resource got.
-    fn newest_placement(&self, id: ResourceId) -> Option<PlacementId> {
-        let places = self.slots_of.get(&id)?;
-        places.iter().rev().find_map(|(heap, start)| {
-            let h = self.heaps.get(heap)?;
-            let (end, _) = h.slots.get(*start).filter(|(_, slot)| !slot.outdated)?;
-            h.placed.overlapping(*start, end).next().map(|(.., p)| *p)
-        })
+    /// The slot that a use of a resource means now, and what lies in it.
+    fn memory_of(&self, owner: Owner) -> (u64, Option<PlacementId>) {
+        let mut slots = self.slots(owner).peekable();
+        let Some((_, newest)) = slots.peek() else {
+            return (self.next, None);
+        };
+        let number = newest.number;
+        // The code has not revived it, so it wants to use another one.
+        if newest.dead.is_some() {
+            return (number, None);
+        }
+        let mut filled = slots.filter_map(|((heap, start, end), slot)| {
+            let mut placed = self.heaps.get(&heap)?.placed.overlapping(start, end);
+            placed.next().map(|(.., p)| (slot.number, Some(*p)))
+        });
+        filled.next().unwrap_or((number, None))
     }
 
     /// The code submitted work for a queue without what it had destroyed.
@@ -154,15 +171,12 @@ impl State {
 
     /// All open uses of a queue end, because they were submitted or thrown away.
     fn end_uses(&mut self, queue: QueueId) {
-        for id in self
-            .uses
-            .open
-            .remove(&queue)
-            .unwrap_or_default()
-            .into_keys()
-        {
-            self.use_ended(id);
+        for (owner, open) in self.uses.open.remove(&queue).unwrap_or_default() {
+            self.restart_time(owner, open.from);
         }
+        let mut freed = std::mem::take(&mut self.uses.freed);
+        freed.retain(|_, freed| self.uses.need(freed.owner, freed.number));
+        self.uses.freed = freed;
     }
 
     /// Nothing reached the queue. The code may have given the work up or may still try
@@ -180,38 +194,24 @@ impl State {
         }
     }
 
-    fn use_ended(&mut self, id: ResourceId) {
-        let Some(count) = self.uses.count.get_mut(&id) else {
-            return;
-        };
-        *count -= 1;
-        if *count == 0 {
-            self.uses.count.remove(&id);
-            self.uses.freed.retain(|_, freed| freed.resource != id);
-            self.restart_time(id);
-        }
-    }
-
     /// A submission in a replay contains `id`. If its resource had something else when
     /// the use was recorded, the code has moved it and knows.
     pub(super) fn use_submitted(&mut self, queue: QueueId, id: PlacementId) {
-        if self.config.recorded || self.uses.count.is_empty() {
+        if self.config.recorded || self.uses.open.is_empty() {
             return;
         }
         let Some(p) = self.placements.get(&id) else {
             return;
         };
-        let resource = match p.slot {
-            Some(_) => p.resource,
-            None => {
-                let h = self.heaps.get(&p.heap);
-                h.and_then(|h| h.resource_at(p.start, p.end))
-            }
-        };
-        if let Some(resource) = resource.or(p.recorded_for)
-            && self.uses.remove(queue, resource).is_some()
+        let owner = p.recorded_for.or_else(|| {
+            let mut slots = self.heaps.get(&p.heap)?.slots.overlapping(p.start, p.end);
+            slots.next().map(|(.., slot)| slot.owner())
+        });
+        let uses = self.uses.open.get_mut(&queue);
+        if let Some(owner) = owner
+            && let Some(open) = uses.and_then(|uses| uses.remove(&owner))
         {
-            self.use_ended(resource);
+            self.restart_time(owner, open.from);
         }
     }
 
@@ -219,12 +219,14 @@ impl State {
     pub(super) fn unplaced_while_recorded(&mut self, id: PlacementId, p: &Placed) {
         let (heap, start, end) = (p.heap, p.start, p.end);
         if self.config.recorded {
-            if let Some(resource) = p.resource.filter(|r| self.uses.are_open(*r)) {
+            let slot = self.heaps.get(&heap).and_then(|h| h.slots.get(start));
+            if let Some((_, slot)) = slot.filter(|(_, slot)| self.uses.hold(slot)) {
                 let freed = Freed {
-                    resource,
-                    heap,
+                    owner: slot.owner(),
+                    number: slot.number,
                     start,
                     end,
+                    heap,
                     taken_by: None,
                     blamed: false,
                 };
@@ -232,12 +234,13 @@ impl State {
             }
             return;
         }
-        let Some(resource) = p.recorded_for else {
+        let Some(owner) = p.recorded_for else {
             return;
         };
+        let resource = owner.id;
         let uses = self.uses.open.iter();
         let uses = uses.filter(|(_, uses)| {
-            let open = uses.get(&resource);
+            let open = uses.get(&owner);
             open.is_some_and(|open| open.placement == Some(id) && open.lost.is_none())
         });
         let queues: Vec<QueueId> = uses.map(|(queue, _)| *queue).collect();
@@ -250,25 +253,18 @@ impl State {
             let rule = Rule::ReuseAfterFence;
             let violation = self.violation(rule, &about, &[(queue, 0)], Some(resource), message);
             let uses = self.uses.open.get_mut(&queue);
-            if let Some(open) = uses.and_then(|uses| uses.get_mut(&resource)) {
+            if let Some(open) = uses.and_then(|uses| uses.get_mut(&owner)) {
                 open.lost = Some(violation);
             }
         }
     }
 
     /// A resource got a slot.
-    pub(super) fn memory_taken(
-        &mut self,
-        (heap, start, end): (HeapId, u64, u64),
-        resource: ResourceId,
-    ) {
+    pub(super) fn memory_taken(&mut self, (heap, start, end): (HeapId, u64, u64), owner: Owner) {
         for freed in self.uses.freed.values_mut() {
-            if freed.heap == heap
-                && freed.start < end
-                && start < freed.end
-                && freed.resource != resource
+            if freed.heap == heap && freed.start < end && start < freed.end && freed.owner != owner
             {
-                freed.taken_by.get_or_insert(resource);
+                freed.taken_by.get_or_insert(owner);
             }
         }
     }
@@ -280,7 +276,7 @@ impl State {
             return;
         };
         let (heap, start, end) = (freed.heap, freed.start, freed.end);
-        let (resource, taken_by) = (freed.resource, freed.taken_by);
+        let (owner, taken_by) = (freed.owner, freed.taken_by);
         let Some(h) = self.heaps.get_mut(&heap) else {
             return;
         };
@@ -288,23 +284,12 @@ impl State {
         let Some(other) = taken_by else {
             // As if it had been freed right after the submission.
             h.used.cover(start, end);
-            let own: Vec<PlacementId> = {
-                let placed = h.placed.overlapping(start, end);
-                placed.map(|(.., id)| *id).collect()
-            };
-            if own.is_empty() {
-                let mut uses = crate::points::Points::default();
-                uses.raise(work.0, work.1);
-                for (_, _, others) in h.flying.evict(start, end) {
-                    uses.join(&others);
-                }
-                h.flying.insert(start, end, uses);
-            }
-            // The resource got the same memory again.
-            for id in own {
-                if let Some(p) = self.placements.get_mut(&id) {
-                    p.uses.raise(work.0, work.1);
-                }
+            let mut uses = Points::default();
+            uses.raise(work.0, work.1);
+            h.flying.join(start, end, &uses);
+            // The resource may have got the same memory again.
+            for slot in h.slots.overlapping_mut(start, end) {
+                slot.uses.join(&uses);
             }
             return;
         };
@@ -312,6 +297,9 @@ impl State {
             return;
         }
         let (queue, point) = work;
+        let resource = owner.id;
+        let new = if other.id == resource { "another " } else { "" };
+        let other = other.id;
         let about = About::Range(heap, start, end);
         self.broken(
             Rule::ReuseAfterFence,
@@ -321,7 +309,7 @@ impl State {
             || {
                 format!(
                     "{queue} #{point} uses {resource} at {start:#x}..{end:#x} of {heap}, but this slot \
-                 was freed after the use was recorded, and {other} has got the memory"
+                 was freed after the use was recorded, and {new}{other} has got the memory"
                 )
             },
         );

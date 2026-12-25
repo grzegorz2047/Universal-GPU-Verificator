@@ -1,7 +1,7 @@
 //! Resources that something outside of the code under test refers to: the part of
 //! rule 1 that is about them.
 
-use super::{About, Placed, Slot, State, ms};
+use super::{About, Owner, Placed, Slot, State, ms};
 use crate::verdict::Findings;
 use crate::{Rule, Violation, trail};
 use std::collections::{BTreeMap, BTreeSet};
@@ -43,8 +43,6 @@ pub(super) struct Loss {
 #[derive(Default)]
 pub(super) struct Pins {
     pinned: BTreeMap<ResourceId, Pin>,
-    /// Resources whose creation was seen.
-    created: BTreeSet<ResourceId>,
     gone: BTreeMap<ResourceId, Gone>,
     /// Pins that the code hears of in the calls that are open now, with the depth
     /// of the call.
@@ -165,7 +163,11 @@ impl State {
         let excused = match self.pins.gone.get(&id) {
             Some(Gone::Released) => true,
             Some(Gone::Covered) => self.config.recorded,
-            None => self.config.recorded && self.any_slot(id, |_, _, slot| slot.dead.is_some()),
+            // An older slot may still wait to be freed. The newest one tells.
+            None => {
+                let newest = self.slots(self.owner(id)).next();
+                self.config.recorded && newest.is_some_and(|(_, slot)| slot.dead.is_some())
+            }
         };
         if !excused {
             self.announce(id);
@@ -204,14 +206,15 @@ impl State {
         {
             self.check(Rule::ReuseAfterFence);
         }
-        self.restart_time(id);
+        self.restart_time(self.owner(id), 0);
     }
 
-    /// Only now does the time for rule 3 begin, if the resource is dead.
-    pub(super) fn restart_time(&mut self, id: ResourceId) {
+    /// Only now does the time for rule 3 begin, for the dead slots of a resource from
+    /// the one with the number `from` on.
+    pub(super) fn restart_time(&mut self, owner: Owner, from: u64) {
         let now = self.now;
-        self.change_slots(id, |slot| {
-            if let Some(death) = slot.dead.as_mut().filter(|_| !slot.outdated) {
+        self.change_slots(owner, |slot| {
+            if let Some(death) = slot.dead.as_mut().filter(|_| slot.number >= from) {
                 death.since = death.since.max(now);
             }
         });
@@ -220,24 +223,20 @@ impl State {
     /// Whatever had this id before is another resource. But if nothing says that
     /// there was one, the creation has only been recorded late.
     fn created(&mut self, id: ResourceId) {
-        let first = self.pins.created.insert(id);
-        if first && self.pins.gone.get(&id) != Some(&Gone::Released) {
+        let released = self.pins.gone.get(&id) == Some(&Gone::Released);
+        let creation = match self.creations.get(&id) {
+            Some(before) => before + 1,
+            None => u64::from(released),
+        };
+        if creation == 0 {
+            self.creations.insert(id, creation);
             return;
         }
         if self.pins.hold(id) {
             self.no_longer_pinned(id);
         }
         self.pins.gone.remove(&id);
-        self.change_slots(id, |slot| slot.outdated = true);
-    }
-
-    pub(super) fn change_slots(&mut self, id: ResourceId, mut change: impl FnMut(&mut Slot)) {
-        for (heap, start) in self.slots_of.get(&id).into_iter().flatten() {
-            let heap = self.heaps.get_mut(heap);
-            if let Some(slot) = heap.and_then(|h| h.slots.get_mut(*start)) {
-                change(slot);
-            }
-        }
+        self.creations.insert(id, creation);
     }
 
     /// Whether any slot of a resource is as `wanted`.
@@ -246,11 +245,8 @@ impl State {
         id: ResourceId,
         wanted: impl Fn(&Self, (HeapId, u64, u64), &Slot) -> bool,
     ) -> bool {
-        let mut places = self.slots_of.get(&id).into_iter().flatten();
-        places.any(|&(heap, start)| {
-            let slot = self.heaps.get(&heap).and_then(|h| h.slots.get(start));
-            slot.is_some_and(|(end, slot)| !slot.outdated && wanted(self, (heap, start, end), slot))
-        })
+        let mut slots = self.slots(self.owner(id));
+        slots.any(|(place, slot)| wanted(self, place, slot))
     }
 
     /// Whether the slot holds something that work used.
@@ -266,7 +262,7 @@ impl State {
 
     /// A slot was reported free and is not in the books any more.
     pub(super) fn slot_freed_while_pinned(&mut self, at: (HeapId, u64, u64), slot: &Slot) {
-        if self.pins.hold(slot.resource) && !slot.outdated && self.in_use(at, slot) {
+        if self.pins.hold(slot.resource) && self.is_current(slot) && self.in_use(at, slot) {
             self.lose(at, slot.resource, slot.number);
         }
     }
@@ -281,7 +277,9 @@ impl State {
         };
         let slots = h.slots.overlapping(p.start, p.end);
         let pinned = slots.filter(|(start, end, slot)| {
-            self.pins.hold(slot.resource) && !slot.outdated && slot.used_through(*start, *end, p)
+            self.pins.hold(slot.resource)
+                && self.is_current(slot)
+                && slot.used_through(*start, *end, p)
         });
         let pinned: Vec<_> = pinned
             .map(|(start, end, slot)| (start, end, slot.resource, slot.number))
