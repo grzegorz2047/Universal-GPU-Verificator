@@ -143,9 +143,10 @@ what makes the verdict certain: the order of the queue then tells what each
   order of submission.
 * Write 0 as `delay_ns` if you do not measure it. It counts as measured from 1 µs.
 
-If a number is used again after all work with it was finished, by the order of the queue, the
-new work has nothing to do with the old one. If it is used again **while earlier work with it
-still runs**, only measured times can tell what a `fence-completed` means:
+A number can be used again without harm once all its work was finished, by the order of the
+queue, and every `fence-completed` for it was recorded. If it is used again **before that**,
+mostly while earlier work with it still runs, only measured times can tell what a
+`fence-completed` means:
 
 * `delay_ns` has to be the time from the `submitted` to the `t` of the `fence-completed`, not
   the time on the GPU: if you learn of the end later, a shorter time can point to later work.
@@ -155,8 +156,7 @@ still runs**, only measured times can tell what a `fence-completed` means:
   often than it has lists. Do not record a `fence-completed` twice.
 * If they do not, or nothing was measured, each `fence-completed` finishes only one more list
   for certain, in the order of submission. Memory that is reused before the rest is certain,
-  and dead memory that stays too long, are open cases. It is only clear if there is one
-  `fence-completed` for each submission, before the next `submitted` with this number.
+  and dead memory that stays too long, are open cases.
 
 #### Command lists
 
@@ -257,8 +257,8 @@ each rule. This happens if
 
 So a program that never has two lists open and keeps its slots until the submission needs
 neither field. For all others they are worth it: in 200,000 careless programs of a test,
-55,241 of 66,371 recordings with both fields that broke rule 1 were named with certainty. With
-`list` alone, it was 28,556 of 59,316, with `slot-used` alone, 21,542 of 45,284, and with
+55,236 of 66,371 recordings with both fields that broke rule 1 were named with certainty. With
+`list` alone, it was 28,555 of 59,316, with `slot-used` alone, 21,542 of 45,284, and with
 neither, 13,893 of 36,148. The others were open cases; with both fields because some of these
 programs name wrong slots or slots that they have lost, leave uses out, do not measure
 `delay_ns`, or write one `fence-completed` for each list of a submission. No correct program
