@@ -52,7 +52,7 @@ jobs:
           if ./target/release/ugv judge bad.jsonl > bad.txt; then echo "the mistake was not found"; exit 1; fi
           grep "reuse-after-fence *broken" bad.txt
       - name: Compare two configurations
-        run: ./target/release/ugv compare --json compare.json --html compare.html
+        run: ./target/release/ugv compare --a first-fit --b first-fit,grace-ms=1 --json compare.json --html compare.html
       - uses: actions/upload-artifact@v4
         with:
           name: reports-${{ matrix.os }}
