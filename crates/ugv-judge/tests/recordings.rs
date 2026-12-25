@@ -910,6 +910,7 @@ fn a_submitted_list_does_not_hold_memory_until_it_is_submitted_again() {
     let maintenance = r#"{"type":"maintenance"}"#;
     let (three, end) = (at(3_000, NEXT), at(4_000, maintenance));
     assert_eq!(rule_3(&[A, USED, WORK, DONE, DEAD, &end]), Broken(1));
+    assert_eq!(rule_3(&[A, USED, IN_A, WORK, DONE, DEAD, &end]), Broken(1));
     assert_eq!(rule_3(&[A, USED, DEAD, &three, &end]), Nothing);
 }
 
