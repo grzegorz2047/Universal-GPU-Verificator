@@ -4,14 +4,20 @@
 mod sample;
 
 use sample::{Bug, Design, PLAIN, Sample};
-use std::sync::Arc;
-use ugv_core::{FaultPlan, Harness, Observer, Profile, ReplayConfig, Subject, replay};
+use std::collections::{BTreeMap, VecDeque};
+use std::sync::{Arc, Mutex};
+use ugv_core::{
+    BackendOp, Event, FaultPlan, Harness, Observed, Observer, Profile, ReplayConfig, Subject,
+    play_back, replay,
+};
 use ugv_judge::{
     Judge, JudgeConfig, Rule, Status, Verdict, WAITING, WorkConfig, WorkMeter, WorkSample,
     judge_work,
 };
-use ugv_trace::InputTrace;
 use ugv_trace::synth::{Scenario, waiting_plateau};
+use ugv_trace::{
+    Content, Input, InputTrace, QueueId, Record, Recorded, Recording, Settings, SubmissionId,
+};
 
 fn run(inputs: &InputTrace, design: Design, faults: FaultPlan, observer: Arc<dyn Observer>) {
     let config = ReplayConfig {
@@ -21,6 +27,90 @@ fn run(inputs: &InputTrace, design: Design, faults: FaultPlan, observer: Arc<dyn
     let make =
         move |harness: Harness| -> Box<dyn Subject> { Box::new(Sample::new(harness, design)) };
     replay(inputs, &config, &make, &[observer]).expect("the replay reaches its end");
+}
+
+/// Writes down what a recorder in the code would have seen.
+#[derive(Default)]
+struct Pen(Mutex<Notes>);
+
+#[derive(Default)]
+struct Notes {
+    records: Vec<Recorded<Record>>,
+    /// The submissions that are being handled.
+    current: Vec<Option<(QueueId, SubmissionId)>>,
+    /// Submissions of every queue whose fence is still open, with their positions.
+    open: BTreeMap<QueueId, VecDeque<(u64, SubmissionId)>>,
+}
+
+impl Observer for Pen {
+    fn observe(&self, event: &Event) {
+        let mut notes = self.0.lock().expect("nothing panics here");
+        let notes = &mut *notes;
+        let mut add = |what| {
+            let seq = notes.records.len() as u64;
+            let at_ns = event.at_ns;
+            notes.records.push(Recorded { seq, at_ns, what });
+        };
+        match &event.what {
+            Observed::Begin(_) => notes.current.push(None),
+            Observed::End(_) => {
+                notes.current.pop();
+            }
+            Observed::Input(input) => {
+                if let Input::Submitted { queue, submission } = *input
+                    && let Some(current) = notes.current.last_mut()
+                {
+                    *current = Some((queue, submission));
+                }
+                add(Record::Input(*input));
+            }
+            Observed::Outcome(outcome) => add(Record::Outcome(*outcome)),
+            Observed::Op(BackendOp::Submitted { queue, point, .. }) => {
+                if let Some(Some((q, submission))) = notes.current.last()
+                    && q == queue
+                {
+                    let open = notes.open.entry(*queue).or_default();
+                    open.push_back((*point, *submission));
+                }
+            }
+            Observed::Op(BackendOp::FenceObserved { finished, .. }) => {
+                for (queue, open) in &mut notes.open {
+                    let done = finished[queue.0 as usize];
+                    while let Some(&(point, submission)) = open.front()
+                        && point <= done
+                    {
+                        open.pop_front();
+                        add(Record::Input(Input::FenceCompleted {
+                            queue: *queue,
+                            submission,
+                            delay_ns: 1,
+                        }));
+                    }
+                }
+            }
+            Observed::Op(_) => {}
+        }
+    }
+}
+
+/// Replays, writes a recording of that and judges the recording as it is.
+fn judge_recorded(scenario: Scenario, seed: u64, design: Design, profile: Profile) -> Verdict {
+    let inputs = scenario.quick(seed);
+    let time = scenario.quick_duration_ns();
+    let faults = FaultPlan::seeded(profile, seed, inputs.queues(), time);
+    let pen = Arc::new(Pen::default());
+    run(&inputs, design, faults, pen.clone());
+    let records = std::mem::take(&mut pen.0.lock().expect("nothing panics here").records);
+    let contains = Content::ALL.map(|c| c.name().to_owned()).to_vec();
+    let settings = Settings {
+        contains: Some(contains),
+        ..Settings::clone(inputs.settings())
+    };
+    let recording = Recording::new(settings, records, 0, true).expect("a valid recording");
+    let judge = Arc::new(Judge::new(JudgeConfig::for_recording(&recording)));
+    let observers: [Arc<dyn Observer>; 1] = [judge.clone()];
+    play_back(&recording, &observers).expect("few queues");
+    judge.verdict()
 }
 
 fn judge(scenario: Scenario, seed: u64, design: Design, profile: Profile) -> Verdict {
@@ -95,6 +185,22 @@ fn code_that_rounds_up_and_reports_first_keeps_the_rules() {
 #[test]
 fn code_that_zeroes_free_memory_keeps_the_rules() {
     keeps_the_rules(EAGER);
+}
+
+#[test]
+fn recordings_of_correct_code_are_quiet_too() {
+    for design in [PLAIN, DEDICATED, ROUNDED, EAGER] {
+        for scenario in Scenario::ALL {
+            for (seed, profile) in (0..).zip(Profile::ALL) {
+                let verdict = judge_recorded(scenario, seed, design, profile);
+                assert_eq!(verdict.violations, [], "{scenario:?} {profile:?} {seed}");
+                for rule in [Rule::ReclaimInTime, Rule::BooksBalance] {
+                    let status = verdict.status(rule);
+                    assert!(matches!(status, Some(Status::Passed { .. })), "{status:?}");
+                }
+            }
+        }
+    }
 }
 
 #[test]

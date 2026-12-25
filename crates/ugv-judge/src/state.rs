@@ -8,14 +8,16 @@ use crate::{JudgeConfig, Rule, Status, Verdict, Violation};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use ugv_core::{
-    Access, AccessKind, BackendError, BackendOp, Event, Nanos, Observed, PlacementId, Stage,
+    Access, AccessKind, BackendError, BackendOp, Call, Event, Nanos, Observed, PlacementId, Stage,
     StaleCause,
 };
 use ugv_trace::{Content, HeapId, Outcome, QueueId, ResourceId, Snapshot};
 
 mod pins;
+mod uses;
 
 use pins::Pins;
+use uses::Uses;
 
 /// A position on a queue.
 type Work = (QueueId, u64);
@@ -40,6 +42,12 @@ struct Placed {
     stale: Option<StaleCause>,
     /// The last zeroing copy that ran into its writes, for the same reason.
     race: Option<Work>,
+    /// The resource whose recorded, unsubmitted use refers to it.
+    recorded_for: Option<ResourceId>,
+    /// The last reads on every queue since the last write.
+    reads: Points,
+    /// The last reads that a write ran into, to report each once.
+    overwritten: Points,
 }
 
 /// Memory of a resource, as the code reported it.
@@ -190,6 +198,7 @@ pub(crate) struct State {
     deadlines: BTreeMap<(Nanos, u64), (HeapId, u64)>,
     changed: Changed,
     pins: Pins,
+    uses: Uses,
     /// The code is told to give everything back.
     finishing: bool,
     /// Slots and heaps that were part of a mistake. Their end is no further one.
@@ -203,6 +212,9 @@ pub(crate) struct State {
     /// The differences found in the last snapshot.
     drift: [i128; 3],
 }
+
+/// Part of the message if two things are in one place.
+const NO_SHARING: &str = "resources that share memory on purpose are not supported yet";
 
 fn list(work: &[Work]) -> String {
     let work: Vec<String> = work.iter().map(|(q, p)| format!("{q} #{p}")).collect();
@@ -237,7 +249,11 @@ impl State {
         }
         match &event.what {
             Observed::Begin(stage) => {
-                self.finishing |= *stage == Stage::Finish;
+                if *stage == Stage::Finish {
+                    self.finishing = true;
+                    // Nothing that is recorded will be submitted any more.
+                    self.uses = Uses::default();
+                }
                 if self.depth == 0 {
                     self.settle();
                     self.called_at = self.at;
@@ -246,6 +262,7 @@ impl State {
             }
             Observed::End(stage) if self.depth > 0 => {
                 self.pins_heard();
+                self.uses_heard();
                 self.finishing &= *stage != Stage::Finish;
                 self.depth -= 1;
                 if self.depth == 0 {
@@ -257,7 +274,10 @@ impl State {
                     }
                 }
             }
-            Observed::Input(input) => self.input(input, event),
+            Observed::Input(input) => {
+                self.input(input, event);
+                self.hear_of_use(input);
+            }
             Observed::End(_) | Observed::Outcome(Outcome::StepDone { .. }) => {}
             Observed::Op(op) => {
                 let note = trail::shorten(event);
@@ -284,6 +304,10 @@ impl State {
                 Rule::CleanBeforeRead => "no reused memory was read",
                 Rule::ReclaimInTime if self.reports_deaths => "no dead slot was reclaimed or due",
                 Rule::ReclaimInTime => "the code does not report dead resources",
+                Rule::BooksBalance if self.config.unfinished => {
+                    "nothing to compare, and the recording is cut off or lost records, so what is \
+                     left at its end says nothing"
+                }
                 Rule::BooksBalance => "the code reports neither heaps nor slots nor memory figures",
                 Rule::BoundedWork => "needs runs with many waiting resources",
                 Rule::Custom(_) => "not a built-in rule",
@@ -380,6 +404,14 @@ impl State {
     }
 
     fn op(&mut self, op: &BackendOp, note: &Arc<Event>) {
+        let needs = match op {
+            BackendOp::HeapCreated { .. } | BackendOp::HeapDestroyed { .. } => Some(Content::Heaps),
+            BackendOp::Placed { .. } | BackendOp::Unplaced { .. } => Some(Content::Allocations),
+            _ => None,
+        };
+        if needs.is_some_and(|content| !self.has(content)) {
+            return;
+        }
         match *op {
             BackendOp::HeapCreated { heap, bytes, .. } => {
                 let h = self.heaps.entry(heap).or_default();
@@ -402,6 +434,7 @@ impl State {
                 ref accesses,
                 ref after,
             } => {
+                self.uses.submitted(queue, self.index);
                 for access in accesses {
                     self.used(queue, point, *access, after, note);
                 }
@@ -425,8 +458,13 @@ impl State {
                 cause,
                 ..
             } => self.stale_read((queue, point), placement, offset, cause),
-            // Not judged yet.
-            BackendOp::UnorderedWrite { .. } => {}
+            BackendOp::UnorderedWrite {
+                queue,
+                point,
+                placement,
+                reader,
+                read_at,
+            } => self.unordered_write((queue, point), placement, (reader, read_at)),
             BackendOp::Signaled { queue, .. } | BackendOp::QueueWaited { queue, .. } => {
                 self.queues.entry(queue).or_default().trail.push(note);
             }
@@ -457,6 +495,8 @@ impl State {
             BackendOp::Failed {
                 call, error, why, ..
             } => {
+                let refused = call == Call::Submit && error == BackendError::Invalid;
+                self.uses.call_failed(self.index, refused);
                 if matches!(error, BackendError::Invalid | BackendError::NotSignaled) {
                     self.broken(Rule::BooksBalance, About::Everything, &[], None, || {
                         let colon = if why.is_empty() { "" } else { ": " };
@@ -528,12 +568,15 @@ impl State {
                 resource,
                 stale: None,
                 race: None,
+                recorded_for: None,
+                reads: Points::default(),
+                overwritten: Points::default(),
             },
         );
         self.changed.placements.insert(id);
         if let Some((s, e, old)) = below.first() {
             self.overlap((heap, start, end), resource, || {
-                format!("{id} was placed at {start:#x}..{end:#x} of {heap}, where {old} still is ({s:#x}..{e:#x})")
+                format!("{id} was placed at {start:#x}..{end:#x} of {heap}, where {old} still is ({s:#x}..{e:#x}); {NO_SHARING}")
             });
         }
         let running = running.beyond(&self.known);
@@ -584,6 +627,9 @@ impl State {
         let (heap, start, end) = (p.heap, p.start, p.end);
         self.unplaced_while_pinned(&p);
         let running = p.uses.beyond(&self.known);
+        if running.is_empty() || self.config.may_free_in_flight {
+            self.unplaced_while_recorded(id, &p);
+        }
         let Some(h) = self.heaps.get_mut(&heap) else {
             return;
         };
@@ -631,7 +677,9 @@ impl State {
         note: &Arc<Event>,
     ) {
         let id = access.placement;
+        self.use_submitted(queue, id);
         let Some(p) = self.placements.get_mut(&id) else {
+            self.freed_slot_used((queue, point), access, note);
             return;
         };
         let Some(h) = self.heaps.get_mut(&p.heap) else {
@@ -645,12 +693,18 @@ impl State {
         match access.kind {
             AccessKind::Touch => return,
             AccessKind::Read => {
+                p.reads.raise(queue, point);
                 if p.reused {
                     self.check(Rule::CleanBeforeRead);
                 }
                 return;
             }
-            AccessKind::WritePart | AccessKind::WriteAll => {}
+            AccessKind::WritePart | AccessKind::WriteAll => {
+                let reads = std::mem::take(&mut p.reads);
+                if !self.config.recorded && reads.iter().any(|(reader, _)| reader != queue) {
+                    self.findings.check(Rule::ReuseAfterFence);
+                }
+            }
         }
         if h.zeros.is_empty() {
             return;
@@ -750,6 +804,36 @@ impl State {
         });
     }
 
+    /// `writer` does not wait for `reader`, which reads the same placement.
+    fn unordered_write(&mut self, writer: Work, id: PlacementId, reader: Work) {
+        let (queue, _) = writer;
+        if ordered(&self.known, queue, &[], reader) {
+            return;
+        }
+        let Some(p) = self.placements.get_mut(&id) else {
+            return;
+        };
+        if p.overwritten.get(reader.0) >= reader.1 {
+            return;
+        }
+        p.overwritten.raise(reader.0, reader.1);
+        let (heap, start, end) = (p.heap, p.start, p.end);
+        let h = self.heaps.get(&heap);
+        let resource = h.and_then(|h| h.resource_at(start, end)).or(p.resource);
+        let name = resource.map_or_else(|| id.to_string(), |r| format!("{r} ({id})"));
+        let about = About::Range(heap, start, end);
+        let queues = [writer, reader];
+        self.broken(Rule::ReuseAfterFence, about, &queues, resource, || {
+            format!(
+                "{} writes {name} while {} may still read it; {queue} has to wait for the fence of \
+                 {} first",
+                list(&[writer]),
+                list(&[reader]),
+                reader.0
+            )
+        });
+    }
+
     fn stale_read(&mut self, reader: Work, id: PlacementId, offset: u64, cause: StaleCause) {
         let mut resource = None;
         let mut about = About::Everything;
@@ -783,6 +867,14 @@ impl State {
     }
 
     fn outcome(&mut self, outcome: &Outcome, note: &Arc<Event>) {
+        let needs = match outcome {
+            Outcome::HeapCreated { .. } | Outcome::HeapDestroyed { .. } => Some(Content::Heaps),
+            Outcome::SlotAllocated { .. } | Outcome::SlotFreed { .. } => Some(Content::Allocations),
+            _ => None,
+        };
+        if needs.is_some_and(|content| !self.has(content)) {
+            return;
+        }
         match *outcome {
             Outcome::HeapCreated { heap, bytes, .. } => {
                 let h = self.heaps.entry(heap).or_default();
@@ -793,7 +885,7 @@ impl State {
             }
             Outcome::HeapDestroyed { heap, bytes } => {
                 let Some(h) = self.heaps.get_mut(&heap) else {
-                    if self.has(Content::Heaps) && !self.forgiven_heaps.remove(&heap) {
+                    if !self.forgiven_heaps.remove(&heap) {
                         let about = About::Everything;
                         self.broken(Rule::BooksBalance, about, &[], None, || {
                             format!("{heap} was reported destroyed, but does not exist")
@@ -887,6 +979,7 @@ impl State {
             self.forget(old.resource, heap, *s);
         }
         self.pins.has_moved(resource);
+        self.memory_taken((heap, start, end), resource);
         if !self.any_slot(resource, |_, _, _| true) {
             self.code_wants(resource);
         }
@@ -901,7 +994,7 @@ impl State {
             self.overlap((heap, start, end), Some(resource), || {
                 format!(
                     "{resource} got {start:#x}..{end:#x} of {heap}, which belongs to {old} \
-                     ({s:#x}..{e:#x})"
+                     ({s:#x}..{e:#x}); {NO_SHARING}"
                 )
             });
             return;
@@ -1044,7 +1137,8 @@ impl State {
                 continue;
             };
             let limit = self.config.reclaim_within_ns;
-            if !slot.outdated && self.pins.hold(slot.resource) {
+            let held = self.pins.hold(slot.resource) || self.uses.are_open(slot.resource);
+            if held && !slot.outdated {
                 let due = self.now.saturating_add(limit);
                 self.deadlines.insert((due, number), (heap, start));
                 continue;
