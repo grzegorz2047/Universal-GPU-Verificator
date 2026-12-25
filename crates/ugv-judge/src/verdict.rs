@@ -1,5 +1,6 @@
 //! What the judge says, and how it is set up.
 
+use crate::state::ms;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use ugv_core::{Event, Misnamed, Nanos};
@@ -130,12 +131,19 @@ pub struct Verdict {
     /// The open cases, like the violations. The message says what is not certain, and
     /// which field in the recording would settle it.
     pub open_cases: Vec<Violation>,
-    /// How many records `slot-used` say nothing, because the resource has no such slot or
+    /// How many records `slot-used` say nothing, because the resource never had such a slot or
     /// nothing in the list uses it. The program that writes the recording is wrong there.
     /// What such a record was perhaps meant for can only be an open case.
     pub ignored_names: u64,
     /// The first of them, as many as violations are listed for a rule.
     pub first_ignored_names: Vec<IgnoredName>,
+    /// How many records `slot-used` name a slot that the resource had and lost before
+    /// ([`Misnamed::Lost`]). They are not among the others: either the record is wrong, or the
+    /// program that is judged uses memory that it has given up. If somebody else had the memory
+    /// while that work was not finished, there is an open case, too.
+    pub lost_slots_named: u64,
+    /// The first of them, as many as violations are listed for a rule.
+    pub first_lost_slots_named: Vec<IgnoredName>,
 }
 
 /// A record [`SlotUsed`](ugv_trace::Outcome::SlotUsed) that says nothing.
@@ -180,6 +188,25 @@ impl fmt::Display for IgnoredName {
             Misnamed::NoSlot => write!(f, "no slot begins there"),
             Misnamed::SlotOf(owner) => write!(f, "that slot belongs to {owner}"),
             Misnamed::NoUse => write!(f, "no use of {resource} is recorded there before"),
+            Misnamed::Lost {
+                freed_seq,
+                freed_at_ns,
+                now_of,
+            } => {
+                let at = ms(freed_at_ns);
+                write!(
+                    f,
+                    "{resource} lost that slot at sequence {freed_seq} ({at}), and "
+                )?;
+                match now_of {
+                    Some(now) => write!(f, "the memory belongs to {now} now")?,
+                    None => write!(f, "nobody has the memory now")?,
+                }
+                write!(
+                    f,
+                    ", so either the work uses memory that was given up, or the record is wrong"
+                )
+            }
         }
     }
 }

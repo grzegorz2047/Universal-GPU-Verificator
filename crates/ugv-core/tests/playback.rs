@@ -342,8 +342,9 @@ fn the_time_tells_which_work_a_completion_is_about() {
         ("S0 F5-0 S10 F15-10", "1 2"),
         ("S0 S10 F15-0 S20 F25-10 F35-20", "1 2 3"),
         ("S0 S10 F15-0.5 S20 F25-10.5 F35-19.5", "1 2 3"),
-        // The end is missing.
-        ("S0 S10 F15-0 S20 F25-10 S30", "1 2"),
+        // The end is missing, or the time was measured from the first of two lists. What was
+        // submitted after the last completion is not meant.
+        ("S0 S10 F15-0 S20 F25-10 S30", "1 2 3?"),
         // Two lists each time, with one completion.
         (
             "S0 S0.1 S10 S10.1 F15-0.1 S20 S20.1 F25-10.1 F35-20.1",
@@ -365,9 +366,15 @@ fn the_time_tells_which_work_a_completion_is_about() {
         ("S0 S0.6 S1.2 S1.8 S10 F15-1.8 F25-10", "4 5"),
         // Both ends of the last group are close to a completion.
         ("S0 S0 S10 F10.2-0 F10.4-10 S10.6 F20-10", "2 3 4"),
-        // It can be the only one for both, with the wrong time.
-        ("S0 S10 F15-0", "1"),
+        // It can be the only one for both, with the time from the first or the last.
+        ("S0 S10 F15-0", "1 2?"),
+        ("S0 S10 S20 F25-0 S30", "1 3?"),
         ("S0 S10 F15-10", "1 (2) 2?"),
+        // Short work, too.
+        (
+            "S0 S0 F0.4-0 S10 S10 F10.3-10 S20 S20 F20.4-20",
+            "2 4 5 (6) 6?",
+        ),
         // The time is off by a quarter of the distance, or by more.
         ("S0 S10 F15-2.5 F16-12.5", "1 2"),
         ("S0 S10 F15-2.6 F16-10", "1 2? 2"),
@@ -392,6 +399,45 @@ fn the_time_tells_which_work_a_completion_is_about() {
     ] {
         assert_eq!(reach(script), expected, "{script}");
     }
+}
+
+#[test]
+fn a_time_from_the_first_list_does_not_matter_if_there_is_only_one_completion() {
+    // Submissions after 0, 2 and 4 ms, and completions with the time when the work began.
+    // `s` and `f` have the number 2.
+    let reach = |script: &str, end| {
+        const MS: u64 = 1_000_000;
+        let mut now = 0;
+        let mut records = Vec::new();
+        for record in script.split(' ') {
+            let (what, since) = record.split_at(1);
+            let submission = 1 + u8::from(what.chars().all(char::is_lowercase));
+            if what.eq_ignore_ascii_case("s") {
+                records.push(format!(
+                    r#"{{"t":{now},"type":"submitted","queue":0,"submission":{submission}}}"#
+                ));
+                now += 2 * MS;
+            } else {
+                let at = now + 20 * MS;
+                let delay = at - since.parse::<u64>().unwrap() * MS;
+                records.push(format!(
+                    r#"{{"t":{at},"type":"fence-completed","queue":0,"submission":{submission},"delay_ns":{delay}}}"#
+                ));
+            }
+        }
+        let watch = watch(&records.join("\n"), end);
+        let ops = watch.ops.lock().unwrap();
+        how_far(&ops)
+    };
+    let lost = r#"{"type":"end","dropped":1}"#;
+    // Later work is finished, so no other completion can come.
+    assert_eq!(reach("S S F0 s f4", END), "2 3");
+    assert_eq!(reach("S S S F0 s f6", END), "3 4");
+    // It can come, or is lost.
+    assert_eq!(reach("S S F0", END), "1 2?");
+    assert_eq!(reach("S S F0 s f4", lost), "1 2? 3");
+    // The number was used again, and one completion is missing.
+    assert_eq!(reach("S s S F0 f2 s f6", END), "1 3? 2 4");
 }
 
 #[test]

@@ -52,6 +52,12 @@ pub enum Unclear {
     /// the first one, comes after the submission, and names a slot that was allocated
     /// after it, too, although the resource had one before.
     WrongName,
+    /// The record that names the slot is right only if the work uses memory that the resource
+    /// had lost before. See [`Misnamed::Lost`].
+    LostSlot,
+    /// The resource had lost all its slots when the use was recorded, and got none for it.
+    /// Either the use was left out, or the work uses the memory that it had before.
+    NoSlotLeft,
     /// The use can mean several slots of the resource, or none, and nothing says which.
     Slot,
     /// The use was recorded without a list, and the slot was freed before the submission.
@@ -71,6 +77,17 @@ pub enum Misnamed {
     SlotOf(ResourceId),
     /// The resource has the slot, but nothing that is recorded in this list uses it.
     NoUse,
+    /// The resource had a slot in this place and has lost it. Either the record is wrong, or
+    /// the work uses memory that was given up, as with a handle that is out of date. So this is
+    /// not only a matter of the program that writes the recording.
+    Lost {
+        /// The sequence number of the record that freed the slot.
+        freed_seq: u64,
+        /// Its time.
+        freed_at_ns: Nanos,
+        /// The resource that has the memory now, or some of it.
+        now_of: Option<ResourceId>,
+    },
 }
 
 /// Something that happened at the backend.

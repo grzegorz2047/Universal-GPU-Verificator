@@ -112,6 +112,18 @@ pub(super) fn reason(why: Unclear, queues: &[QueueId]) -> String {
                                slot, after the use and before the `submitted`, would settle it"
                 .to_owned()
         }
+        Unclear::LostSlot => {
+            "a record `slot-used` for the use names a slot that the resource had lost before; \
+             either the work uses memory that was given up, as with a handle that is out of date, \
+             or the record is wrong"
+                .to_owned()
+        }
+        Unclear::NoSlotLeft => {
+            "the resource had lost its memory before the use was recorded and got none for it; \
+             either the work uses memory that was given up, as with a handle that is out of date, \
+             or the use was left out, or a `slot-allocated` is missing"
+                .to_owned()
+        }
         Unclear::Completion => {
             "several lists were submitted with the same number, so the completion can mean the \
              first list or all of them; a single `fence-completed` for all, and then one with a \
