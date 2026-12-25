@@ -120,6 +120,44 @@ fence, and its heap must not be destroyed before the submission. A new resource 
 `id` counts as another resource. For this, the judge has to know two things: which work the
 use is part of, and which slot it means.
 
+#### Submissions and fences
+
+**Give every submission a number of its own, and use it only once for each queue.** This is
+what makes the verdict certain: the order of the queue then tells what each
+`fence-completed` means, and `delay_ns` is not needed for it.
+
+* If several lists go to the queue at once, write one `submitted` for each, in their order
+  and with the same `submission`. No other `submitted` on this queue may come between them.
+* Then write either one `fence-completed` for all of them, after the last one is finished and
+  with `delay_ns` from the last `submitted`, or one for each, in the order of submission, with
+  `delay_ns` from its own `submitted`. Do not leave any out: a single one that is left would
+  count as the end of all.
+* A single `fence-completed` finishes all lists of the submission. If its time points to an
+  earlier one of them, memory of the later lists that is reused is an open case until later
+  work is finished on the queue. The same goes for dead memory of the later lists, as their
+  own `fence-completed` can be missing if the recording ends there or lost records. If there
+  are several, each finishes one list for certain, and memory of a later list that is given
+  away between them is an open case.
+* Completions of different numbers may be recorded in any order, for example newest first if
+  your program learns of several at once. Those with the same number have to stay in the
+  order of submission.
+* Write 0 as `delay_ns` if you do not measure it. It counts as measured from 1 µs.
+
+If a number is used again after all work with it was finished, by the order of the queue, the
+new work has nothing to do with the old one. If it is used again **while earlier work with it
+still runs**, only measured times can tell what a `fence-completed` means:
+
+* `delay_ns` has to be the time from the `submitted` to the `t` of the `fence-completed`, not
+  the time on the GPU: if you learn of the end later, a shorter time can point to later work.
+* The submissions have to be at least 1 ms apart, and the time may be off by a quarter of the
+  distance. The lists of one submission have to be less than 1 ms apart.
+* The times have to name the submissions one after the other, none left out, and none more
+  often than it has lists. Do not record a `fence-completed` twice.
+* If they do not, or nothing was measured, each `fence-completed` finishes only one more list
+  for certain, in the order of submission. Memory that is reused before the rest is certain,
+  and dead memory that stays too long, are open cases. It is only clear if there is one
+  `fence-completed` for each submission, before the next `submitted` with this number.
+
 #### Command lists
 
 If your program can have several command lists open for one queue, give each a number and
@@ -127,37 +165,6 @@ name it with `list` in every record that has this field.
 
 * Numbers count for each queue separately and begin at 1. It is best to use a new one for
   each list that you record, also if the object in your program is the same.
-* If several lists go to the queue at once, write one `submitted` for each, in their order
-  and with the same `submission`. Then write either one `fence-completed` for all of them,
-  after the last one is finished and with `delay_ns` from the last `submitted`, or one for
-  each, in the order of submission, with `delay_ns` from its own `submitted`. If the time of
-  a single one runs from the first `submitted` instead, and the number is used for this
-  submission only, it still finishes all lists once work with another number is finished on
-  the queue. Until then, reuse of the memory of the later lists is an open case.
-  So if you write one for each list, do not leave any out: a single one that is left would
-  count as the end of all.
-* A single `fence-completed` finishes everything that was submitted with this number so far.
-  Dead memory of the later lists is an open case until work with another number is finished
-  on the same queue: maybe the `fence-completed` of these lists is missing, because the
-  recording ends there or lost records. If there are several, each finishes one list for
-  certain. Memory of a later list that is given away between them is an open case.
-* Completions of different numbers may be recorded in any order, for example newest first if
-  your program learns of several at once. Those with the same number have to stay in the
-  order of submission.
-* It is best to give each submission a new number. A number may be used again, also while
-  earlier work with it still runs. Then `delay_ns` tells which work a `fence-completed` is
-  about. It has to be the time from the `submitted` to the `t` of the `fence-completed`, not
-  the time on the GPU: if you learn of the end later, a shorter time can point to later work.
-  The submissions have to be at least 1 ms apart, and the time may be off by a quarter of the
-  distance.
-* Write 0 as `delay_ns` if you do not measure it. The times of a number count as measured if
-  at least one of them is 1 µs or more.
-* These times have to name the submissions one after the other, none left out, and none more
-  often than it has lists. If they do not, or nothing was measured, each `fence-completed`
-  finishes only one more list for certain, in the order of submission. Memory that is reused
-  before the rest is certain, and dead memory that stays too long, are open cases until work
-  with another number is finished on the queue. Do not record a `fence-completed` twice while
-  other work with the same number runs.
 * A list can be submitted again, with a new `submission`. It does the same work again, in
   the same slots. So these must still exist then. In between, the list does not keep them.
 * Write `discarded` when you reset a list, also after it was submitted. If you record a
@@ -220,6 +227,8 @@ each rule. This happens if
   newer slot, see above;
 * several lists have the same `submission` and more than one `fence-completed`, and memory of a
   later list is given away between them;
+* a number is used again while earlier work with it still runs, and the times do not tell which
+  work a `fence-completed` is about, see above;
 * several lists have the same `submission`, there is not one `fence-completed` for each, and
   dead memory stays too long after one that perhaps means its work;
 * a resource is used again after `resource-ended`, and the slot is chosen only later or when
@@ -249,14 +258,16 @@ each rule. This happens if
 So a program that never has two lists open and keeps its slots until the submission needs
 neither field. For all others they are worth it: in 200,000 careless programs of a test,
 55,241 of 66,371 recordings with both fields that broke rule 1 were named with certainty. With
-`list` alone, it was 28,557 of 59,316, with `slot-used` alone, 21,542 of 45,284, and with
+`list` alone, it was 28,556 of 59,316, with `slot-used` alone, 21,542 of 45,284, and with
 neither, 13,893 of 36,148. The others were open cases; with both fields because some of these
 programs name wrong slots or slots that they have lost, leave uses out, do not measure
 `delay_ns`, or write one `fence-completed` for each list of a submission. No correct program
 was blamed in any of the four.
 
-A use that the program left out for lack of memory looks like one without a `slot-used`,
-so it can remain an open case. A use of lost memory that nothing names is not noticed if the
+A use that the program left out for lack of memory looks like one without a `slot-used`, and
+none can be written for it. So it can remain an open case. And it can be **blamed** if no
+refusal is recorded right after it: write the `out-of-memory` between the use and its
+`submitted`, before the slot goes to somebody else. A use of lost memory that nothing names is not noticed if the
 resource has another slot or gets one later.
 
 Two resources on the same memory at the same time, such as temporary render targets that
