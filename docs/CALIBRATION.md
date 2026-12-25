@@ -25,6 +25,7 @@ mistake matters. `calibrate` asks for 80 % of 50 seeds.
 | `one-unpin-ends-all` | taking back one of two pins takes back both | `shared-queues` | none | 1 | 50 | 200 |
 | `write-ignores-reads` | a write waits for the last write, not for reads | `shared-queues` | none | 1 | 50 | 199 |
 | `waits-in-order` | one list in order of death, stops at the first that waits | `shared-queues` | none | 3 | 49 | 199 |
+| `discarded-upload-trusted` | an upload counts although it was thrown away | `streaming` | none | 2 | D50 | 185 |
 
 ¹ Added after the first version of the judge by an author who did not know it.
 
@@ -57,6 +58,8 @@ What the workloads contain because a mistake was missed without it:
   that other queues read; and one job of 4.5 to 6 s on one queue while the others go on.
 * `streaming` with three queues: work that is recorded and submitted 2.5 to 3.5 s later.
   Half of it is thrown away instead, and some is still open at the end.
+* `streaming`: 2 % of the batches of uploads are thrown away, and the resources used
+  anyway.
 
 **A thread switch in maintenance** hands over the next 24 to 128 inputs, but the next
 maintenance step ends it, so it covers about the rest of one frame. A switch used to
@@ -100,17 +103,18 @@ compared at every snapshot (every 2 s), and all decisions with their order.
 | Dead memory | 1 MiB (`--live-allow-mib`) | 1 MiB |
 
 If a figure never gets larger than its limit, the report says that the check means
-nothing for it.
+nothing for it. That is so for the dead memory of the cache in `attach-gpu-alloc`, which
+is never more than 0.4 MiB at a snapshot.
 
 64 runs, up to eight at a time, half of them with only two cores and three other busy
 programs:
 
 | Code | Runs | All decisions the same | Largest difference, heap | Dead memory | Most dead memory |
 |---|---|---|---|---|---|
-| region allocator, records under its lock | 16 | **16** | none | none | 1,068 MiB |
-| the same, recorded outside the lock | 8 | 2 | none | none | 1,068 MiB |
-| reference implementation | 24 | 2 | none | none | 190 MiB |
-| cache in `attach-gpu-alloc` | 16 | 2 | none | none | 44 MiB |
+| region allocator, records under its lock | 16 | **16** | none | none | 1,051 MiB |
+| the same, recorded outside the lock | 8 | 1 | none | none | 1,051 MiB |
+| reference implementation | 24 | 2 | none | none | 176 MiB |
+| cache in `attach-gpu-alloc` | 16 | 0 | none | none | 0.4 MiB |
 
 **Why the decisions.** Memory alone does not show that the order is lost: the second row
 would pass. If two threads come within microseconds, a recorder outside of the lock does
@@ -130,6 +134,12 @@ recorded and before the code looks at the fence. With a pause of 0.5 ms put in b
 replayed step sees fences that finished after its beginning, if nothing else was
 recorded before them.
 
+A fence can also finish between the looks at two queues. The replay then showed it to
+both looks, and about 1 of 340 runs on a busy computer failed, or 4 of 4 with a pause of
+0.5 ms after each look. In a run in real time, the fake GPU now stands still from the
+first look of a step to its end, unless the code waits for a fence. With the pause, 6 of
+6 runs then made the same decisions.
+
 CI runs this check for the reference implementation and both examples.
 
 ## What it found by itself
@@ -148,3 +158,9 @@ busy for five seconds, everything that died after that waited as well, also what
 queue had never used. A texture now waits only for the work that uses it. The region
 allocator in `examples/attach-regions` did the same with its regions, and its own rule
 found it in 2 of 2,800 runs.
+
+What it did **not** find: a reviewer read the cache and found that a pin could bring back
+the older of two textures with one name, and that the cache forgot whether the first
+upload of a texture had taken place if the texture was dead at that time or the
+submission failed. The generated workloads do not contain these cases. Tests with written
+recordings now do.
