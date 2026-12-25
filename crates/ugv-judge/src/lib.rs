@@ -209,6 +209,10 @@
 //!
 //! * Rule 2, and zeroing and writes that do not wait for a read in rule 1: the
 //!   recording does not say what waits for what.
+//! * Memory that is given away while it is still being zeroed. Nothing tells when such a
+//!   copy ends, or whether the new resource waits for it. Rule 3 does count the copy: a
+//!   slot may stay until something is finished that was submitted on the same queue after
+//!   it. Without such a completion, a slot that is never reclaimed is not noticed.
 //! * Heaps destroyed after the submission but before the fence, because freeing may come
 //!   before the fence.
 //! * Memory that is given away between two completions with the same `submission`. The
