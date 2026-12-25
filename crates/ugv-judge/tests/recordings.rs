@@ -592,6 +592,42 @@ fn rule_3_does_not_count_the_time_in_which_recorded_work_still_uses_the_resource
 }
 
 #[test]
+fn a_dead_slot_may_stay_while_it_is_zeroed() {
+    const ZEROED: &str = r#"{"type":"zeroing-issued","queue":0,"heap":0,"offset":0,"bytes":65536}"#;
+    let used = in_list(1, USED);
+    let named = in_list(1, IN_A);
+    let thrown_away = in_list(1, THROWN_AWAY);
+    let other = in_list(2, WORK);
+    let done = DONE.replace("5000,", "3900000000,");
+    let rule_3 = |start: &[&str], end: &[&str]| {
+        let work = [&used, &named, DEAD, &thrown_away];
+        found(Rule::ReclaimInTime, &[start, &work, end].concat())
+    };
+    let soon = at(3_903, FREE_A);
+    let (almost, too_late) = (at(5_901, FREE_A), at(5_902, FREE_A));
+    // The queue is busy after the copy. Free memory can be zeroed, too.
+    for start in [[A, ZEROED], [ZEROED, A]] {
+        assert_eq!(rule_3(&start, &[&other, &done, &soon]), Nothing);
+        assert_eq!(rule_3(&start, &[&other, &done, &too_late]), Broken(1));
+    }
+    // What was submitted before the copy says nothing about it.
+    let before = [A, &other, ZEROED];
+    assert_eq!(rule_3(&before, &[&done, &too_late]), Nothing);
+    let next = in_list(2, NEXT);
+    let next_done = DONE.replace("5000,", "3901000000,");
+    let next_done = next_done.replace(r#""submission":1"#, r#""submission":2"#);
+    let end = [&next, &done, &next_done, &almost].map(String::as_str);
+    assert_eq!(rule_3(&before, &end), Nothing);
+    let end = [&next, &done, &next_done, &too_late].map(String::as_str);
+    assert_eq!(rule_3(&before, &end), Broken(1));
+    // Zeroing on another queue, or of other memory.
+    let other_queue = ZEROED.replace(r#""queue":0"#, r#""queue":1"#);
+    assert_eq!(rule_3(&[A, &other_queue], &[&other, &done, &soon]), Nothing);
+    let elsewhere = ZEROED.replace(r#""offset":0"#, r#""offset":65536"#);
+    assert_eq!(rule_3(&[A, &elsewhere], &[&other, &done, &soon]), Broken(1));
+}
+
+#[test]
 fn without_uses_rule_3_is_skipped() {
     let end = at(9_000, r#"{"type":"maintenance"}"#);
     let head = LIFE.replace(r#""uses","#, "");

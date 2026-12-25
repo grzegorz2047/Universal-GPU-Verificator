@@ -75,7 +75,8 @@ struct Slot {
     creation: u64,
     bytes: u64,
     dead: Option<Death>,
-    /// Work that uses it, other than that of resources still placed in it.
+    /// Work that uses it, other than that of resources still placed in it. Only for
+    /// rule 3.
     uses: Points,
     /// In a recording: the same, but not certain.
     doubt: Option<Doubt>,
@@ -147,6 +148,9 @@ struct Heap {
     zeros: RangeMap<Work>,
     /// The last zeroing copy on each queue.
     zeroed: Points,
+    /// In a recording: for each range, the first submissions that certainly come after
+    /// its zeroing copies.
+    cleared: RangeMap<Points>,
     regions: BTreeMap<u64, Region>,
     trail: Trail,
 }
@@ -182,6 +186,8 @@ impl Heap {
 #[derive(Default)]
 struct Queue {
     trail: Trail,
+    /// The last submission.
+    submitted: u64,
     /// When fences reached which position.
     reached: Vec<(u64, Nanos)>,
 }
@@ -498,6 +504,7 @@ impl State {
                 ref after,
             } => {
                 self.uses.submitted(queue, self.index);
+                self.queues.entry(queue).or_default().submitted = point;
                 for access in accesses {
                     self.used(queue, point, *access, after, note);
                 }
@@ -1037,8 +1044,36 @@ impl State {
                 self.settle();
                 self.compare_figures(figures);
             }
-            // Zeroing and steps are not judged by their reports.
+            Outcome::ZeroingIssued {
+                queue,
+                heap,
+                offset,
+                bytes,
+            } if self.config.recorded => {
+                self.zeroing_recorded(queue, (heap, offset, end_of(offset, bytes)), note);
+            }
+            // Otherwise the backend has seen it. Steps are not judged by their reports.
             _ => {}
+        }
+    }
+
+    /// The recording does not tell when a zeroing copy ends. It is over for certain when
+    /// something is finished that was submitted on the same queue after it. Until then,
+    /// it can need the slots in this range.
+    fn zeroing_recorded(
+        &mut self,
+        queue: QueueId,
+        (heap, start, end): (HeapId, u64, u64),
+        note: &Arc<Event>,
+    ) {
+        let next = self.queues.entry(queue).or_default().submitted + 1;
+        let mut uses = Points::default();
+        uses.raise(queue, next);
+        let h = self.heaps.entry(heap).or_insert_with(Heap::implicit);
+        h.region(start, end).push(note);
+        h.cleared.join(start, end, &uses, Points::join);
+        for slot in h.slots.overlapping_mut(start, end) {
+            slot.uses.join(&uses);
         }
     }
 
@@ -1068,6 +1103,9 @@ impl State {
         let mut uses = Points::default();
         for (_, _, (queue, point)) in h.zeros.overlapping(start, end) {
             uses.raise(*queue, *point);
+        }
+        for (_, _, copies) in h.cleared.overlapping(start, end) {
+            uses.join(copies);
         }
         let inside = h.placed.overlapping(start, end).map(|(_, _, id)| *id);
         self.changed.placements.extend(inside);
