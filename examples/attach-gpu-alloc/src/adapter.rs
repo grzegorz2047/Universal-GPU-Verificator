@@ -22,6 +22,8 @@ struct State {
 /// What the cache expects its caller to remember about a texture.
 struct Known {
     desc: ResourceDesc,
+    /// How many textures there were before.
+    others: u64,
     /// How many views outside refer to it.
     pins: u32,
     /// The application does not want it any more.
@@ -41,7 +43,7 @@ impl State {
             if known.gone && known.pins == 0 {
                 self.cache.discard(id.0);
             } else if known.pins > 0 {
-                self.cache.keep(id.0);
+                self.cache.keep(id.0, known.others);
             }
         }
     }
@@ -68,11 +70,17 @@ impl Subject for Adapter {
     fn input(&self, input: &Input) {
         let mut state = self.lock();
         match *input {
-            // The cache cannot map pages, so it never hears of such resources.
-            Input::ResourceCreated { desc, .. } if desc.memory == Memory::PageMapped => {}
             Input::ResourceCreated { id, desc } => {
+                // An application can use a name again.
+                state.cache.discard(id.0);
+                state.known.remove(&id);
+                if desc.memory == Memory::PageMapped {
+                    // The cache cannot do that, so it never hears of such resources.
+                    return;
+                }
                 let known = Known {
                     desc,
+                    others: state.cache.created(),
                     pins: 0,
                     gone: false,
                 };

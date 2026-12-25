@@ -80,10 +80,18 @@ struct List {
     submitted: bool,
 }
 
+/// A resource. Applications can give its `id` to another one while this one is still here,
+/// which gets the next `turn`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct Name {
+    id: ResourceId,
+    turn: u32,
+}
+
 /// One use in a command list, which refers to the slot from then on.
 #[derive(Clone, Copy)]
 struct Use {
-    id: ResourceId,
+    id: Name,
     kind: AccessKind,
     placement: PlacementId,
 }
@@ -92,7 +100,7 @@ struct Use {
 /// once the resource has another ticket or is no longer dead.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Entry {
-    id: ResourceId,
+    id: Name,
     ticket: u64,
 }
 
@@ -130,6 +138,8 @@ struct Resource {
     desc: ResourceDesc,
     covered: bool,
     released: bool,
+    /// Another resource has its `id` now.
+    replaced: bool,
     pins: u32,
     /// Not in use by the application any more.
     dead: bool,
@@ -165,7 +175,7 @@ pub struct Books {
     alignment: u64,
     /// The size of a shared heap.
     heap_bytes: u64,
-    resources: BTreeMap<ResourceId, Resource>,
+    resources: BTreeMap<Name, Resource>,
     pools: Vec<Pool>,
     pub queues: Vec<Queue>,
     next_ticket: u64,
@@ -233,47 +243,76 @@ impl Books {
 
     // ---- What the application does ----
 
-    /// A resource exists. It gets memory when it is used. A name that is still in
-    /// the books stays what it is. Memory that is mapped page by page, or that comes
-    /// from an unknown pool, is none of our business.
+    /// The last resource with this `id`, also if it was replaced.
+    fn last(&self, id: ResourceId) -> Option<(Name, &Resource)> {
+        let [first, last] = [0, u32::MAX].map(|turn| Name { id, turn });
+        let mut all = self.resources.range(first..=last);
+        all.next_back().map(|(name, r)| (*name, r))
+    }
+
+    fn name(&self, id: ResourceId) -> Option<Name> {
+        let last = self.last(id).filter(|(_, r)| !r.replaced);
+        last.map(|(name, _)| name)
+    }
+
+    /// A resource exists. It gets memory when it is used. If its `id` is still in the
+    /// books, that resource is gone, and nothing brings it back. Memory that is mapped
+    /// page by page, or that comes from an unknown pool, is none of our business.
     pub fn create(&mut self, id: ResourceId, desc: ResourceDesc) {
+        let mut name = Name { id, turn: 0 };
+        if let Some((old, _)) = self.last(id) {
+            name.turn = old.turn + 1;
+            self.change(old, |r| {
+                r.replaced = true;
+                r.released = true;
+                r.pins = 0;
+            });
+        }
         if desc.memory == Memory::PageMapped || desc.pool.0 as usize >= self.pools.len() {
             return;
         }
-        self.resources.entry(id).or_insert(Resource {
+        let resource = Resource {
             desc,
             covered: false,
             released: false,
+            replaced: false,
             pins: 0,
             dead: false,
             slot: None,
             open: 0,
             candidate: None,
             parked: false,
-        });
+        };
+        self.resources.insert(name, resource);
     }
 
     pub fn cover(&mut self, id: ResourceId, covered: bool) {
-        self.change(id, |r| r.covered = covered);
+        self.change_newest(id, |r| r.covered = covered);
     }
 
     pub fn release(&mut self, id: ResourceId) {
-        self.change(id, |r| r.released = true);
+        self.change_newest(id, |r| r.released = true);
     }
 
     pub fn pin(&mut self, id: ResourceId) {
-        self.change(id, |r| r.pins = r.pins.saturating_add(1));
+        self.change_newest(id, |r| r.pins = r.pins.saturating_add(1));
     }
 
     pub fn unpin(&mut self, id: ResourceId) {
         let all = self.has(Bug::OneUnpinEndsAll);
-        self.change(id, |r| {
+        self.change_newest(id, |r| {
             r.pins = if all { 0 } else { r.pins.saturating_sub(1) };
         });
     }
 
+    fn change_newest(&mut self, id: ResourceId, change: impl FnOnce(&mut Resource)) {
+        if let Some(name) = self.name(id) {
+            self.change(name, change);
+        }
+    }
+
     /// Changes a resource and finds out whether that ends or revives it.
-    fn change(&mut self, id: ResourceId, change: impl FnOnce(&mut Resource)) {
+    fn change(&mut self, id: Name, change: impl FnOnce(&mut Resource)) {
         let keep_candidate = self.has(Bug::LostRevivedCandidate);
         let ignore_pins = self.has(Bug::PinsIgnored);
         let Some(r) = self.resources.get_mut(&id) else {
@@ -294,7 +333,7 @@ impl Books {
             (false, true) => {
                 let queued = r.candidate.is_some();
                 self.memory.dead_bytes += bytes;
-                self.report(Outcome::ResourceEnded { resource: id });
+                self.report(Outcome::ResourceEnded { resource: id.id });
                 if !queued {
                     self.add_candidate(id);
                 }
@@ -305,7 +344,7 @@ impl Books {
                 }
                 r.parked = false;
                 self.memory.dead_bytes -= bytes;
-                self.report(Outcome::ResourceRevived { resource: id });
+                self.report(Outcome::ResourceRevived { resource: id.id });
             }
             _ => {}
         }
@@ -322,6 +361,9 @@ impl Books {
         if queue >= self.queues.len() {
             return;
         }
+        let Some(id) = self.name(id) else {
+            return;
+        };
         self.change(id, |r| {
             r.covered = false;
             r.released = false;
@@ -358,7 +400,7 @@ impl Books {
                 id: heap, offset, ..
             } = slot.room;
             self.report(Outcome::SlotUsed {
-                resource: id,
+                resource: id.id,
                 queue: queue_id,
                 list: list_id,
                 heap,
@@ -389,7 +431,7 @@ impl Books {
 
     // ---- Memory ----
 
-    fn allocate(&mut self, id: ResourceId, desc: &ResourceDesc) -> Option<Slot> {
+    fn allocate(&mut self, id: Name, desc: &ResourceDesc) -> Option<Slot> {
         let (bytes, alignment) = self.slot_shape(desc)?;
         let room = self.find_room(desc, bytes, alignment)?;
         let pool = desc.pool;
@@ -398,7 +440,7 @@ impl Books {
             heap: room.id,
             offset: room.offset,
             bytes: desc.bytes.max(1),
-            token: id.0,
+            token: id.id.0,
         });
         self.memory.free_bytes -= bytes;
         let Ok(placement) = placed else {
@@ -408,7 +450,7 @@ impl Books {
             return None;
         };
         self.report(Outcome::SlotAllocated {
-            resource: id,
+            resource: id.id,
             heap: room.id,
             offset: room.offset,
             bytes,
@@ -486,7 +528,7 @@ impl Books {
     }
 
     /// Frees the slot of a resource. The GPU must be done with it.
-    fn free(&mut self, id: ResourceId) {
+    fn free(&mut self, id: Name) {
         let Some(r) = self.resources.get_mut(&id) else {
             return;
         };
@@ -509,7 +551,7 @@ impl Books {
             self.resources.remove(&id);
         }
         self.report(Outcome::SlotFreed {
-            resource: id,
+            resource: id.id,
             heap: room.id,
             offset: room.offset,
             bytes,
@@ -520,7 +562,7 @@ impl Books {
     // ---- Delayed release ----
 
     /// Queues a dead resource for release after the grace period.
-    fn add_candidate(&mut self, id: ResourceId) {
+    fn add_candidate(&mut self, id: Name) {
         let ticket = self.next_ticket;
         self.next_ticket += 1;
         let due = self
@@ -786,7 +828,7 @@ impl Books {
     }
 
     /// Overwrites old contents in the slot of a resource.
-    fn zero(&mut self, id: ResourceId, queue: usize) -> Result<(), BackendError> {
+    fn zero(&mut self, id: Name, queue: usize) -> Result<(), BackendError> {
         if self.has(Bug::ReuseWithoutZeroing) {
             return Ok(());
         }
@@ -821,7 +863,7 @@ impl Books {
     /// Reads wait for the last write, writes for every use.
     fn wait_for_others(
         &mut self,
-        id: ResourceId,
+        id: Name,
         kind: AccessKind,
         queue: usize,
     ) -> Result<(), BackendError> {
@@ -897,7 +939,7 @@ impl Books {
                 q.seen = q.signaled;
             }
         }
-        let ids: Vec<ResourceId> = self.resources.keys().copied().collect();
+        let ids: Vec<Name> = self.resources.keys().copied().collect();
         for id in ids {
             let slot = self.resources.get(&id).and_then(|r| r.slot.as_ref());
             let finished = |&(queue, value): &(usize, u64)| value <= self.queues[queue].seen;

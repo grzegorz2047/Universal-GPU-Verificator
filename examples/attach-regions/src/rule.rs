@@ -129,7 +129,10 @@ impl State {
                 region.slots += 1;
             }
             Outcome::SlotFreed { resource, heap, .. } => {
-                self.homes.remove(&resource);
+                // Another resource can have the name by now.
+                if self.homes.get(&resource) == Some(&heap) {
+                    self.homes.remove(&resource);
+                }
                 if let Some(region) = self.regions.get_mut(&heap) {
                     region.living.remove(&resource);
                     region.slots -= 1;

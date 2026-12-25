@@ -60,9 +60,14 @@ impl Subject for Adapter {
         let mut state = self.lock();
         self.inputs.record(input);
         match *input {
-            // There is no code for these.
-            Input::ResourceCreated { desc, .. } if desc.memory == Memory::PageMapped => {}
             Input::ResourceCreated { id, desc } => {
+                // An application can use a name again.
+                state.regions.forget(id);
+                state.known.remove(&id);
+                if desc.memory == Memory::PageMapped {
+                    // There is no code for these.
+                    return;
+                }
                 let known = Known {
                     desc,
                     pins: 0,

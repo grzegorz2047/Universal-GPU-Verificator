@@ -414,14 +414,19 @@ impl TextureCache {
         }
     }
 
+    /// How many textures there were so far.
+    pub fn created(&self) -> u64 {
+        self.created
+    }
+
     /// A view from outside refers to the texture. If it was discarded and still
-    /// exists, it comes back.
-    pub fn keep(&mut self, key: Key) {
+    /// exists, it comes back. The first `others` textures had the name for something else.
+    pub fn keep(&mut self, key: Key, others: u64) {
         if self.textures.contains_key(&key) {
             return;
         }
         // The newest one: there can be older textures with the same name.
-        let mut newest = self.all.iter_mut().rev();
+        let mut newest = self.all.range_mut(others + 1..).rev();
         if let Some((number, texture)) = newest.find(|(_, t)| t.key == key) {
             texture.dead = false;
             let bytes = texture.block.size();
