@@ -84,6 +84,9 @@ fn a_wrong_name_of_a_slot_is_told() {
         told.contains("WARNING: 1 record `slot-used` names a slot that does not fit"),
         "{told}"
     );
+    // Both can be wrong, the recording and the work.
+    assert!(told.contains("or in the wrong place"), "{told}");
+    assert!(told.contains("the mistake is in the work"), "{told}");
     assert!(
         told.contains("sequence 3, 0.000000 s: `slot-used` says"),
         "{told}"

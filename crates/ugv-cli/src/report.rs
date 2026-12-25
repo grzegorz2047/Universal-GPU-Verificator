@@ -223,8 +223,9 @@ impl VerdictReport {
         });
         let ignored = self.ignored_names.iter().map(|names| {
             let what = "a slot that does not fit what was recorded before. The judge ignores \
-                        this, and cases that depend on it are open. Mostly the record is wrong. \
-                        If it is right, the work uses memory that is not meant for it.";
+                        this, and cases that depend on it are open. Mostly the record is wrong \
+                        or in the wrong place. But if it is right that the work uses a slot of \
+                        another resource, the mistake is in the work.";
             (names, format!("{} {what}", some(names)))
         });
         for (names, warning) in lost.chain(ignored) {

@@ -223,7 +223,7 @@ each rule. This happens if
 * a `slot-used` names a slot that the resource has lost, see above;
 * a use is submitted for a resource that had lost all its slots when the use was recorded, no
   `slot-used` names one, and it gets none: maybe the use was left out, maybe the work uses
-  the old memory, which belongs to somebody else now;
+  the slot that the resource lost last, whose memory belongs to somebody else now;
 * there is no `slot-used`, the newest slot of the resource was reported dead before the use,
   and an older one was not;
 * there is no `slot-used`, memory is refused between the use and the `submitted`, and the slot
