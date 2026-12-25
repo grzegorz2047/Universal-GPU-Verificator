@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use ugv_core::{Event, Nanos};
-use ugv_trace::ResourceId;
+use ugv_trace::{Content, Contents, Recording, ResourceId};
 
 /// A rule that code under test must keep.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -58,6 +58,11 @@ impl Rule {
             Self::BoundedWork => "bounded-work",
             Self::Custom(name) => name,
         }
+    }
+
+    /// The built-in rule with this name.
+    pub fn from_name(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|rule| rule.name() == name)
     }
 }
 
@@ -126,62 +131,18 @@ impl Verdict {
     }
 }
 
-/// Which data the events of a run contain. A check whose data is missing is not
-/// made, and a rule without any check left is skipped.
-///
-/// A replay contains everything. A recording that is judged as it is may not.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Contents {
-    /// Every heap that is created or destroyed.
-    pub heaps: bool,
-    /// When resources die and come back.
-    pub lifetimes: bool,
-    /// When queues finish their work.
-    pub fences: bool,
-    /// Memory figures.
-    pub snapshots: bool,
-    /// A shutdown at the end, after which nothing may be left.
-    pub shutdown: bool,
-    /// Which queue waits for which, and what every read returned.
-    pub visibility: bool,
-}
-
-impl Contents {
-    /// Everything there is, as in a replay.
-    pub const ALL: Self = Self {
-        heaps: true,
-        lifetimes: true,
-        fences: true,
-        snapshots: true,
-        shutdown: true,
-        visibility: true,
-    };
-
-    /// Only allocations, frees and submissions.
-    pub const NONE: Self = Self {
-        heaps: false,
-        lifetimes: false,
-        fences: false,
-        snapshots: false,
-        shutdown: false,
-        visibility: false,
-    };
-}
-
-impl Default for Contents {
-    fn default() -> Self {
-        Self::ALL
-    }
-}
-
-/// Settings of a [`Judge`](crate::Judge).
+/// Settings of a [`Judge`](crate::Judge). The default is right for a replay.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct JudgeConfig {
     /// A dead resource must be reclaimed this long after it died, or after the
     /// GPU finished with it if that is later.
     pub reclaim_within_ns: Nanos,
-    /// What the events contain.
+    /// What the events contain. A check whose data is missing is not made, and a
+    /// rule without any check left is skipped.
     pub contents: Contents,
+    /// The events say for every read whether it returned the right contents, as
+    /// those of the fake GPU do. Without that, rule 2 is skipped.
+    pub knows_reads: bool,
     /// A resource or a heap may be destroyed while the GPU still uses it. Then
     /// only the reuse of its memory is judged. For recordings in which "freed"
     /// means "given up", with the wait for the GPU still to come.
@@ -196,10 +157,24 @@ impl Default for JudgeConfig {
     fn default() -> Self {
         Self {
             reclaim_within_ns: 2_000_000_000,
-            contents: Contents::ALL,
+            contents: Content::ALL.into(),
+            knows_reads: true,
             may_free_in_flight: false,
             off: BTreeSet::new(),
             list_at_most: 10,
+        }
+    }
+}
+
+impl JudgeConfig {
+    /// For a recording that is judged as it is, with
+    /// [`play_back`](ugv_core::play_back).
+    pub fn for_recording(recording: &Recording) -> Self {
+        Self {
+            contents: recording.contents(),
+            knows_reads: false,
+            may_free_in_flight: true,
+            ..Self::default()
         }
     }
 }
@@ -224,8 +199,17 @@ impl Findings {
         *times <= list_at_most as u64
     }
 
-    pub fn list(&mut self, violation: Violation) {
+    /// Lists a violation and returns its position.
+    pub fn list(&mut self, violation: Violation) -> usize {
         self.listed.push(violation);
+        self.listed.len() - 1
+    }
+
+    /// Adds the resource to a violation, now that it is known.
+    pub fn name(&mut self, position: usize, resource: Option<ResourceId>) {
+        if let Some(violation) = self.listed.get_mut(position) {
+            violation.resource = violation.resource.or(resource);
+        }
     }
 
     pub fn listed(&self) -> &[Violation] {

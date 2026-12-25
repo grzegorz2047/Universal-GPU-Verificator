@@ -5,11 +5,10 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 use ugv_core::{
     Access, AccessKind, BackendError, Harness, MemoryReport, Placement, PlacementId, Subject, Work,
 };
-use ugv_trace::{HeapId, Input, Outcome, QueueId, ResourceDesc, ResourceId, UseKind};
+use ugv_trace::{HeapId, Input, Outcome, PoolId, QueueId, ResourceDesc, ResourceId, UseKind};
 
 /// Dead resources are kept this long in case they come back.
 const GRACE: u64 = 100_000_000;
-const COPY: usize = 1;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Bug {
@@ -44,22 +43,23 @@ pub enum Bug {
 pub struct Design {
     /// Every resource gets its own heap.
     pub dedicated: bool,
-    /// Slots are rounded up to this.
+    /// Slots are rounded up to this many units.
     pub round: u64,
     /// Outcomes are reported before the operation instead of after it.
     pub report_first: bool,
     /// Memory is zeroed on the copy queue as soon as it is free.
     pub zero_when_freed: bool,
-    pub heap_bytes: u64,
+    /// How many heaps make up one of the usual size.
+    pub heaps_per_usual: u64,
     pub bug: Bug,
 }
 
 pub const PLAIN: Design = Design {
     dedicated: false,
-    round: 4096,
+    round: 1,
     report_first: false,
     zero_when_freed: false,
-    heap_bytes: 32 << 20,
+    heaps_per_usual: 1,
     bug: Bug::None,
 };
 
@@ -69,7 +69,7 @@ struct Place {
     bytes: u64,
     placement: PlacementId,
     /// The last work on each queue that uses it.
-    last: [u64; 2],
+    last: Vec<u64>,
     /// Holds contents of others.
     dirty: bool,
 }
@@ -96,6 +96,7 @@ struct Block {
 }
 
 struct Heap {
+    pool: PoolId,
     bytes: u64,
     free: BTreeMap<u64, Block>,
 }
@@ -105,7 +106,8 @@ struct Queue {
     count: u64,
     signaled: u64,
     done: u64,
-    waited: u64,
+    /// How far this queue waits for the others.
+    waited: Vec<u64>,
     pending: Vec<(ResourceId, AccessKind)>,
 }
 
@@ -113,9 +115,9 @@ struct Queue {
 struct State {
     resources: BTreeMap<ResourceId, Resource>,
     heaps: BTreeMap<HeapId, Heap>,
-    queues: [Queue; 2],
+    queues: Vec<Queue>,
     grace: VecDeque<(u64, ResourceId, u64)>,
-    waiting: [BTreeSet<(u64, ResourceId, u64)>; 2],
+    waiting: Vec<BTreeSet<(u64, ResourceId, u64)>>,
     empty: Vec<HeapId>,
     memory: MemoryReport,
     dead: u64,
@@ -146,15 +148,27 @@ fn queue(index: usize) -> QueueId {
 
 impl Sample {
     pub fn new(harness: Harness, design: Design) -> Self {
+        let queues = harness.queues as usize;
+        let mut state = State::default();
+        state.queues.resize_with(queues, || Queue {
+            waited: vec![0; queues],
+            ..Queue::default()
+        });
+        state.waiting.resize_with(queues, BTreeSet::new);
         Self {
             harness,
             design,
-            state: Mutex::default(),
+            state: Mutex::new(state),
         }
     }
 
     fn lock(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The queue that zeroes free memory.
+    fn copy(&self) -> usize {
+        1.min(self.harness.queues as usize - 1)
     }
 
     fn has(&self, bug: Bug) -> bool {
@@ -179,10 +193,9 @@ impl Sample {
         }
     }
 
-    /// Lets later work on `q` start after the work up to `value` on the other queue.
-    fn sync(&self, s: &mut State, q: usize, value: u64) {
-        let other = 1 - q;
-        if value <= s.queues[other].done || value <= s.queues[q].waited {
+    /// Lets later work on `q` start after the work up to `value` on `other`.
+    fn sync(&self, s: &mut State, q: usize, other: usize, value: u64) {
+        if other == q || value <= s.queues[other].done || value <= s.queues[q].waited[other] {
             return;
         }
         if self.has(Bug::NeverWaits) {
@@ -194,7 +207,7 @@ impl Sample {
         let backend = &self.harness.backend;
         let waited = again(|| backend.queue_wait(queue(q), queue(other), value));
         assert_eq!(waited, Ok(()));
-        s.queues[q].waited = value;
+        s.queues[q].waited[other] = value;
     }
 
     fn zero(&self, s: &mut State, q: usize, heap: HeapId, offset: u64, bytes: u64) -> u64 {
@@ -205,18 +218,18 @@ impl Sample {
         s.queues[q].count
     }
 
-    fn create_heap(&self, s: &mut State, bytes: u64) -> Option<HeapId> {
-        let heap = again(|| self.harness.backend.create_heap(bytes)).ok()?;
+    fn create_heap(&self, s: &mut State, pool: PoolId, bytes: u64) -> Option<HeapId> {
+        let heap = again(|| self.harness.backend.create_heap(pool, bytes)).ok()?;
         self.harness
             .outcomes
-            .report(Outcome::HeapCreated { heap, bytes });
+            .report(Outcome::HeapCreated { heap, pool, bytes });
         let block = Block {
             bytes,
             dirty: false,
             zeroed: 0,
         };
         let free = BTreeMap::from([(0, block)]);
-        s.heaps.insert(heap, Heap { bytes, free });
+        s.heaps.insert(heap, Heap { pool, bytes, free });
         s.memory.heap_bytes += bytes;
         s.memory.free_bytes += bytes;
         Some(heap)
@@ -235,8 +248,15 @@ impl Sample {
     }
 
     /// Takes a block out of the free memory.
-    fn take(&self, s: &mut State, bytes: u64, align: u64) -> Option<(HeapId, u64, Block)> {
-        let found = s.heaps.iter().find_map(|(id, heap)| {
+    fn take(
+        &self,
+        s: &mut State,
+        pool: PoolId,
+        bytes: u64,
+        align: u64,
+    ) -> Option<(HeapId, u64, Block)> {
+        let mut heaps = s.heaps.iter().filter(|(_, h)| h.pool == pool);
+        let found = heaps.find_map(|(id, heap)| {
             heap.free.iter().find_map(|(start, block)| {
                 let offset = start.next_multiple_of(align);
                 (offset + bytes <= start + block.bytes).then_some((*id, *start, offset))
@@ -248,9 +268,9 @@ impl Sample {
                 let size = if self.design.dedicated {
                     bytes
                 } else {
-                    self.design.heap_bytes.max(bytes)
+                    (self.harness.settings.heap_bytes / self.design.heaps_per_usual).max(bytes)
                 };
-                (self.create_heap(s, size)?, 0, 0)
+                (self.create_heap(s, pool, size)?, 0, 0)
             }
         };
         let heap = s.heaps.get_mut(&id)?;
@@ -271,7 +291,7 @@ impl Sample {
     fn put_back(&self, s: &mut State, id: HeapId, mut start: u64, mut block: Block) {
         s.memory.free_bytes += block.bytes;
         if self.has(Bug::FreesTooMuch) {
-            block.bytes += 4096;
+            block.bytes += self.harness.settings.unit_bytes;
         }
         let Some(heap) = s.heaps.get_mut(&id) else {
             return;
@@ -304,9 +324,10 @@ impl Sample {
         let Some(desc) = resource.desc else {
             return false;
         };
-        let align = desc.alignment.max(self.design.round);
-        let bytes = desc.bytes.next_multiple_of(self.design.round);
-        let Some((heap, offset, block)) = self.take(s, bytes, align) else {
+        let round = self.design.round * self.harness.settings.unit_bytes;
+        let align = desc.alignment.max(round);
+        let bytes = desc.bytes.next_multiple_of(round);
+        let Some((heap, offset, block)) = self.take(s, desc.pool, bytes, align) else {
             return false;
         };
         let wanted = Placement {
@@ -326,11 +347,14 @@ impl Sample {
         if self.design.report_first {
             report(&());
         }
-        let placement = again(|| self.harness.backend.place(&wanted)).expect("place");
+        let Ok(placement) = again(|| self.harness.backend.place(&wanted)) else {
+            return false;
+        };
         if !self.design.report_first {
             report(&());
         }
-        let zeroed = if self.has(Bug::ForgetsZeroing) {
+        let mut last = vec![0; s.queues.len()];
+        last[self.copy()] = if self.has(Bug::ForgetsZeroing) {
             0
         } else {
             block.zeroed
@@ -341,7 +365,7 @@ impl Sample {
                 offset,
                 bytes,
                 placement,
-                last: [0, zeroed],
+                last,
                 dirty: block.dirty,
             });
         }
@@ -384,10 +408,10 @@ impl Sample {
         let mut block = Block {
             bytes: place.bytes,
             dirty: true,
-            zeroed: place.last[COPY],
+            zeroed: place.last[self.copy()],
         };
         if self.design.zero_when_freed && !self.design.dedicated {
-            block.zeroed = self.zero(s, COPY, place.heap, place.offset, place.bytes);
+            block.zeroed = self.zero(s, self.copy(), place.heap, place.offset, place.bytes);
             block.dirty = false;
         }
         self.put_back(s, place.heap, place.offset, block);
@@ -414,8 +438,10 @@ impl Sample {
             };
             let placement = place.placement;
             let (heap, offset, bytes) = (place.heap, place.offset, place.bytes);
-            let (other, dirty) = (place.last[1 - q], place.dirty);
-            self.sync(s, q, other);
+            let (before, dirty) = (place.last.clone(), place.dirty);
+            for (other, value) in before.into_iter().enumerate() {
+                self.sync(s, q, other, value);
+            }
             let zeroes = dirty && matches!(kind, AccessKind::Read | AccessKind::WritePart);
             let clean = zeroes || !dirty || *kind == AccessKind::WriteAll;
             let mut last = s.queues[q].count;
@@ -500,9 +526,13 @@ impl Sample {
             s.grace.push_back((until, id, death));
             return;
         }
-        let last = resource.place.as_ref().map_or([0; 2], |p| p.last);
+        let last = resource
+            .place
+            .as_ref()
+            .map_or(Vec::new(), |p| p.last.clone());
         for (q, &last) in last.iter().enumerate() {
-            let ignored = self.has(Bug::TrustsLuck) || q == COPY && self.has(Bug::ForgetsCopyQueue);
+            let ignored =
+                self.has(Bug::TrustsLuck) || q == self.copy() && self.has(Bug::ForgetsCopyQueue);
             if last > s.queues[q].done && !ignored {
                 s.waiting[q].insert((last, id, death));
                 return;
@@ -568,7 +598,7 @@ impl Subject for Sample {
         {
             examined += s.dead / part;
         }
-        for q in 0..2 {
+        for q in 0..s.queues.len() {
             self.signal(s, q);
             if let Ok(value) = self.harness.backend.completed(queue(q)) {
                 s.queues[q].done = value;
@@ -581,7 +611,7 @@ impl Subject for Sample {
                 self.reclaim(s, id, death);
             }
         }
-        for q in 0..2 {
+        for q in 0..s.queues.len() {
             let done = s.queues[q].done;
             while s.waiting[q].first().is_some_and(|(v, _, _)| *v <= done) {
                 examined += 1;
@@ -599,7 +629,7 @@ impl Subject for Sample {
             let Some(block) = block else {
                 continue;
             };
-            if block.zeroed <= s.queues[COPY].done || self.has(Bug::DropsHeapEarly) {
+            if block.zeroed <= s.queues[self.copy()].done || self.has(Bug::DropsHeapEarly) {
                 self.destroy_heap(s, id);
             } else {
                 s.empty.push(id);
@@ -636,7 +666,7 @@ impl Subject for Sample {
 
 impl Sample {
     fn wait_idle(&self, s: &mut State) {
-        for q in 0..2 {
+        for q in 0..s.queues.len() {
             let count = s.queues[q].count;
             while s.queues[q].signaled < count {
                 self.signal(s, q);

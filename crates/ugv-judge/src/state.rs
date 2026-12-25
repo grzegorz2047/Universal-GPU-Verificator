@@ -8,10 +8,10 @@ use crate::{JudgeConfig, Rule, Status, Verdict, Violation};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use ugv_core::{
-    Access, AccessKind, BackendError, BackendOp, Event, Nanos, Observed, PlacementId, QueuePoints,
-    Stage, StaleCause,
+    Access, AccessKind, BackendError, BackendOp, Event, Nanos, Observed, PlacementId, Stage,
+    StaleCause,
 };
-use ugv_trace::{HeapId, Outcome, QueueId, ResourceId, Snapshot};
+use ugv_trace::{Content, HeapId, Outcome, QueueId, ResourceId, Snapshot};
 
 /// A position on a queue.
 type Work = (QueueId, u64);
@@ -141,6 +141,9 @@ struct Changed {
     placements: BTreeSet<PlacementId>,
     /// Slots that were freed: heap, range and number.
     freed: Vec<(HeapId, u64, u64, u64)>,
+    /// Violations without a known resource: position in the list and memory. The
+    /// slot may still be reported in the same call.
+    unnamed: Vec<(usize, HeapId, u64, u64)>,
     /// Memory for which an overlap has been reported.
     overlaps: Vec<(HeapId, u64, u64)>,
 }
@@ -156,6 +159,7 @@ pub(crate) struct State {
     now: Nanos,
     in_calls: Nanos,
     called_at: Nanos,
+    returned_at: Nanos,
     /// Number of open calls.
     depth: u32,
     latest: Trail,
@@ -194,8 +198,8 @@ fn ms(ns: Nanos) -> String {
 
 /// True if work at `point` of `other` is certain to be over before work on
 /// `queue` that has `after` before it.
-fn ordered(known: &Points, queue: QueueId, after: &QueuePoints, (other, point): Work) -> bool {
-    other == queue || points::at(&after[..], other) >= point || known.get(other) >= point
+fn ordered(known: &Points, queue: QueueId, after: &[u64], (other, point): Work) -> bool {
+    other == queue || points::at(after, other) >= point || known.get(other) >= point
 }
 
 impl State {
@@ -225,8 +229,9 @@ impl State {
                 self.depth -= 1;
                 if self.depth == 0 {
                     self.in_calls += self.at.saturating_sub(self.called_at);
+                    self.returned_at = self.at;
                     self.settle();
-                    if *stage == Stage::Finish && self.config.contents.shutdown {
+                    if *stage == Stage::Finish && self.has(Content::Shutdown) {
                         self.check_nothing_left();
                     }
                 }
@@ -246,21 +251,8 @@ impl State {
     }
 
     pub fn verdict(&self) -> Verdict {
-        let has = &self.config.contents;
-        let no_fences = "the recording does not say when queues finish";
         let status = |rule| {
-            let missing = match rule {
-                _ if self.config.off.contains(&rule) => Some("switched off"),
-                Rule::ReuseAfterFence if !has.fences => Some(no_fences),
-                Rule::CleanBeforeRead if !has.visibility => {
-                    Some("the recording does not say which queue waits for which")
-                }
-                Rule::ReclaimInTime if !has.lifetimes => {
-                    Some("the recording does not say when resources die")
-                }
-                Rule::ReclaimInTime if !has.fences => Some(no_fences),
-                _ => None,
-            };
+            let missing = self.missing(rule);
             if let Some(why) = missing {
                 return (rule, Status::Skipped { why });
             }
@@ -281,16 +273,35 @@ impl State {
         }
     }
 
-    /// True if `rule` is wanted and the events contain what it needs.
-    fn applies(&self, rule: Rule) -> bool {
-        let has = &self.config.contents;
-        let possible = match rule {
-            Rule::ReuseAfterFence => has.fences,
-            Rule::CleanBeforeRead => has.visibility,
-            Rule::ReclaimInTime => has.fences && has.lifetimes,
-            _ => true,
+    fn has(&self, content: Content) -> bool {
+        self.config.contents.contains(&content)
+    }
+
+    /// Why `rule` cannot be applied to this run, whatever happens in it.
+    fn missing(&self, rule: Rule) -> Option<&'static str> {
+        if self.config.off.contains(&rule) {
+            return Some("switched off");
+        }
+        let needs = |list: &[Content]| {
+            let missing = list.iter().find(|c| !self.has(**c))?;
+            Some(match missing {
+                Content::Allocations => "the recording contains no `allocations`",
+                Content::Submissions => "the recording contains no `submissions`",
+                Content::Fences => "the recording contains no `fences`",
+                Content::Lifetimes => "the recording contains no `lifetimes`",
+                _ => "the recording does not contain what the rule needs",
+            })
         };
-        possible && !self.config.off.contains(&rule)
+        use Content::{Allocations, Fences, Lifetimes, Submissions};
+        match rule {
+            Rule::ReuseAfterFence => needs(&[Allocations, Submissions, Fences]),
+            Rule::CleanBeforeRead if !self.config.knows_reads => {
+                Some("a recording does not say which queue waits for which; replay it")
+            }
+            Rule::ReclaimInTime => needs(&[Allocations, Lifetimes, Submissions, Fences]),
+            Rule::BooksBalance if !self.has(Content::Heaps) => needs(&[Allocations]),
+            _ => None,
+        }
     }
 
     /// Reports a violation. `queues` are those involved.
@@ -302,20 +313,20 @@ impl State {
         resource: Option<ResourceId>,
         message: impl FnOnce() -> String,
     ) {
-        if !self.applies(rule) || !self.findings.count(rule, self.config.list_at_most) {
+        if self.missing(rule).is_some() || !self.findings.count(rule, self.config.list_at_most) {
             return;
         }
         let side = queues.iter().filter_map(|(q, _)| self.queues.get(q));
         let side = side.map(|q| &q.trail);
-        let recent = match about {
+        let recent = match &about {
             About::Everything => trail::join([&self.latest], side),
-            About::Heap(heap) => trail::join(self.heaps.get(&heap).map(|h| &h.trail), side),
+            About::Heap(heap) => trail::join(self.heaps.get(heap).map(|h| &h.trail), side),
             About::Range(heap, start, end) => {
-                let heap = self.heaps.get(&heap).into_iter();
-                trail::join(heap.flat_map(|h| h.trails(start, end)), side)
+                let heap = self.heaps.get(heap).into_iter();
+                trail::join(heap.flat_map(|h| h.trails(*start, *end)), side)
             }
         };
-        self.findings.list(Violation {
+        let position = self.findings.list(Violation {
             rule,
             seq: self.seq,
             at_ns: self.at,
@@ -323,6 +334,9 @@ impl State {
             message: message(),
             recent,
         });
+        if let (None, About::Range(heap, start, end)) = (resource, about) {
+            self.changed.unnamed.push((position, heap, start, end));
+        }
     }
 
     fn check(&mut self, rule: Rule) {
@@ -331,7 +345,7 @@ impl State {
 
     fn op(&mut self, op: &BackendOp, note: &Arc<Event>) {
         match *op {
-            BackendOp::HeapCreated { heap, bytes } => {
+            BackendOp::HeapCreated { heap, bytes, .. } => {
                 let h = self.heaps.entry(heap).or_default();
                 h.implicit = false;
                 h.real = Some(bytes);
@@ -378,11 +392,20 @@ impl State {
             BackendOp::Signaled { queue, .. } | BackendOp::QueueWaited { queue, .. } => {
                 self.queues.entry(queue).or_default().trail.push(note);
             }
-            BackendOp::FenceReached { queue, point, .. } => {
+            BackendOp::FenceReached {
+                queue,
+                point,
+                at_ns,
+                ..
+            } => {
+                // Told late, but still counted from when it happened.
+                let since = at_ns.max(self.returned_at).saturating_sub(self.in_calls);
+                let since = since.min(self.now);
                 let q = self.queues.entry(queue).or_default();
                 q.trail.push(note);
                 if q.reached.last().is_none_or(|(last, _)| *last < point) {
-                    q.reached.push((point, self.now));
+                    let last = q.reached.last().map_or(0, |(_, at)| *at);
+                    q.reached.push((point, since.max(last)));
                 }
             }
             BackendOp::FenceObserved {
@@ -393,10 +416,13 @@ impl State {
                 self.queues.entry(queue).or_default().trail.push(note);
                 self.known.join_all(finished);
             }
-            BackendOp::Failed { call, error, .. } => {
-                if matches!(error, BackendError::Invalid(_) | BackendError::NotSignaled) {
+            BackendOp::Failed {
+                call, error, why, ..
+            } => {
+                if matches!(error, BackendError::Invalid | BackendError::NotSignaled) {
                     self.broken(Rule::BooksBalance, About::Everything, &[], None, || {
-                        format!("the call {call:?} was refused: {error}")
+                        let colon = if why.is_empty() { "" } else { ": " };
+                        format!("the call {call:?} was refused, {error}{colon}{why}")
                     });
                 }
             }
@@ -472,6 +498,12 @@ impl State {
             });
         }
         let running = running.beyond(&self.known);
+        let assumed = if self.has(Content::Uses) {
+            ""
+        } else {
+            " (the recording does not say what work uses, so all memory allocated at that time is \
+             assumed)"
+        };
         if !running.is_empty() {
             self.broken(
                 Rule::ReuseAfterFence,
@@ -481,7 +513,7 @@ impl State {
                 || {
                     format!(
                         "{id} was placed at {start:#x}..{end:#x} of {heap}, but the code cannot know \
-                     that the work at {}, which uses this memory, is finished",
+                     that the work at {}, which uses this memory, is finished{assumed}",
                         list(&running)
                     )
                 },
@@ -555,7 +587,7 @@ impl State {
         queue: QueueId,
         point: u64,
         access: Access,
-        after: &QueuePoints,
+        after: &[u64],
         note: &Arc<Event>,
     ) {
         let id = access.placement;
@@ -613,7 +645,7 @@ impl State {
         queue: QueueId,
         point: u64,
         (heap, start, end): (HeapId, u64, u64),
-        after: &QueuePoints,
+        after: &[u64],
         note: &Arc<Event>,
     ) {
         let h = self.heaps.entry(heap).or_insert_with(Heap::implicit);
@@ -711,7 +743,7 @@ impl State {
 
     fn outcome(&mut self, outcome: &Outcome, note: &Arc<Event>) {
         match *outcome {
-            Outcome::HeapCreated { heap, bytes } => {
+            Outcome::HeapCreated { heap, bytes, .. } => {
                 let h = self.heaps.entry(heap).or_default();
                 h.implicit = false;
                 h.reported = Some(bytes);
@@ -720,7 +752,7 @@ impl State {
             }
             Outcome::HeapDestroyed { heap, bytes } => {
                 let Some(h) = self.heaps.get_mut(&heap) else {
-                    if self.config.contents.heaps && !self.forgiven_heaps.remove(&heap) {
+                    if self.has(Content::Heaps) && !self.forgiven_heaps.remove(&heap) {
                         let about = About::Everything;
                         self.broken(Rule::BooksBalance, about, &[], None, || {
                             format!("{heap} was reported destroyed, but does not exist")
@@ -758,7 +790,7 @@ impl State {
             }
             Outcome::ZeroingIssued { .. } | Outcome::StepDone { .. } => {}
             Outcome::Snapshot(ref figures) => {
-                if self.depth == 0 && self.config.contents.snapshots {
+                if self.depth == 0 && self.has(Content::Snapshots) {
                     self.settle();
                     self.compare_figures(figures);
                 }
@@ -784,7 +816,9 @@ impl State {
         note: &Arc<Event>,
     ) {
         let end = end_of(start, bytes);
-        let missing = !self.heaps.contains_key(&heap);
+        let missing = self.has(Content::Heaps)
+            && self.heaps.get(&heap).is_none_or(|h| h.implicit)
+            && self.forgiven_heaps.insert(heap);
         let h = self.heaps.entry(heap).or_insert_with(Heap::implicit);
         h.region(start, end).push(note);
         let mut uses = Points::default();
@@ -826,7 +860,7 @@ impl State {
             return;
         }
         let about = About::Range(heap, start, end);
-        if missing && self.config.contents.heaps {
+        if missing {
             self.broken(Rule::BooksBalance, about, &[], Some(resource), || {
                 format!("{resource} got a slot in {heap}, which does not exist")
             });
@@ -920,7 +954,7 @@ impl State {
 
     fn ended(&mut self, resource: ResourceId, note: &Arc<Event>) {
         self.reports_deaths = true;
-        let timed = self.applies(Rule::ReclaimInTime);
+        let timed = self.missing(Rule::ReclaimInTime).is_none();
         self.each_slot(resource, note, |state, slot, heap, start| {
             if slot.dead.is_some() {
                 return;
@@ -1006,6 +1040,11 @@ impl State {
     /// open, because the order of the two within a call is not fixed.
     fn settle(&mut self) {
         let changed = std::mem::take(&mut self.changed);
+        for (position, heap, start, end) in changed.unnamed {
+            let heap = self.heaps.get(&heap);
+            let resource = heap.and_then(|h| h.resource_at(start, end));
+            self.findings.name(position, resource);
+        }
         for id in &changed.placements {
             self.settle_placement(*id);
         }
@@ -1081,6 +1120,7 @@ impl State {
     }
 
     fn settle_heap(&mut self, heap: HeapId) {
+        let compared = self.reports_heaps && self.has(Content::Heaps);
         let Some(h) = self.heaps.get_mut(&heap) else {
             return;
         };
@@ -1091,7 +1131,7 @@ impl State {
         let gone = real.is_none();
         let slots = h.slots.len();
         let first = h.slots.iter().next().map(|(_, _, slot)| slot.resource);
-        if self.reports_heaps && self.config.contents.heaps {
+        if compared {
             h.reported = real;
             if real == reported {
                 self.check(Rule::BooksBalance);
@@ -1132,7 +1172,6 @@ impl State {
     }
 
     fn compare_figures(&mut self, figures: &Snapshot) {
-        let has = self.config.contents;
         let said = [figures.heap_bytes, figures.dead_bytes, figures.free_bytes];
         self.reports_figures |= said != [0; 3];
         if !self.reports_figures {
@@ -1150,8 +1189,8 @@ impl State {
                 }
             }
         }
-        let heaps = has.heaps;
-        let deaths = self.reports_slots && self.reports_deaths && has.lifetimes;
+        let heaps = self.has(Content::Heaps);
+        let deaths = self.reports_slots && self.reports_deaths && self.has(Content::Lifetimes);
         let books = [
             ("heap", heaps, heap_bytes),
             ("dead", deaths, dead_bytes),
@@ -1183,7 +1222,7 @@ impl State {
     /// After shutdown, everything has to be gone.
     fn check_nothing_left(&mut self) {
         let heaps = self.heaps.values().filter(|h| h.real.is_some()).count();
-        let placements = self.placements.len();
+        let placements: usize = self.heaps.values().map(|h| h.placed.len()).sum();
         let mut slots = self.heaps.iter().flat_map(|(id, h)| {
             let slots = h.slots.iter();
             slots.map(|(start, end, slot)| (slot.resource, About::Range(*id, start, end)))

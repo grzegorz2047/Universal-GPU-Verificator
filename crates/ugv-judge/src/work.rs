@@ -56,7 +56,7 @@ pub struct WorkSample {
 #[derive(Default)]
 struct Meter {
     waiting: u64,
-    /// Uses by work on the direct queue, until the resources are held.
+    /// Uses by work on the main queue, until the resources are held.
     uses: u64,
     /// Position of the work that holds the resources.
     held_by: Option<u64>,
@@ -114,7 +114,7 @@ impl Meter {
         match op {
             // The work may arrive in several pieces.
             BackendOp::Submitted {
-                queue: synth::DIRECT,
+                queue: synth::MAIN,
                 point,
                 accesses,
                 ..
@@ -125,7 +125,7 @@ impl Meter {
                 }
             }
             BackendOp::FenceReached {
-                queue: synth::DIRECT,
+                queue: synth::MAIN,
                 point,
                 ..
             } if self.held_by.is_some_and(|p| *point >= p) => self.over = true,
@@ -212,15 +212,10 @@ fn grows(samples: &[WorkSample], tolerated: u64) -> bool {
     true
 }
 
-/// Applies rule 5 to one sample for every number in [`WAITING`], with default
-/// settings.
-pub fn judge_work(samples: &[WorkSample]) -> Verdict {
-    judge_work_with(samples, &WorkConfig::default())
-}
-
 /// Applies rule 5 to samples from runs with different numbers of waiting
-/// resources: at least 3, from the smallest to 8 times as many.
-pub fn judge_work_with(samples: &[WorkSample], config: &WorkConfig) -> Verdict {
+/// resources, usually one for every number in [`WAITING`]. There have to be at
+/// least 3, the largest at least 8 times the smallest.
+pub fn judge_work(samples: &[WorkSample], config: &WorkConfig) -> Verdict {
     let mut samples = samples.to_vec();
     samples.sort_by_key(|s| (s.waiting, s.sustained));
     samples.dedup_by_key(|s| s.waiting);
