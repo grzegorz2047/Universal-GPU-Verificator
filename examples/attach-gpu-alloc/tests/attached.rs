@@ -122,3 +122,29 @@ fn an_upload_that_was_thrown_away_leaves_no_old_contents() {
         );
     }
 }
+
+/// One queue is busy for five seconds. What only the other one has used is given back
+/// in the meantime, although it died later.
+#[test]
+fn a_long_job_holds_back_only_what_it_uses() {
+    let text = r#"{"ugv": 1, "contains": ["resources", "uses", "submissions", "fences"]}
+{"t": 0, "type": "resource-created", "id": 1, "desc": {"bytes": 50331648}}
+{"t": 0, "type": "resource-created", "id": 2, "desc": {"bytes": 50331648}}
+{"t": 0, "type": "first-use", "id": 2, "queue": 0, "kind": "view"}
+{"t": 0, "type": "submitted", "queue": 0, "submission": 2}
+{"t": 1000000, "type": "fence-completed", "queue": 0, "submission": 2, "delay_ns": 1000000}
+{"t": 2000000, "type": "first-use", "id": 1, "queue": 1, "kind": "view"}
+{"t": 2000000, "type": "submitted", "queue": 1, "submission": 1}
+{"t": 3000000, "type": "released", "id": 1}
+{"t": 40000000, "type": "released", "id": 2}
+{"t": 5002000000, "type": "fence-completed", "queue": 1, "submission": 1, "delay_ns": 5000000000}
+"#;
+    let recording = Recording::read(text.as_bytes()).unwrap();
+    let rules = RuleSettings::default();
+    for config in CacheTarget.configs() {
+        let checker = Checker::new(&CacheTarget, &config, None, &rules).unwrap();
+        let judged = checker.replay(&recording.inputs, &ReplayConfig::default());
+        judged.summary.unwrap();
+        assert_eq!(judged.verdict.violations, [], "{config}");
+    }
+}

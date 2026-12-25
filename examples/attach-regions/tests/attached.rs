@@ -48,6 +48,31 @@ fn the_allocator_keeps_the_rules() {
     }
 }
 
+/// Work that is recorded but not submitted keeps a region, and the rule accepts that
+/// until the work is thrown away.
+#[test]
+fn recorded_work_keeps_its_region() {
+    let text = r#"{"ugv": 1, "contains": ["resources", "uses", "submissions", "fences"]}
+{"t": 0, "type": "resource-created", "id": 1, "desc": {"bytes": 65536}}
+{"t": 0, "type": "first-use", "id": 1, "queue": 0, "kind": "view"}
+{"t": 1000000, "type": "released", "id": 1}
+{"t": 3000000000, "type": "discarded", "queue": 0}
+{"t": 5000000000, "type": "submitted", "queue": 0, "submission": 1}
+{"t": 5005000000, "type": "fence-completed", "queue": 0, "submission": 1, "delay_ns": 5000000}
+"#;
+    let recording = Recording::read(text.as_bytes()).unwrap();
+    let rules = RuleSettings::parse(RULES).unwrap();
+    for config in RegionTarget.configs() {
+        let checker = Checker::new(&RegionTarget, &config, None, &rules).unwrap();
+        let judged = checker.replay(&recording.inputs, &ReplayConfig::default());
+        judged.summary.unwrap();
+        assert_eq!(judged.verdict.violations, [], "{config}");
+        let recycled = judged.verdict.rules.last().unwrap();
+        let once = matches!(recycled, (Rule::Custom(_), Status::Passed { checks: 1 }));
+        assert!(once, "{recycled:?}");
+    }
+}
+
 /// Why `rules.json` is needed: the design keeps dead resources for long.
 #[test]
 fn the_default_rules_do_not_fit_this_design() {
@@ -125,4 +150,30 @@ fn a_replay_repeats_every_decision_of_a_live_run() {
     run.recording.inputs = InputTrace::new(inputs.settings().clone(), records, 0);
     let compared = run.compare(&checker, 0).unwrap();
     assert_eq!(compared.fine(), Some(false), "{compared:?}");
+}
+
+/// One queue is busy for five seconds. What only the other one has used is given back
+/// in the meantime, although it died later.
+#[test]
+fn a_long_job_holds_back_only_what_it_uses() {
+    let text = r#"{"ugv": 1, "contains": ["resources", "uses", "submissions", "fences"]}
+{"t": 0, "type": "resource-created", "id": 1, "desc": {"bytes": 50331648}}
+{"t": 0, "type": "resource-created", "id": 2, "desc": {"bytes": 50331648}}
+{"t": 0, "type": "first-use", "id": 2, "queue": 0, "kind": "view"}
+{"t": 0, "type": "submitted", "queue": 0, "submission": 2}
+{"t": 1000000, "type": "fence-completed", "queue": 0, "submission": 2, "delay_ns": 1000000}
+{"t": 2000000, "type": "first-use", "id": 1, "queue": 1, "kind": "view"}
+{"t": 2000000, "type": "submitted", "queue": 1, "submission": 1}
+{"t": 3000000, "type": "released", "id": 1}
+{"t": 40000000, "type": "released", "id": 2}
+{"t": 5002000000, "type": "fence-completed", "queue": 1, "submission": 1, "delay_ns": 5000000000}
+"#;
+    let recording = Recording::read(text.as_bytes()).unwrap();
+    let rules = RuleSettings::parse(RULES).unwrap();
+    for config in RegionTarget.configs() {
+        let checker = Checker::new(&RegionTarget, &config, None, &rules).unwrap();
+        let judged = checker.replay(&recording.inputs, &ReplayConfig::default());
+        judged.summary.unwrap();
+        assert_eq!(judged.verdict.violations, [], "{config}");
+    }
 }
