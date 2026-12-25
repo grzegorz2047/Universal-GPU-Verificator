@@ -129,6 +129,8 @@ fn retry<T>(mut call: impl FnMut() -> Result<T, BackendError>) -> Result<T, Back
 struct Texture {
     placement: PlacementId,
     block: MemoryBlock<DeviceMemory>,
+    /// The queue whose next submission fills the memory for the first time.
+    upload_on: Option<usize>,
 }
 
 /// Textures that went away at about the same time.
@@ -142,6 +144,8 @@ struct Bin {
 struct Queue {
     /// Uses that wait for the next submission.
     pending: Vec<Access>,
+    /// Textures that the next submission fills for the first time.
+    uploads: Vec<Key>,
     /// The last value that was signalled.
     signaled: u64,
     /// The last value that was seen.
@@ -245,7 +249,19 @@ impl TextureCache {
             Use::Upload => AccessKind::WriteAll,
             Use::Transition => AccessKind::Touch,
         };
-        let placement = self.textures[&key].placement;
+        let texture = &self.textures[&key];
+        let placement = texture.placement;
+        if texture.upload_on.is_some_and(|other| other != queue) {
+            // This queue may get there before the upload does.
+            let block = &texture.block;
+            let (heap, offset, bytes) = (block.memory().heap, block.offset(), block.size());
+            if self.clear(queue, heap, offset, bytes).is_err() {
+                return;
+            }
+            if let Some(texture) = self.textures.get_mut(&key) {
+                texture.upload_on = None;
+            }
+        }
         self.queues[queue].pending.push(Access { placement, kind });
     }
 
@@ -259,31 +275,18 @@ impl TextureCache {
         // Safety: it is always the same device, with the properties given above.
         let block = unsafe { self.allocator.alloc(&self.device, request) }.ok()?;
         let (heap, offset, bytes) = (block.memory().heap, block.offset(), block.size());
-        let gpu = &self.device.gpu;
-        let clearing = &mut self.queues[queue];
-        let placement = Placement {
+        let place = Placement {
             heap,
             offset,
             bytes,
             token: key,
         };
-        let placed = retry(|| gpu.place(&placement)).and_then(|placement| {
-            if how != Use::Upload {
-                let queue = QueueId(queue as u32);
-                let cleared = retry(|| gpu.copy_zeros(queue, heap, offset, bytes));
-                if let Err(error) = cleared {
-                    let _ = retry(|| gpu.unplace(placement));
-                    return Err(error);
-                }
-                // Other queues can only wait for the zeros if a signal follows.
-                clearing.owes_signal = true;
-                let zeroing = Outcome::ZeroingIssued {
-                    queue,
-                    heap,
-                    offset,
-                    bytes,
-                };
-                self.device.outcomes.report(zeroing);
+        let placed = retry(|| self.device.gpu.place(&place)).and_then(|placement| {
+            if how == Use::Upload {
+                self.queues[queue].uploads.push(key);
+            } else if let Err(error) = self.clear(queue, heap, offset, bytes) {
+                let _ = retry(|| self.device.gpu.unplace(placement));
+                return Err(error);
             }
             Ok(placement)
         });
@@ -299,7 +302,32 @@ impl TextureCache {
             offset,
             bytes,
         });
-        Some(Texture { placement, block })
+        Some(Texture {
+            placement,
+            block,
+            upload_on: (how == Use::Upload).then_some(queue),
+        })
+    }
+
+    /// Lets `queue` overwrite memory with zeros.
+    fn clear(
+        &mut self,
+        queue: usize,
+        heap: HeapId,
+        offset: u64,
+        bytes: u64,
+    ) -> Result<(), BackendError> {
+        let id = QueueId(queue as u32);
+        retry(|| self.device.gpu.copy_zeros(id, heap, offset, bytes))?;
+        // Other queues can only wait for the zeros if a signal follows.
+        self.queues[queue].owes_signal = true;
+        self.device.outcomes.report(Outcome::ZeroingIssued {
+            queue: id,
+            heap,
+            offset,
+            bytes,
+        });
+        Ok(())
     }
 
     /// Throws a texture away.
@@ -337,6 +365,11 @@ impl TextureCache {
         if retry(|| gpu.submit(id, &work)).is_ok() {
             self.queues[queue].owes_signal = true;
             self.signal(queue);
+            for key in std::mem::take(&mut self.queues[queue].uploads) {
+                if let Some(texture) = self.textures.get_mut(&key) {
+                    texture.upload_on = None;
+                }
+            }
         }
     }
 
@@ -401,7 +434,9 @@ impl TextureCache {
     }
 
     fn destroy(&mut self, key: Key, texture: Texture) {
-        let Texture { placement, block } = texture;
+        let Texture {
+            placement, block, ..
+        } = texture;
         let _ = retry(|| self.device.gpu.unplace(placement));
         self.dead_bytes -= block.size();
         self.device.outcomes.report(Outcome::SlotFreed {

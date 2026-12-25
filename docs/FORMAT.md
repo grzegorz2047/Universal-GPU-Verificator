@@ -55,7 +55,10 @@ of your choice.
 * Record `fence-completed` when your program learns of it and **before** anything it
   does because of it. The best place is where the fence is read.
 * Record a decision (`slot-allocated`, `slot-freed`, …) right after it took effect.
-* Records from several threads need one common counter for the sequence number.
+* Records from several threads need one common counter for the sequence number. If your
+  code has a lock, record inputs while holding it. Otherwise two threads can be recorded
+  in one order and get the lock in the other. That is harmless for most code, but a
+  replay of an allocator that depends on who comes first can drift away.
 * If you cannot keep up, drop records and count them. Reports on such recordings
   begin with a warning.
 

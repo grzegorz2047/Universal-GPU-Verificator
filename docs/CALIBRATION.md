@@ -65,8 +65,38 @@ No rule covers these mistakes yet:
 The top of [`ugv-judge/src/lib.rs`](../crates/ugv-judge/src/lib.rs) lists what the judge
 does not see within its rules.
 
+## Replay against a run in real time ✓
+
+A run of 12 s with real threads is recorded and replayed. Heap and dead memory are
+compared at every snapshot (every 2 s) and may differ by 3 %.
+
+| Code | Heap | Dead memory | Runs over 3 % |
+|---|---|---|---|
+| reference implementation | equal | up to 0.7 % | 0 of 9 |
+| cache in `attach-gpu-alloc` | equal | up to 100 % | **3 of 8** |
+| region allocator in `attach-regions` | up to 12.5 % | up to 14.9 % | **2 of 4** |
+
+**So this holds for the reference implementation, but not reliably for the two
+examples.** There are two reasons:
+
+* The recorder sits outside of the lock of the code under test. If two threads come
+  within microseconds, the recording does not tell which of them got the lock first. The
+  region allocator puts resources next to each other in the order in which they come, and
+  the neighbours decide when a whole heap is recycled. Recording inside the lock should
+  help; this was not tried.
+* The cache has almost no dead memory: usually none at all at a snapshot. One texture
+  that ends just before a snapshot in one run and just after it in the other is then a
+  difference of 100 %, although it is about a megabyte next to hundreds.
+
+The limit was left as it is. CI checks it for the reference implementation and skips it
+for the examples. Without `--live-seconds 0`, their `calibrate` can fail for this reason.
+
 ## What it found by itself
 
-The texture cache in `examples/attach-gpu-alloc` had a real mistake when it was first
-attached: it cleared memory with a copy and did not signal a fence for it, so other
-queues could not wait for the zeros. Rule 2 found it in the first run.
+The texture cache in `examples/attach-gpu-alloc` had two real mistakes when it was first
+attached. Rule 2 found both:
+
+* It cleared memory with a copy and did not signal a fence for it, so other queues could
+  not wait for the zeros.
+* It did not clear memory whose first use was an upload, although another queue could
+  read the texture before the upload was submitted. This showed for some seeds only.

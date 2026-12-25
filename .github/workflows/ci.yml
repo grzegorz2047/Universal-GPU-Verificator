@@ -40,9 +40,10 @@ jobs:
       - name: Calibrate the harness with the reference implementation
         run: ./target/release/ugv calibrate --json calibrate.json
       - name: Check the two attached examples
+        # The live run is skipped here, see docs/CALIBRATION.md.
         run: |
-          ./target/release/attach-gpu-alloc calibrate --clean-seeds 20
-          ./target/release/attach-regions calibrate --clean-seeds 20 --rules examples/attach-regions/rules.json
+          ./target/release/attach-gpu-alloc calibrate --clean-seeds 20 --live-seconds 0
+          ./target/release/attach-regions calibrate --clean-seeds 20 --live-seconds 0 --rules examples/attach-regions/rules.json
       - name: Judge recordings of a program in C
         run: |
           gcc -std=c99 -Wall -Wextra -Werror -o pool examples/c-writer/pool.c

@@ -236,9 +236,10 @@ fn a_forced_switch_runs_maintenance_on_another_thread() {
         ..ReplayConfig::default()
     };
     replay(&trace, &config, &make, &[]).unwrap();
-    // Hits 3 and 7 of 10.
+    // Hits 3 and 7 of 10. Without the feature, the points are not there at all.
+    let expected = if cfg!(feature = "sync-points") { 2 } else { 0 };
     let seen = seen.lock().unwrap();
-    assert_eq!(seen.len(), 2);
+    assert_eq!(seen.len(), expected);
     assert!(!seen.contains(&std::thread::current().id()));
 }
 
