@@ -226,8 +226,9 @@ So a program that never has two lists open and keeps its slots until the submiss
 neither field. For all others they are worth it: in 200,000 careless programs of a test,
 55,902 of 59,433 recordings with both fields that broke rule 1 were named with certainty. With
 `list` alone, it was 28,864 of 59,629, and with neither, 14,017 of 36,170. The others were
-open cases; with both fields only because some of these programs name wrong slots, leave uses
-out or do not measure `delay_ns`. No correct program was blamed in any of the three.
+open cases; with both fields because some of these programs name wrong slots, leave uses out,
+do not measure `delay_ns`, or write one `fence-completed` for each list of a submission. No
+correct program was blamed in any of the three.
 
 A use that the program left out for lack of memory looks like one without a `slot-used`,
 so it can remain an open case.

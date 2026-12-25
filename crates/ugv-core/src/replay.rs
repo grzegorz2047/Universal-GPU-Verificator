@@ -343,6 +343,7 @@ pub fn replay(
         if config.shutdown_seq.is_none() {
             driver.run_until(end + config.settle_ns);
         }
+        backend.shut_down();
         staged(&journal, Stage::Finish, || subject.finish());
         (driver.steps, driver.snapshots)
     });

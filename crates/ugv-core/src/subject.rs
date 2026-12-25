@@ -115,6 +115,9 @@ pub trait Subject: Send + Sync {
     fn memory(&self) -> MemoryReport;
 
     /// The application is gone: wait for the GPU and give everything back.
+    ///
+    /// [`Backend::wait`] waits. Asking for [`Backend::completed`] in a loop does, too, but
+    /// in a replay only here: in the other methods, the virtual time stands still meanwhile.
     fn finish(&self);
 }
 
