@@ -73,12 +73,14 @@ fn nonsense_does_no_harm() {
         let mut trace = nonsense(&mut Rng::new(seed), layout.settings(), queues);
         // Closes all uses, so that no resource has to wait for a submission.
         let seq = trace.len() as u64;
-        trace.extend((0..queues).zip(seq..).map(|(queue, seq)| Recorded {
+        let lists = (0..queues).flat_map(|q| (0..LISTS).map(move |l| (QueueId(q), ListId::new(l))));
+        trace.extend(lists.zip(seq..).map(|((queue, list), seq)| Recorded {
             seq,
             at_ns: seq * MS / 2,
             what: Input::Submitted {
-                queue: QueueId(queue),
+                queue,
                 submission: SubmissionId(seq),
+                list,
             },
         }));
         let config = Config {
@@ -95,19 +97,23 @@ fn nonsense_does_no_harm() {
     }
 }
 
+/// Numbers of command lists, with 0 for none.
+const LISTS: u64 = 4;
+
 fn nonsense(rng: &mut Rng, settings: &Settings, queues: u32) -> Vec<Recorded<Input>> {
     let mut input = |seq| {
         let id = ResourceId(rng.below(12));
         let by = ResourceId(rng.below(12));
         let queue = QueueId(rng.below(u64::from(queues)) as u32);
         let submission = SubmissionId(seq);
+        let list = ListId::new(rng.below(LISTS));
         let kinds = [
             UseKind::Upload,
             UseKind::View,
             UseKind::Barrier,
             UseKind::Copy,
         ];
-        match rng.below(12) {
+        match rng.below(13) {
             0 => {
                 let bytes = match rng.below(20) {
                     0 => 0,
@@ -139,12 +145,18 @@ fn nonsense(rng: &mut Rng, settings: &Settings, queues: u32) -> Vec<Recorded<Inp
             3 => Input::Pinned { id },
             4 => Input::Unpinned { id },
             5 => Input::Released { id },
-            6 => Input::WholeUpload { id, queue },
-            7 | 8 => Input::Submitted { queue, submission },
+            6 => Input::WholeUpload { id, queue, list },
+            7 | 8 => Input::Submitted {
+                queue,
+                submission,
+                list,
+            },
+            9 => Input::Discarded { queue, list },
             _ => Input::FirstUse {
                 id,
                 queue,
                 kind: kinds[rng.below(4) as usize],
+                list,
             },
         }
     };

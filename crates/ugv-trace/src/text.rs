@@ -1,6 +1,6 @@
 //! The text form: one JSON object per line. `docs/FORMAT.md` specifies it.
 
-use crate::record::{FIRST_CUSTOM, check};
+use crate::record::{FIRST_CUSTOM, FIRST_OUTCOME, check};
 use crate::{
     FORMAT_VERSION, Input, OtherRecord, Outcome, Record, Recorded, Recording, Settings, TraceError,
 };
@@ -8,6 +8,7 @@ use serde::Serialize;
 use serde_json::{Map, Value, json};
 use std::io::{self, Write};
 
+/// The names of the types, in the order of their numbers from 1.
 const INPUTS: [&str; 14] = [
     "resource-created",
     "range-assigned",
@@ -25,7 +26,8 @@ const INPUTS: [&str; 14] = [
     "discarded",
 ];
 
-const OUTCOMES: [&str; 9] = [
+/// The same, from [`FIRST_OUTCOME`] + 1.
+const OUTCOMES: [&str; 10] = [
     "slot-allocated",
     "slot-freed",
     "heap-created",
@@ -35,6 +37,7 @@ const OUTCOMES: [&str; 9] = [
     "zeroing-issued",
     "step-done",
     "snapshot",
+    "slot-used",
 ];
 
 /// Every line starts with the sequence number and the time.
@@ -217,5 +220,9 @@ fn record(mut fields: Map<String, Value>, settings: &Settings) -> Result<Record,
 
 /// Whether a number belongs to a type that has a name here.
 fn known(kind: u16) -> bool {
-    (1..=13).contains(&kind) || (0x101..=0x109).contains(&kind)
+    let named = |first: u16, names: &[&str]| {
+        let place = kind.checked_sub(first + 1);
+        place.is_some_and(|place| usize::from(place) < names.len())
+    };
+    named(0, &INPUTS) || named(FIRST_OUTCOME, &OUTCOMES)
 }

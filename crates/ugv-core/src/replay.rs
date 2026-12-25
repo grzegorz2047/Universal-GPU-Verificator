@@ -387,7 +387,9 @@ impl Feed {
                 let sum = sum.saturating_add(desc.bytes);
                 self.streamed_bytes.store(sum, Ordering::SeqCst);
             }
-            Input::Submitted { queue, submission } => {
+            Input::Submitted {
+                queue, submission, ..
+            } => {
                 if let Some(&delay) = self.delays.get(&(queue, submission)) {
                     self.backend.set_latency(queue, delay);
                 }

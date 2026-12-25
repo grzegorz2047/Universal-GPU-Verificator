@@ -24,7 +24,7 @@ pub mod synth;
 mod text;
 
 pub use file::{FORMAT_VERSION, TraceError, TraceWriter};
-pub use ids::{HeapId, Offset, PoolId, QueueId, ResourceId, SubmissionId};
+pub use ids::{HeapId, ListId, Offset, PoolId, QueueId, ResourceId, SubmissionId};
 pub use record::{
     Input, Kind, Memory, OtherRecord, Outcome, Record, Recorded, ResourceDesc, Snapshot, UseKind,
 };

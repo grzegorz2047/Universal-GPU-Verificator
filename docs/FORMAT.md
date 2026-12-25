@@ -66,8 +66,8 @@ of your choice.
   may just have lost its record. The same goes for a recording without an end record,
   which was cut off.
 * Recorded work that is never submitted needs a `discarded`. Without it, everything the
-  work uses counts as in use until the next submission on that queue, and a leak of it
-  is hidden from rule 3.
+  work uses counts as in use, and a leak of it is hidden from rule 3.
+* If a submission fails and you try again later, write nothing until it succeeds.
 
 ### Settings
 
@@ -101,7 +101,7 @@ in an unknown heap, that is a violation; if `heaps` is not listed, nobody checks
 | `allocations` | every `slot-allocated`, `slot-freed` | rules 1, 3, 4 |
 | `submissions` | every `submitted` | rules 1, 3 |
 | `fences` | every `fence-completed` | rules 1, 3 |
-| `uses` | every `first-use`, `whole-upload` | makes rules 1 and 3 exact |
+| `uses` | every `first-use`, `whole-upload` | rule 3; makes rule 1 exact |
 | `heaps` | every `heap-created`, `heap-destroyed` | rule 4 |
 | `lifetimes` | every `resource-ended`, `resource-revived` | rule 3 |
 | `shutdown` | a run to its end, where everything is freed; what is left was leaked | rule 4 |
@@ -110,18 +110,61 @@ in an unknown heap, that is a violation; if `heaps` is not listed, nobody checks
 
 Without `uses`, a submission is taken to use everything that is allocated at that
 moment. That is right for most code, and wrong for code that knows better and reuses
-memory which no submission ever touched.
+memory which no submission ever touched. Rule 3 is skipped then: dead memory may have to
+stay for work that is recorded and not submitted, and nothing would tell.
 
-With `uses`, a use counts from its record on, not only from the submission. It belongs to
-the slot that the resource has at that moment (the newest, if it has several), or else to
-the next one that it gets, and stays with this slot if the resource moves. If the slot is
+With `uses`, a use counts from its record on, not only from the submission. If the slot is
 freed before the submission, the memory still must not go to another resource before the
-fence. A new resource with the same `id` counts as another resource.
+fence. A new resource with the same `id` counts as another resource. For this, the judge
+has to know two things: which work the use is part of, and which slot it means.
 
-There is one exception. If the resource was dead, covered or released when the use was
-recorded, and gets another slot before the submission, the use belongs to that slot,
-whether the old one is freed before or after. Record a `resource-revived` if the work
-does use the old one.
+#### Command lists
+
+If your program can have several command lists open for one queue, give each a number and
+name it with `list` in every record that has this field.
+
+* Numbers count for each queue separately and begin at 1. It is best to use a new one for
+  each list that you record, also if the object in your program is the same.
+* If several lists go to the queue at once, write one `submitted` for each, in their order
+  and with the same `submission`. One `fence-completed` is enough for all of them.
+* A list can be submitted again, with a new `submission`. It does the same work again, in
+  the same slots. So these must still exist then. In between, the list does not keep them.
+* Write `discarded` when you reset a list, also after it was submitted. If you record a
+  use for a list that was submitted, that begins a new list with this number.
+
+Without `list`, a use belongs to the next `submitted` without `list` on its queue. That is
+enough for a program that never has two lists open for the same queue.
+
+#### Which slot
+
+Mostly, a resource has one slot when a use is recorded, or gets one right after that, and
+the use means this slot. Not always: some programs give a resource new memory when it is
+overwritten, move it and change the recorded work, leave work out if there is no memory,
+or look for memory only when the work is submitted. If yours does any of this, write a
+`slot-used` when it is clear which slot a list uses.
+
+* It counts for all uses of this resource in the list since the last `slot-used` for it.
+* If there are none, your program has changed the recorded work: the list uses this slot
+  now, and not the one named last.
+* It may come at any time, even after the `submitted`, but before the slot is freed.
+
+#### What is left open
+
+If the recording does not say which list or which slot is meant, the judge looks at every
+reading of it that makes sense. If a rule is broken in one of them and kept in another,
+that is not a violation. It is an **open case**, and the report says how many there are for
+each rule. This happens if
+
+* a use has no `list`, and its slot is freed before the next submission on the queue: maybe
+  the work was thrown away, and something else was submitted;
+* uses without `list` were `discarded`, and the next `submitted` on the queue has no `list`
+  either: maybe only some of them were thrown away, or all were submitted after all;
+* records with and without `list` are mixed on one queue;
+* there is no `slot-used`, and the resource gets another slot between the use and the
+  submission, or was dead, covered or released when the use was recorded;
+* there is no `slot-used`, the resource has no slot when the use is recorded, and before it
+  gets one, memory is refused, something else is recorded about the resource, or the work
+  is submitted.
 
 Two resources on the same memory at the same time, such as temporary render targets that
 take turns, are **not supported yet**, even if the work is in order: rule 4 calls every
@@ -154,7 +197,7 @@ except `shutdown`, and the report says so.
 *Outcomes* are what the code under test decided. The type decides which it is.
 
 `resource`, `id`, `by`, `heap` and `submission` are names that you give: any 64-bit
-number. Do not use an address of your program for them. `queue` and `pool` count
+number, and any but 0 for `list`. Do not use an address of your program for them. `queue` and `pool` count
 from 0 and have 32 bits. A recording whose inputs name a queue above 1023 is refused.
 
 A **slot** is the piece of a heap that belongs to one resource. A slot is dead when
@@ -168,16 +211,18 @@ its resource is not wanted any more but the memory cannot be reused yet.
 | 2 | `range-assigned` | `id`, `start`, `bytes` | It stands for this range of the application's memory. |
 | 3 | `covered` | `id`, `by` | `by` took over the range of `id`, which is out of use for now. |
 | 4 | `uncovered` | `id`, `by` | The range belongs to `id` again. |
-| 5 | `first-use` | `id`, `queue`, `kind` | First use by the next submission on the queue. |
-| 6 | `whole-upload` | `id`, `queue` | The next submission on the queue overwrites all of it. |
+| 5 | `first-use` | `id`, `queue`, `kind`, `list`? | First use by this command list, or by the next submission on the queue. |
+| 6 | `whole-upload` | `id`, `queue`, `list`? | The list, or the next submission, overwrites all of it. |
 | 7 | `pinned` | `id` | Something outside the code under test refers to it, for example a view. Its memory has to stay, even if it is covered or released. Pins count. |
 | 8 | `unpinned` | `id` | One pin is over. |
 | 9 | `released` | `id` | The application gave it up for good. |
-| 10 | `submitted` | `queue`, `submission` | Everything recorded for the queue so far was submitted. If the submission failed, record `discarded` instead. Otherwise the judge waits for a fence that never comes. |
+| 10 | `submitted` | `queue`, `submission`, `list`? | This command list was submitted, or everything recorded for the queue so far without a list. Only if it succeeded: otherwise the judge waits for a fence that never comes. |
 | 11 | `fence-completed` | `queue`, `submission`, `delay_ns` | The GPU finished it, this long after the submission. |
 | 12 | `out-of-memory` | `pool` (0), `requested_bytes` | The system refused to provide memory. Record every refusal: in a replay, those less than 40 ms apart make one period in which requests of this size or more fail. |
 | 13 | `maintenance` | | The code under test gets time for its regular work now, for example once per frame. Fences recorded right after it, up to 1 ms later, finished while that work ran. Without any of these, a replay does it every 10 ms. |
-| 14 | `discarded` | `queue` | Everything recorded for the queue since the last submission was thrown away. The GPU never sees it, and it uses nothing any more. |
+| 14 | `discarded` | `queue`, `list`? | What was recorded for this command list, or since the last submission without a list, was thrown away. The GPU never sees it, and it uses nothing any more. If the list was submitted before, that work still runs. |
+
+`list`? may be missing, see [Command lists](#command-lists).
 
 `kind` in `first-use`: `upload` (writes a part, the rest keeps its contents), `view`
 (reads), `barrier` (neither reads nor writes), `copy` (reads as the source of a
@@ -206,11 +251,13 @@ Page-mapped resources can be described, but version 1 of `ugv` does not judge th
 | 258 | `slot-freed` | `resource`, `heap`, `offset`, `bytes` | The slot was given back, with the same numbers. It may still be in use by the GPU. |
 | 259 | `heap-created` | `heap`, `pool` (0), `bytes` | |
 | 260 | `heap-destroyed` | `heap`, `bytes` | |
-| 261 | `resource-ended` | `resource` | It is dead but still has its slot. |
-| 262 | `resource-revived` | `resource` | It is wanted again and keeps its slot. |
+| 261 | `resource-ended` | `resource` | It is dead but still has its slot. If it has several, the others stay what they are: this means the newest one that is not dead. |
+| 262 | `resource-revived` | `resource` | It is wanted again and keeps its slot, the newest one. |
 | 263 | `zeroing-issued` | `queue`, `heap`, `offset`, `bytes` | The queue copies zeros over a range. |
 | 264 | `step-done` | `examined` | A maintenance step ended after looking at this many bookkeeping entries. |
 | 265 | `snapshot` | `streamed_bytes`, `heap_bytes`, `dead_bytes`, `free_bytes` | Memory in total: all resources created so far, all heaps, all dead slots, and what belongs to no slot. |
+
+| 266 | `slot-used` | `resource`, `queue`, `list`?, `heap`, `offset` | The command list uses this slot of the resource, see [Which slot](#which-slot). |
 
 A number in brackets is the default in the text form.
 
@@ -275,14 +322,14 @@ Records may be in any order in the file. Fields that are not listed are 0.
 | 1 `resource-created` | see below | `id` | `bytes` | `width`, `height` | `depth`, `format` | number of an `other` kind, `pool` |
 | 2 `range-assigned` | | `id` | `start` | `bytes` | | |
 | 3 `covered`, 4 `uncovered` | | `id` | `by` | | | |
-| 5 `first-use` | `queue` | `id` | 0 `upload`, 1 `view`, 2 `barrier`, 3 `copy` | | | |
-| 6 `whole-upload` | `queue` | `id` | | | | |
+| 5 `first-use` | `queue` | `id` | 0 `upload`, 1 `view`, 2 `barrier`, 3 `copy` | `list` | | |
+| 6 `whole-upload` | `queue` | `id` | | `list` | | |
 | 7 `pinned`, 8 `unpinned`, 9 `released` | | `id` | | | | |
-| 10 `submitted` | `queue` | `submission` | | | | |
+| 10 `submitted` | `queue` | `submission` | | `list` | | |
 | 11 `fence-completed` | `queue` | `submission` | `delay_ns` | | | |
 | 12 `out-of-memory` | `pool` | `requested_bytes` | | | | |
 | 13 `maintenance` | | | | | | |
-| 14 `discarded` | `queue` | | | | | |
+| 14 `discarded` | `queue` | | | `list` | | |
 | 257 `slot-allocated`, 258 `slot-freed` | | `resource` | `heap` | `offset` | `bytes` | |
 | 259 `heap-created` | `pool` | `heap` | `bytes` | | | |
 | 260 `heap-destroyed` | | `heap` | `bytes` | | | |
@@ -290,6 +337,9 @@ Records may be in any order in the file. Fields that are not listed are 0.
 | 263 `zeroing-issued` | `queue` | `heap` | `offset` | `bytes` | | |
 | 264 `step-done` | | `examined` | | | | |
 | 265 `snapshot` | | `streamed_bytes` | `heap_bytes` | `dead_bytes` | `free_bytes` | |
+| 266 `slot-used` | `queue` | `resource` | `heap` | `offset` | `list` | |
+
+A `list` that is missing is 0.
 
 Two names in one word: the first is the low half, the second the high half.
 
@@ -321,8 +371,10 @@ As long as the version is 1:
 
 * New record types, settings and names in `contains` may appear. A reader keeps the
   ones it does not know, skips them and says so. It never fails because of them.
-* The types, numbers, fields and meanings defined here stay as they are. No field is
-  added to an existing type; whatever needs more becomes a new type.
+* The types, numbers, fields and meanings defined here stay as they are. An existing type
+  may only get a field that can be missing, so that older recordings stay valid. (`list`
+  is such a field. Programs that read recordings and were written before it refuse the
+  text form if it occurs, and do not notice it in the binary form.)
 * Names with a dot and numbers from 32768 are yours. `ugv` never defines any.
 * New defaults may only appear together with new settings.
 

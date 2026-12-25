@@ -1,5 +1,6 @@
 use serde::{Deserialize, Serialize};
 use std::fmt;
+use std::num::NonZeroU64;
 
 macro_rules! id {
     ($(#[$doc:meta])* $name:ident, $inner:ty, $prefix:literal) => {
@@ -37,7 +38,7 @@ id!(
     "pool"
 );
 id!(
-    /// A piece of work the application submitted, unique within a recording.
+    /// A submission. Command lists that go to the queue together have the same.
     SubmissionId,
     u64,
     "s"
@@ -48,6 +49,39 @@ id!(
     u64,
     "h"
 );
+
+/// A command list of a queue: work that is recorded now and submitted later, maybe more
+/// than once, or thrown away. Never 0, which in the binary form means that the recording
+/// does not say which list it is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct ListId(NonZeroU64);
+
+impl ListId {
+    /// The list with this number, or `None` for 0.
+    pub const fn new(number: u64) -> Option<Self> {
+        match NonZeroU64::new(number) {
+            Some(number) => Some(Self(number)),
+            None => None,
+        }
+    }
+
+    /// Its number.
+    pub const fn number(self) -> u64 {
+        self.0.get()
+    }
+
+    /// The number, or 0 if there is no list.
+    pub(crate) fn word(list: Option<Self>) -> u64 {
+        list.map_or(0, Self::number)
+    }
+}
+
+impl fmt::Display for ListId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "l{}", self.0)
+    }
+}
 
 /// An address relative to a base of 0.
 ///

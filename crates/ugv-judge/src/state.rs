@@ -8,8 +8,8 @@ use crate::{JudgeConfig, Rule, Status, Verdict, Violation};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use ugv_core::{
-    Access, AccessKind, BackendError, BackendOp, Call, Event, Nanos, Observed, PlacementId, Stage,
-    StaleCause,
+    Access, AccessKind, BackendError, BackendOp, Call, Earlier, Event, Nanos, Observed,
+    PlacementId, Stage, StaleCause,
 };
 use ugv_trace::{Content, HeapId, Outcome, QueueId, ResourceId, Snapshot};
 
@@ -480,9 +480,10 @@ impl State {
                 queue,
                 point,
                 placement,
-                reader,
-                read_at,
-            } => self.unordered_write((queue, point), placement, (reader, read_at)),
+                other,
+                other_at,
+                earlier,
+            } => self.unordered_write((queue, point), placement, (other, other_at), earlier),
             BackendOp::Signaled { queue, .. } | BackendOp::QueueWaited { queue, .. } => {
                 self.queues.entry(queue).or_default().trail.push(note);
             }
@@ -822,31 +823,35 @@ impl State {
     }
 
     /// `writer` does not wait for `reader`, which reads the same placement.
-    fn unordered_write(&mut self, writer: Work, id: PlacementId, reader: Work) {
+    fn unordered_write(&mut self, writer: Work, id: PlacementId, other: Work, earlier: Earlier) {
         let (queue, _) = writer;
-        if ordered(&self.known, queue, &[], reader) {
+        if ordered(&self.known, queue, &[], other) {
             return;
         }
         let Some(p) = self.placements.get_mut(&id) else {
             return;
         };
-        if p.overwritten.get(reader.0) >= reader.1 {
+        if p.overwritten.get(other.0) >= other.1 {
             return;
         }
-        p.overwritten.raise(reader.0, reader.1);
+        p.overwritten.raise(other.0, other.1);
         let (heap, start, end) = (p.heap, p.start, p.end);
         let h = self.heaps.get(&heap);
         let resource = h.and_then(|h| h.resource_at(start, end)).or(p.resource);
         let name = resource.map_or_else(|| id.to_string(), |r| format!("{r} ({id})"));
         let about = About::Range(heap, start, end);
-        let queues = [writer, reader];
+        let queues = [writer, other];
+        let does = match earlier {
+            Earlier::Reads => "read",
+            Earlier::Writes => "write",
+        };
         self.broken(Rule::ReuseAfterFence, about, &queues, resource, || {
             format!(
-                "{} writes {name} while {} may still read it; {queue} has to wait for the fence of \
-                 {} first",
+                "{} writes {name} while {} may still {does} it; {queue} has to wait for the fence \
+                 of {} first",
                 list(&[writer]),
-                list(&[reader]),
-                reader.0
+                list(&[other]),
+                other.0
             )
         });
     }

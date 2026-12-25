@@ -66,11 +66,11 @@ fn raise(points: &mut QueuePoints, queue: QueueId, point: u64) {
 impl State {
     fn input(&mut self, input: &Input) {
         match *input {
-            Input::FirstUse { id, queue, .. } | Input::WholeUpload { id, queue } => {
+            Input::FirstUse { id, queue, .. } | Input::WholeUpload { id, queue, .. } => {
                 let uses = self.recorded.entry(queue).or_default();
                 uses.entry(id).or_default().extend(self.homes.get(&id));
             }
-            Input::Submitted { queue, .. } | Input::Discarded { queue } => {
+            Input::Submitted { queue, .. } | Input::Discarded { queue, .. } => {
                 self.recorded.remove(&queue);
             }
             _ => {}

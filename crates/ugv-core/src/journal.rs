@@ -31,6 +31,15 @@ pub enum StaleCause {
     },
 }
 
+/// What earlier work does with memory that is written without waiting for it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Earlier {
+    /// It reads.
+    Reads,
+    /// It writes, or fills the memory with zeros.
+    Writes,
+}
+
 /// Something that happened at the backend.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum BackendOp {
@@ -107,9 +116,9 @@ pub enum BackendOp {
         /// What is wrong.
         cause: StaleCause,
     },
-    /// A write in the submission just reported can land while an earlier submission
-    /// on another queue still reads the same placement, because nothing makes the
-    /// writing queue wait for it.
+    /// A write in the submission just reported can land while earlier work on another
+    /// queue still reads or writes the same memory, because nothing makes the writing
+    /// queue wait for it.
     UnorderedWrite {
         /// The queue that writes.
         queue: QueueId,
@@ -117,10 +126,12 @@ pub enum BackendOp {
         point: u64,
         /// What is written.
         placement: PlacementId,
-        /// The queue that reads.
-        reader: QueueId,
-        /// The position of the last read on that queue.
-        read_at: u64,
+        /// The other queue.
+        other: QueueId,
+        /// The position of the earlier work on that queue: its last read, or its write.
+        other_at: u64,
+        /// What the earlier work does.
+        earlier: Earlier,
     },
     /// A queue was told to signal its fence.
     Signaled {

@@ -2,8 +2,8 @@
 
 use super::{Layout, PAGE, Tape};
 use crate::{
-    Input, InputTrace, Kind, Memory, Offset, PoolId, QueueId, ResourceDesc, ResourceId, Rng,
-    UseKind,
+    Input, InputTrace, Kind, ListId, Memory, Offset, PoolId, QueueId, ResourceDesc, ResourceId,
+    Rng, UseKind,
 };
 
 const MS: u64 = 1_000_000;
@@ -91,6 +91,10 @@ enum Write {
 /// pinned, once or twice, and stay so after the application has let go of them. Now
 /// and then, a queue overwrites a resource while another one still reads it.
 ///
+/// The work of a queue is sometimes split into two command lists. In some frames, all
+/// queues record their work at the same time and submit it afterwards. Some lists are
+/// submitted twice, and some extra ones are thrown away.
+///
 /// Towards the end, one queue gets a job that takes several seconds, and no other
 /// work until it is done. The resources of that job die at once. The other queues
 /// go on without waiting for it.
@@ -149,6 +153,7 @@ impl World {
         // What each queue uses in this frame.
         let mut uses: Vec<Vec<Input>> = vec![Vec::new(); queues.len()];
 
+        self.tape.reset_finished();
         self.unpin(frame);
         self.let_go(frame);
         for id in self.come_back(frame) {
@@ -174,16 +179,55 @@ impl World {
             let at = self.rng.below(self.live.len() as u64) as usize;
             self.share(self.live[at].id, &queues, &mut uses, Write::Last);
         }
-        for (queue, uses) in queues.into_iter().zip(uses) {
-            for input in uses {
+        let together = self.rng.percent(30);
+        let mut recorded = Vec::new();
+        for (at, uses) in uses.into_iter().enumerate() {
+            let queue = queues[at];
+            let lists = self.record(queue, uses);
+            if together {
+                recorded.push((queue, lists));
+            } else {
+                self.submit(queue, &lists, queue == late);
+            }
+        }
+        for (queue, lists) in recorded {
+            self.submit(queue, &lists, queue == late);
+        }
+    }
+
+    /// Writes down what a queue does in a frame. Returns the command lists.
+    fn record(&mut self, queue: QueueId, uses: Vec<Input>) -> Vec<ListId> {
+        let mut lists = vec![self.tape.open()];
+        if self.rng.percent(20) {
+            lists.push(self.tape.open());
+        }
+        let extra = self.rng.percent(10).then(|| self.tape.open());
+        for mut input in uses {
+            let at = self.rng.below(lists.len() as u64) as usize;
+            if let Input::FirstUse { list, .. } | Input::WholeUpload { list, .. } = &mut input {
+                *list = Some(lists[at]);
+            }
+            self.tape.event(500, input);
+            if let (Input::FirstUse { list, .. }, Some(extra)) = (&mut input, extra) {
+                *list = Some(extra);
                 self.tape.event(500, input);
             }
-            let delay = if queue == late {
-                self.rng.between(30 * MS, 90 * MS)
-            } else {
-                self.rng.between(MS, 6 * MS)
-            };
-            self.tape.submit(queue, delay);
+        }
+        if let Some(extra) = extra {
+            self.tape.discard(queue, extra);
+        }
+        lists
+    }
+
+    fn submit(&mut self, queue: QueueId, lists: &[ListId], late: bool) {
+        let delay = if late {
+            self.rng.between(30 * MS, 90 * MS)
+        } else {
+            self.rng.between(MS, 6 * MS)
+        };
+        self.tape.submit(queue, lists, delay);
+        if self.rng.percent(3) {
+            self.tape.submit(queue, lists, delay);
         }
     }
 
@@ -229,13 +273,20 @@ impl World {
     /// Uses a resource on most queues in this frame.
     fn share(&mut self, id: ResourceId, queues: &[QueueId], uses: &mut [Vec<Input>], write: Write) {
         let mut first = write == Write::First;
+        // The command list is chosen when it is recorded.
+        let list = None;
         for (at, &queue) in queues.iter().enumerate() {
             if write == Write::Last && at + 1 == queues.len() {
                 uses[at].push(if self.rng.percent(50) {
-                    Input::WholeUpload { id, queue }
+                    Input::WholeUpload { id, queue, list }
                 } else {
                     let kind = UseKind::Upload;
-                    Input::FirstUse { id, queue, kind }
+                    Input::FirstUse {
+                        id,
+                        queue,
+                        kind,
+                        list,
+                    }
                 });
                 continue;
             }
@@ -243,10 +294,15 @@ impl World {
                 continue;
             }
             uses[at].push(if std::mem::take(&mut first) {
-                Input::WholeUpload { id, queue }
+                Input::WholeUpload { id, queue, list }
             } else {
                 let kind = UseKind::View;
-                Input::FirstUse { id, queue, kind }
+                Input::FirstUse {
+                    id,
+                    queue,
+                    kind,
+                    list,
+                }
             });
         }
     }
@@ -258,11 +314,17 @@ impl World {
         let delay = self.rng.between(4_500, 6_000) * MS;
         let count = self.live.len().min(3);
         let used: Vec<Shared> = self.live.drain(..count).collect();
+        let list = self.tape.open();
         for r in &used {
-            let (id, kind) = (r.id, UseKind::View);
-            self.tape.event(500, Input::FirstUse { id, queue, kind });
+            let used = Input::FirstUse {
+                id: r.id,
+                queue,
+                kind: UseKind::View,
+                list: Some(list),
+            };
+            self.tape.event(500, used);
         }
-        self.tape.submit(queue, delay);
+        self.tape.submit(queue, &[list], delay);
         for r in used {
             self.tape.event(500, Input::Released { id: r.id });
         }

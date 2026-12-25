@@ -127,7 +127,9 @@ impl Player<'_> {
 
     fn input(&mut self, input: &Input) {
         match *input {
-            Input::FirstUse { id, queue, kind } => {
+            Input::FirstUse {
+                id, queue, kind, ..
+            } => {
                 let kind = match kind {
                     UseKind::Upload => AccessKind::WritePart,
                     UseKind::View | UseKind::Copy => AccessKind::Read,
@@ -135,9 +137,11 @@ impl Player<'_> {
                 };
                 self.uses(queue, id, kind);
             }
-            Input::WholeUpload { id, queue } => self.uses(queue, id, AccessKind::WriteAll),
-            Input::Submitted { queue, submission } => self.submitted(queue, submission),
-            Input::Discarded { queue } => {
+            Input::WholeUpload { id, queue, .. } => self.uses(queue, id, AccessKind::WriteAll),
+            Input::Submitted {
+                queue, submission, ..
+            } => self.submitted(queue, submission),
+            Input::Discarded { queue, .. } => {
                 self.take_uses(queue.0 as usize);
             }
             Input::ResourceCreated { id, .. } => {

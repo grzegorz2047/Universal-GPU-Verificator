@@ -18,7 +18,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 use ugv_trace::{
-    Content, Input, InputTrace, Outcome, QueueId, Recorder, ResourceId, Settings, Snapshot,
+    Content, Input, InputTrace, ListId, Outcome, QueueId, Recorder, ResourceId, Settings, Snapshot,
     SubmissionId,
 };
 
@@ -160,7 +160,10 @@ impl<W: Write + Send + 'static> Tap<W> {
     /// Records what the application does, or that a maintenance step begins.
     fn record(&self, now: Nanos, input: &Input) {
         self.recorder.input(now, input);
-        if let Input::Submitted { queue, submission } = *input {
+        if let Input::Submitted {
+            queue, submission, ..
+        } = *input
+        {
             self.submissions(queue).current = Some((submission, now));
         }
         if *input == Input::Maintenance {
@@ -205,14 +208,23 @@ impl<W: Write + Send + 'static> Observer for Tap<W> {
             }) => {
                 let mut list = self.submissions(queue);
                 while list.running.front().is_some_and(|(p, ..)| *p <= point) {
-                    if let Some((_, submission, since)) = list.running.pop_front() {
-                        let completed = Input::FenceCompleted {
-                            queue,
-                            submission,
-                            delay_ns: at_ns.saturating_sub(since),
-                        };
-                        self.recorder.input(at_ns, &completed);
+                    let Some((_, submission, since)) = list.running.pop_front() else {
+                        break;
+                    };
+                    // Several lists that went there together are finished together.
+                    if list
+                        .running
+                        .front()
+                        .is_some_and(|(p, next, _)| *p <= point && *next == submission)
+                    {
+                        continue;
                     }
+                    let completed = Input::FenceCompleted {
+                        queue,
+                        submission,
+                        delay_ns: at_ns.saturating_sub(since),
+                    };
+                    self.recorder.input(at_ns, &completed);
                 }
             }
             _ => {}
@@ -236,7 +248,8 @@ fn split(script: &InputTrace, queues: u32) -> Vec<Vec<Task>> {
     // For each resource, where its last use happens. A use counts as done when
     // the submission that contains it is.
     let mut last: BTreeMap<ResourceId, (usize, u64)> = BTreeMap::new();
-    let mut open: BTreeMap<QueueId, Vec<ResourceId>> = BTreeMap::new();
+    // What each command list uses, and whether it was submitted.
+    let mut lists: BTreeMap<(QueueId, Option<ListId>), (Vec<ResourceId>, bool)> = BTreeMap::new();
     for (position, r) in (0u64..).zip(script.records()) {
         let (queue, ids) = match r.what {
             Input::ResourceCreated { id, .. }
@@ -245,11 +258,18 @@ fn split(script: &InputTrace, queues: u32) -> Vec<Vec<Task>> {
             | Input::Unpinned { id }
             | Input::Released { id } => (None, vec![id]),
             Input::Covered { id, by } | Input::Uncovered { id, by } => (None, vec![id, by]),
-            Input::FirstUse { id, queue, .. } | Input::WholeUpload { id, queue } => {
-                open.entry(queue).or_default().push(id);
+            Input::FirstUse {
+                id, queue, list, ..
+            }
+            | Input::WholeUpload { id, queue, list } => {
+                let (uses, submitted) = lists.entry((queue, list)).or_default();
+                if std::mem::take(submitted) {
+                    uses.clear();
+                }
+                uses.push(id);
                 (Some(queue), vec![id])
             }
-            Input::Submitted { queue, .. } | Input::Discarded { queue } => {
+            Input::Submitted { queue, .. } | Input::Discarded { queue, .. } => {
                 (Some(queue), Vec::new())
             }
             // Fences, memory and maintenance are up to the live run.
@@ -261,10 +281,16 @@ fn split(script: &InputTrace, queues: u32) -> Vec<Vec<Task>> {
         for id in ids {
             last.insert(id, (thread, position));
         }
-        if let Input::Submitted { queue, .. } | Input::Discarded { queue } = r.what {
-            for id in open.remove(&queue).unwrap_or_default() {
-                last.insert(id, (thread, position));
-            }
+        let used = match r.what {
+            Input::Submitted { queue, list, .. } => lists.get_mut(&(queue, list)).map(|list| {
+                list.1 = true;
+                list.0.clone()
+            }),
+            Input::Discarded { queue, list } => lists.remove(&(queue, list)).map(|list| list.0),
+            _ => None,
+        };
+        for id in used.unwrap_or_default() {
+            last.insert(id, (thread, position));
         }
         threads[thread].push(Task {
             at_ns: r.at_ns,
@@ -415,7 +441,9 @@ impl<W: Write + Send + 'static> Live<'_, W> {
         if let Input::ResourceCreated { desc, .. } = input {
             self.streamed_bytes.fetch_add(desc.bytes, Ordering::SeqCst);
         }
-        if let Input::Submitted { queue, submission } = *input
+        if let Input::Submitted {
+            queue, submission, ..
+        } = *input
             && let Some(&delay) = self.delays.get(&(queue, submission))
         {
             self.backend.set_latency(queue, delay);

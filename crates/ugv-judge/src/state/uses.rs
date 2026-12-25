@@ -111,7 +111,7 @@ impl State {
                         self.keep_uses(queue);
                     }
                 }
-                Input::Discarded { queue } => self.end_uses(queue),
+                Input::Discarded { queue, .. } => self.end_uses(queue),
                 _ => {}
             }
         }

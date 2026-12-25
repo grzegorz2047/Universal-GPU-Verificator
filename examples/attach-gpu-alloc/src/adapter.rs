@@ -81,8 +81,10 @@ impl Subject for Adapter {
             Input::Unpinned { id } => {
                 state.change(id, |known| known.pins = known.pins.saturating_sub(1));
             }
-            Input::WholeUpload { id, queue } => state.use_texture(id, queue.0, Use::Upload),
-            Input::FirstUse { id, queue, kind } => {
+            Input::WholeUpload { id, queue, .. } => state.use_texture(id, queue.0, Use::Upload),
+            Input::FirstUse {
+                id, queue, kind, ..
+            } => {
                 let how = match kind {
                     UseKind::Upload => Use::Update,
                     UseKind::View | UseKind::Copy => Use::Sample,
@@ -95,7 +97,7 @@ impl Subject for Adapter {
                 drop(state);
                 self.points.hit("after submit");
             }
-            Input::Discarded { queue } => state.cache.throw_away(queue.0 as usize),
+            Input::Discarded { queue, .. } => state.cache.throw_away(queue.0 as usize),
             // The cache does not care about addresses. Fences and refused memory
             // are the business of the backend.
             _ => {}

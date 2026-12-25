@@ -1,4 +1,4 @@
-use crate::{HeapId, Offset, PoolId, QueueId, ResourceId, SubmissionId};
+use crate::{HeapId, ListId, Offset, PoolId, QueueId, ResourceId, SubmissionId};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
@@ -88,8 +88,9 @@ fn first_pool() -> PoolId {
 
 /// Something the application or the GPU did.
 ///
-/// "Use" records are per batch: one record for the first time a resource is
-/// touched by the work that will become the next submission on that queue.
+/// "Use" records are per command list: one record for the first time a resource is
+/// touched by the work in it. If they do not name a list, they belong to the work that
+/// will become the next submission on that queue.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "kebab-case", deny_unknown_fields)]
 #[non_exhaustive]
@@ -124,21 +125,28 @@ pub enum Input {
         /// The resource that had replaced it.
         by: ResourceId,
     },
-    /// First use of `id` by the next submission on `queue`.
+    /// First use of `id` by a command list for `queue`, or by its next submission.
     FirstUse {
         /// The resource.
         id: ResourceId,
-        /// The queue whose next submission contains the use.
+        /// The queue that will do the work.
         queue: QueueId,
         /// The kind of use.
         kind: UseKind,
+        /// The command list, if the recording says it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        list: Option<ListId>,
     },
-    /// The next submission on `queue` overwrites every byte of `id`.
+    /// A command list for `queue`, or its next submission, overwrites every byte of
+    /// `id`.
     WholeUpload {
         /// The resource.
         id: ResourceId,
-        /// The queue whose next submission contains the upload.
+        /// The queue that will do the work.
         queue: QueueId,
+        /// The command list, if the recording says it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        list: Option<ListId>,
     },
     /// A view outside the control of the code under test keeps `id` alive.
     Pinned {
@@ -155,18 +163,33 @@ pub enum Input {
         /// The resource.
         id: ResourceId,
     },
-    /// The application submitted everything recorded for `queue` so far.
+    /// The application submitted a command list, or else everything recorded for `queue`
+    /// so far without naming a list.
+    ///
+    /// A list that has been submitted can be submitted again, with another
+    /// [`SubmissionId`]. It then does the same work once more. Once something else is
+    /// recorded for it, it is a new list with the same number.
     Submitted {
         /// The queue.
         queue: QueueId,
-        /// The name of this piece of work.
+        /// The name of this submission. If several lists go to the queue at once, there
+        /// is one record for each, in their order and with the same name.
         submission: SubmissionId,
+        /// The command list, if the recording says it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        list: Option<ListId>,
     },
-    /// The application threw away everything recorded for `queue` since the last
-    /// submission. The GPU never sees it.
+    /// The application threw away what was recorded for a command list, or else
+    /// everything recorded for `queue` since the last submission without naming a list.
+    ///
+    /// The GPU never sees it. If the list was submitted before, that work still runs. It
+    /// just will not be submitted again.
     Discarded {
         /// The queue.
         queue: QueueId,
+        /// The command list, if the recording says it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        list: Option<ListId>,
     },
     /// The GPU finished a submission. Record this before anything that the code
     /// does because of it, for example where it reads the fence.
@@ -263,6 +286,24 @@ pub enum Outcome {
         /// The resource.
         resource: ResourceId,
     },
+    /// This is the slot that a command list uses for a resource.
+    ///
+    /// It names the slot for all uses of the resource in this list that were recorded
+    /// since the last such report. If there are none, the list was changed, and uses this
+    /// slot instead of the one reported last.
+    SlotUsed {
+        /// The resource.
+        resource: ResourceId,
+        /// The queue that the list is for.
+        queue: QueueId,
+        /// The command list, if the uses name one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        list: Option<ListId>,
+        /// The heap that holds the slot.
+        heap: HeapId,
+        /// Start of the slot in the heap.
+        offset: u64,
+    },
     /// Zeros are being copied over a range.
     ZeroingIssued {
         /// The queue that copies.
@@ -355,7 +396,7 @@ fn unpair(word: u64) -> (u32, u32) {
 }
 
 /// Types below are inputs, from here on outcomes, both reserved for `ugv`.
-const FIRST_OUTCOME: u16 = 0x100;
+pub(crate) const FIRST_OUTCOME: u16 = 0x100;
 /// Types from here on belong to projects.
 pub(crate) const FIRST_CUSTOM: u16 = 0x8000;
 
@@ -420,20 +461,31 @@ pub(crate) fn encode_input(seq: u64, at_ns: u64, input: &Input) -> Words {
         Input::RangeAssigned { id, start, bytes } => body(2, 0, [id.0, start.bytes(), bytes, 0, 0]),
         Input::Covered { id, by } => body(3, 0, [id.0, by.0, 0, 0, 0]),
         Input::Uncovered { id, by } => body(4, 0, [id.0, by.0, 0, 0, 0]),
-        Input::FirstUse { id, queue, kind } => {
+        Input::FirstUse {
+            id,
+            queue,
+            kind,
+            list,
+        } => {
             let kind = match kind {
                 UseKind::Upload => 0,
                 UseKind::View => 1,
                 UseKind::Barrier => 2,
                 UseKind::Copy => 3,
             };
-            body(5, queue.0, [id.0, kind, 0, 0, 0])
+            body(5, queue.0, [id.0, kind, ListId::word(list), 0, 0])
         }
-        Input::WholeUpload { id, queue } => body(6, queue.0, [id.0, 0, 0, 0, 0]),
+        Input::WholeUpload { id, queue, list } => {
+            body(6, queue.0, [id.0, 0, ListId::word(list), 0, 0])
+        }
         Input::Pinned { id } => body(7, 0, [id.0, 0, 0, 0, 0]),
         Input::Unpinned { id } => body(8, 0, [id.0, 0, 0, 0, 0]),
         Input::Released { id } => body(9, 0, [id.0, 0, 0, 0, 0]),
-        Input::Submitted { queue, submission } => body(10, queue.0, [submission.0, 0, 0, 0, 0]),
+        Input::Submitted {
+            queue,
+            submission,
+            list,
+        } => body(10, queue.0, [submission.0, 0, ListId::word(list), 0, 0]),
         Input::FenceCompleted {
             queue,
             submission,
@@ -444,7 +496,7 @@ pub(crate) fn encode_input(seq: u64, at_ns: u64, input: &Input) -> Words {
             requested_bytes,
         } => body(12, pool.0, [requested_bytes, 0, 0, 0, 0]),
         Input::Maintenance => body(13, 0, [0; 5]),
-        Input::Discarded { queue } => body(14, queue.0, [0; 5]),
+        Input::Discarded { queue, list } => body(14, queue.0, [0, 0, ListId::word(list), 0, 0]),
     }
 }
 
@@ -488,6 +540,17 @@ pub(crate) fn encode_outcome(seq: u64, at_ns: u64, outcome: &Outcome) -> Words {
                 0,
             ],
         ),
+        Outcome::SlotUsed {
+            resource,
+            queue,
+            list,
+            heap,
+            offset,
+        } => body(
+            10,
+            queue.0,
+            [resource.0, heap.0, offset, ListId::word(list), 0],
+        ),
     }
 }
 
@@ -501,6 +564,7 @@ pub(crate) fn decode(words: &Words) -> Result<Record, &'static str> {
     let small = (header >> 32) as u32;
     let queue = QueueId(small);
     let id = ResourceId(a);
+    let list = ListId::new(c);
     if kind >= FIRST_OUTCOME {
         let outcome = decode_outcome(kind - FIRST_OUTCOME, words);
         return Ok(outcome.map_or_else(|| raw(words), Record::Outcome));
@@ -559,14 +623,16 @@ pub(crate) fn decode(words: &Words) -> Result<Record, &'static str> {
                 3 => UseKind::Copy,
                 _ => return Err("use kind"),
             },
+            list,
         },
-        6 => Input::WholeUpload { id, queue },
+        6 => Input::WholeUpload { id, queue, list },
         7 => Input::Pinned { id },
         8 => Input::Unpinned { id },
         9 => Input::Released { id },
         10 => Input::Submitted {
             queue,
             submission: SubmissionId(a),
+            list,
         },
         11 => Input::FenceCompleted {
             queue,
@@ -578,7 +644,7 @@ pub(crate) fn decode(words: &Words) -> Result<Record, &'static str> {
             requested_bytes: a,
         },
         13 => Input::Maintenance,
-        14 => Input::Discarded { queue },
+        14 => Input::Discarded { queue, list },
         _ => return Ok(raw(words)),
     }))
 }
@@ -632,6 +698,13 @@ fn decode_outcome(kind: u16, words: &Words) -> Option<Outcome> {
             dead_bytes: c,
             free_bytes: d,
         }),
+        10 => Outcome::SlotUsed {
+            resource,
+            queue: QueueId((header >> 32) as u32),
+            list: ListId::new(d),
+            heap: HeapId(b),
+            offset: c,
+        },
         _ => return None,
     })
 }

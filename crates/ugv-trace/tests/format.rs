@@ -12,6 +12,7 @@ fn sample() -> Recording {
     let by = ResourceId(8);
     let (queue, heap, pool) = (QueueId(1), HeapId(3), PoolId(1));
     let submission = SubmissionId(5);
+    let list = ListId::new(9);
     let desc = ResourceDesc {
         bytes: 5_000_000,
         alignment: 65_536,
@@ -37,11 +38,25 @@ fn sample() -> Recording {
         Input::RangeAssigned { id, start, bytes },
         Input::Covered { id, by },
         Input::Uncovered { id, by },
-        Input::WholeUpload { id, queue },
+        Input::WholeUpload { id, queue, list },
+        Input::WholeUpload {
+            id,
+            queue,
+            list: None,
+        },
         Input::Pinned { id },
         Input::Unpinned { id },
         Input::Released { id },
-        Input::Submitted { queue, submission },
+        Input::Submitted {
+            queue,
+            submission,
+            list,
+        },
+        Input::Submitted {
+            queue,
+            submission,
+            list: None,
+        },
         Input::FenceCompleted {
             queue,
             submission,
@@ -52,9 +67,17 @@ fn sample() -> Recording {
             requested_bytes: 1 << 40,
         },
         Input::Maintenance,
-        Input::Discarded { queue },
+        Input::Discarded { queue, list },
+        Input::Discarded { queue, list: None },
     ];
-    inputs.extend(kinds.map(|kind| Input::FirstUse { id, queue, kind }));
+    for list in [list, None] {
+        inputs.extend(kinds.map(|kind| Input::FirstUse {
+            id,
+            queue,
+            kind,
+            list,
+        }));
+    }
     let (resource, offset, bytes) = (id, 65_536, 131_072);
     let outcomes = vec![
         Outcome::HeapCreated {
@@ -94,6 +117,20 @@ fn sample() -> Recording {
             // Too large for a floating-point number.
             free_bytes: u64::MAX,
         }),
+        Outcome::SlotUsed {
+            resource,
+            queue,
+            list,
+            heap,
+            offset,
+        },
+        Outcome::SlotUsed {
+            resource,
+            queue,
+            list: None,
+            heap,
+            offset,
+        },
     ];
     let raw = |kind| OtherRecord::Raw {
         kind,
@@ -244,6 +281,15 @@ fn errors_say_what_is_wrong() {
         line(pool),
         "recording is damaged: a record names a pool that the settings do not have"
     );
+    // 0 means in the binary form that nothing is said.
+    let nothing = line(r#"{"type":"submitted","queue":0,"submission":1,"list":0}"#);
+    assert!(nothing.contains("nonzero"), "{nothing}");
+    // A record of a type that is known would look like one that is not.
+    for number in [1, 14, 257, 266] {
+        let text = format!(r##"{{"type":"#{number}"}}"##);
+        let expected = format!("line 2: `#{number}` has a name: use it");
+        assert_eq!(line(&text), expected);
+    }
     let odd = r#"{"type":"resource-created","id":1,"desc":{"bytes":8,"alignment":3}}"#;
     assert_eq!(line(odd), "line 2: bad alignment");
     assert_eq!(
@@ -312,9 +358,7 @@ fn the_generator_covers_every_kind_of_input_in_every_layout() {
             let name = format!("{:?}", r.what);
             seen.insert(name.split([' ', '{']).next().unwrap().to_owned());
         }
-        // Work is thrown away only on the compute queue, in some of the seeds.
-        seen.remove("Discarded");
-        assert_eq!(seen.len(), 12, "{seen:?}");
+        assert_eq!(seen.len(), 13, "{seen:?}");
         assert_eq!(trace.queues(), settings.layout.queues);
         let times: Vec<u64> = trace.records().iter().map(|r| r.at_ns).collect();
         assert!(times.is_sorted());
@@ -331,23 +375,27 @@ fn most_resources_are_shared_while_a_queue_is_late() {
         assert_eq!(trace, Scenario::Sharing.quick(seed));
         assert_eq!(trace.queues(), Sharing::quick(seed).layout.queues);
         // On which queues work that uses a resource is running.
-        let mut open: BTreeMap<QueueId, Vec<ResourceId>> = BTreeMap::new();
+        let mut lists: BTreeMap<Option<ListId>, Vec<ResourceId>> = BTreeMap::new();
         let mut running: BTreeMap<(QueueId, SubmissionId), Vec<ResourceId>> = BTreeMap::new();
         let (mut created, mut shared, mut late) = (0, BTreeSet::<ResourceId>::new(), 0);
         for r in trace.records() {
             match r.what {
                 Input::ResourceCreated { .. } => created += 1,
-                Input::FirstUse { id, queue, .. } | Input::WholeUpload { id, queue } => {
-                    open.entry(queue).or_default().push(id);
+                Input::FirstUse { id, list, .. } | Input::WholeUpload { id, list, .. } => {
+                    lists.entry(list).or_default().push(id);
                 }
-                Input::Submitted { queue, submission } => {
-                    let ids = open.remove(&queue).unwrap_or_default();
+                Input::Submitted {
+                    queue,
+                    submission,
+                    list,
+                } => {
+                    let ids = lists.get(&list).cloned().unwrap_or_default();
                     for ((other, _), used) in &running {
                         if *other != queue {
                             shared.extend(ids.iter().filter(|id| used.contains(id)));
                         }
                     }
-                    running.insert((queue, submission), ids);
+                    running.entry((queue, submission)).or_default().extend(ids);
                 }
                 Input::FenceCompleted {
                     queue,
@@ -393,8 +441,8 @@ fn shared_queues_have_a_long_job_second_pins_and_overwrites() {
             .collect();
         assert_eq!(long.len(), 1, "seed {seed}");
         let begin = records.iter().position(|r| {
-            let (queue, submission) = long[0];
-            r.what == Input::Submitted { queue, submission }
+            matches!(r.what, Input::Submitted { queue, submission, .. }
+                if (queue, submission) == long[0])
         });
         let on = |input: &Input| match *input {
             Input::Submitted { queue, .. } => Some(queue),
@@ -420,10 +468,11 @@ fn shared_queues_have_a_long_job_second_pins_and_overwrites() {
                     id,
                     queue,
                     kind: UseKind::View,
+                    ..
                 } => {
                     readers.entry(id).or_default().insert(queue);
                 }
-                Input::FirstUse { id, queue, .. } | Input::WholeUpload { id, queue } => {
+                Input::FirstUse { id, queue, .. } | Input::WholeUpload { id, queue, .. } => {
                     let read = readers.remove(&id).unwrap_or_default();
                     overwrites += u32::from(read.iter().any(|q| *q != queue));
                 }
@@ -437,40 +486,106 @@ fn shared_queues_have_a_long_job_second_pins_and_overwrites() {
     }
 }
 
-/// Uses can wait for their submission for seconds, or never get there.
+/// Command lists are recorded at the same time, stay open for seconds, are thrown away,
+/// go to the queue together or twice. What is submitted again is still in use.
 #[test]
-fn streaming_holds_work_back_and_throws_some_away() {
-    let (mut held, mut discarded, mut uploads, mut twice) = (0, 0, 0, 0);
-    for seed in [1, 4, 7, 10, 13, 16] {
-        let settings = Streaming::quick(seed);
-        assert_eq!(settings.layout.queues, 3);
-        let mut since = None;
-        let mut uploading = false;
-        let mut pinned = None;
-        for r in streaming(settings).records() {
-            match r.what {
-                Input::FirstUse { queue, .. } if queue.0 == 2 => {
-                    since.get_or_insert(r.at_ns);
+fn several_command_lists_are_open_for_a_queue() {
+    use std::collections::{BTreeMap, BTreeSet};
+    use ugv_trace::synth::Scenario;
+
+    #[derive(Default)]
+    struct List {
+        uses: Vec<ResourceId>,
+        uploads: bool,
+        since: u64,
+        submitted: u32,
+        /// Something it uses went away after it was submitted.
+        stale: bool,
+    }
+    for scenario in Scenario::ALL {
+        let mut found: BTreeMap<&str, u32> = BTreeMap::new();
+        for seed in 1..=3 {
+            let trace = scenario.quick(seed);
+            let mut lists: BTreeMap<(QueueId, ListId), List> = BTreeMap::new();
+            // Used by an open list and by one that was thrown away in the meantime.
+            let mut both: BTreeSet<ResourceId> = BTreeSet::new();
+            let mut gone: BTreeSet<ResourceId> = BTreeSet::new();
+            let mut last = None;
+            let mut pinned = None;
+            for r in trace.records() {
+                let mut count = |what, yes| *found.entry(what).or_default() += u32::from(yes);
+                match r.what {
+                    Input::FirstUse {
+                        id, queue, list, ..
+                    }
+                    | Input::WholeUpload { id, queue, list } => {
+                        let key = (queue, list.expect("a list for every use"));
+                        let new = List {
+                            since: r.at_ns,
+                            ..List::default()
+                        };
+                        let list = lists.entry(key).or_insert(new);
+                        assert_eq!(list.submitted, 0, "numbers are not used twice");
+                        list.uses.push(id);
+                        list.uploads |= matches!(r.what, Input::WholeUpload { .. });
+                        let open = |((q, _), l): &(&(QueueId, ListId), &List)| {
+                            *q == queue && l.submitted == 0
+                        };
+                        count("two open", lists.iter().filter(open).count() > 1);
+                    }
+                    Input::Submitted {
+                        queue,
+                        submission,
+                        list,
+                    } => {
+                        let list = lists.entry((queue, list.unwrap())).or_default();
+                        assert!(!list.stale, "{scenario:?}, seed {seed}, {r:?}");
+                        list.submitted += 1;
+                        count("submitted twice", list.submitted == 2);
+                        count("together", last.replace(submission) == Some(submission));
+                        let held = !list.uses.is_empty() && r.at_ns - list.since > 2_000_000_000;
+                        count("held", held);
+                        let ended = list.uses.iter().any(|id| gone.contains(id));
+                        count("held, thrown away and gone", ended);
+                    }
+                    Input::Discarded { queue, list } => {
+                        let list = lists.remove(&(queue, list.unwrap())).unwrap_or_default();
+                        count("reset", list.submitted > 0);
+                        if list.submitted == 0 {
+                            count("thrown away", !list.uses.is_empty());
+                            count("upload thrown away", list.uploads);
+                            let open = lists.values().filter(|l| l.submitted == 0);
+                            let held: BTreeSet<_> = open.flat_map(|l| &l.uses).collect();
+                            let used = list.uses.iter().filter(|id| held.contains(id));
+                            both.extend(used);
+                        }
+                    }
+                    Input::Covered { id, .. } | Input::Released { id } => {
+                        gone.extend(both.take(&id));
+                        for list in lists.values_mut().filter(|l| l.submitted > 0) {
+                            list.stale |= list.uses.contains(&id);
+                        }
+                    }
+                    Input::Pinned { id } => {
+                        count("pinned twice", pinned.replace(id) == Some(id));
+                    }
+                    _ => {}
                 }
-                Input::Submitted { queue, .. } if queue.0 == 2 => {
-                    held += u32::from(since.take().is_some_and(|t| r.at_ns - t > 2_000_000_000));
-                }
-                Input::Discarded { queue } if queue.0 == 2 => {
-                    discarded += 1;
-                    since = None;
-                }
-                Input::WholeUpload { queue, .. } if queue.0 == 1 => uploading = true,
-                Input::Submitted { queue, .. } if queue.0 == 1 => uploading = false,
-                Input::Discarded { .. } => {
-                    uploads += u32::from(std::mem::take(&mut uploading));
-                }
-                Input::Pinned { id } => {
-                    twice += u32::from(pinned.replace(id) == Some(id));
-                }
-                _ => {}
             }
         }
+        let missing = |what: &&str| found.get(what).is_none_or(|n| *n == 0);
+        let mut expected = vec![
+            "two open",
+            "submitted twice",
+            "together",
+            "thrown away",
+            "reset",
+            "pinned twice",
+        ];
+        if scenario == Scenario::Streaming {
+            expected.extend(["held", "upload thrown away", "held, thrown away and gone"]);
+        }
+        let missing: Vec<_> = expected.into_iter().filter(missing).collect();
+        assert!(missing.is_empty(), "{scenario:?}: {missing:?} in {found:?}");
     }
-    assert!(held > 0 && discarded > 0, "{held}, {discarded}");
-    assert!(uploads > 0 && twice > 0, "{uploads}, {twice}");
 }

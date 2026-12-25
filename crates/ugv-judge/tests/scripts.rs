@@ -2,8 +2,8 @@
 
 use std::cell::Cell;
 use ugv_core::{
-    Access, AccessKind, BackendError, BackendOp, Call, Event, Observed, Observer, PlacementId,
-    QueuePoints, Stage, StaleCause,
+    Access, AccessKind, BackendError, BackendOp, Call, Earlier, Event, Observed, Observer,
+    PlacementId, QueuePoints, Stage, StaleCause,
 };
 use ugv_judge::{Judge, JudgeConfig, Rule, Status, Verdict};
 use ugv_trace::{
@@ -1893,8 +1893,9 @@ fn unordered(s: &Script, writer: (QueueId, u64), reader: (QueueId, u64)) {
         queue: writer.0,
         point: writer.1,
         placement: PlacementId(1),
-        reader: reader.0,
-        read_at: reader.1,
+        other: reader.0,
+        other_at: reader.1,
+        earlier: Earlier::Reads,
     });
 }
 

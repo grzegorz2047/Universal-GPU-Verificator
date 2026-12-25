@@ -88,10 +88,12 @@ impl Subject for Reference {
             Input::Pinned { id } => self.books().pin(id),
             Input::Unpinned { id } => self.books().unpin(id),
             Input::Released { id } => self.books().release(id),
-            Input::WholeUpload { id, queue } => {
+            Input::WholeUpload { id, queue, .. } => {
                 self.books().record(id, queue, AccessKind::WriteAll);
             }
-            Input::FirstUse { id, queue, kind } => {
+            Input::FirstUse {
+                id, queue, kind, ..
+            } => {
                 let kind = match kind {
                     UseKind::Upload => AccessKind::WritePart,
                     UseKind::View | UseKind::Copy => AccessKind::Read,
@@ -100,7 +102,7 @@ impl Subject for Reference {
                 self.books().record(id, queue, kind);
             }
             Input::Submitted { queue, .. } => self.submit(queue),
-            Input::Discarded { queue } => self.books().throw_away(queue.0 as usize),
+            Input::Discarded { queue, .. } => self.books().throw_away(queue.0 as usize),
             // Addresses do not matter here, and the backend tells the rest.
             _ => {}
         }

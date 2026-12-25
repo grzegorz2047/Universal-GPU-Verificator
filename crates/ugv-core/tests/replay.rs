@@ -21,7 +21,7 @@ struct Naive {
 struct State {
     sizes: BTreeMap<ResourceId, (PoolId, u64)>,
     slots: BTreeMap<ResourceId, (HeapId, PlacementId, u64)>,
-    work: BTreeMap<QueueId, Vec<Access>>,
+    work: BTreeMap<(QueueId, Option<ListId>), Vec<Access>>,
     signaled: BTreeMap<QueueId, u64>,
 }
 
@@ -67,23 +67,36 @@ impl Naive {
 impl Subject for Naive {
     fn input(&self, input: &Input) {
         let state = &mut *self.state.lock().unwrap();
-        let (id, queue, kind) = match *input {
+        let (id, list, kind) = match *input {
             Input::ResourceCreated { id, desc } => {
                 state.sizes.insert(id, (desc.pool, desc.bytes));
                 return;
             }
             Input::Covered { id, .. } | Input::Released { id } => return self.free(state, id),
-            Input::WholeUpload { id, queue } => (id, queue, AccessKind::WriteAll),
-            Input::FirstUse { id, queue, kind } => {
+            Input::WholeUpload { id, queue, list } => (id, (queue, list), AccessKind::WriteAll),
+            Input::FirstUse {
+                id,
+                queue,
+                kind,
+                list,
+            } => {
                 let kind = match kind {
                     UseKind::Barrier => AccessKind::Touch,
                     UseKind::Upload => AccessKind::WritePart,
                     UseKind::View | UseKind::Copy => AccessKind::Read,
                 };
-                (id, queue, kind)
+                (id, (queue, list), kind)
             }
-            Input::Submitted { queue, .. } => {
-                let accesses = &state.work.remove(&queue).unwrap_or_default()[..];
+            Input::Discarded { queue, list } => {
+                state.work.remove(&(queue, list));
+                return;
+            }
+            Input::Submitted { queue, list, .. } => {
+                // The work stays there, in case it is submitted again.
+                let accesses = &state.work.get(&(queue, list)).cloned().unwrap_or_default()[..];
+                if list.is_none() {
+                    state.work.remove(&(queue, list));
+                }
                 let gpu = &self.harness.backend;
                 // Every queue waits for everything on the others.
                 for (&on, &value) in &state.signaled {
@@ -99,7 +112,7 @@ impl Subject for Naive {
         if let Some(placement) = self.slot(state, id) {
             state
                 .work
-                .entry(queue)
+                .entry(list)
                 .or_default()
                 .push(Access { placement, kind });
         }
@@ -524,7 +537,10 @@ fn a_step_sees_fences_that_finish_while_it_runs() {
     struct Polls(Arc<dyn Backend>, Arc<Mutex<Vec<u64>>>);
     impl Subject for Polls {
         fn input(&self, input: &Input) {
-            if let Input::Submitted { queue, submission } = *input {
+            if let Input::Submitted {
+                queue, submission, ..
+            } = *input
+            {
                 let work = Work {
                     accesses: &[],
                     token: 0,
@@ -561,9 +577,17 @@ fn a_step_sees_fences_that_finish_while_it_runs() {
                     id,
                     queue,
                     kind: UseKind::View,
+                    list: None,
                 },
             ),
-            (0, Input::Submitted { queue, submission }),
+            (
+                0,
+                Input::Submitted {
+                    queue,
+                    submission,
+                    list: None,
+                },
+            ),
             (step, Input::Maintenance),
             (
                 step + late,
@@ -703,7 +727,13 @@ fn a_live_step_sees_one_state_of_the_gpu() {
     let inputs = (0..500).map(|i| {
         let queue = QueueId(0);
         let submission = SubmissionId(i);
-        (i * 2 * MS, Input::Submitted { queue, submission })
+        let list = None;
+        let submitted = Input::Submitted {
+            queue,
+            submission,
+            list,
+        };
+        (i * 2 * MS, submitted)
     });
     let done = (0..500).map(|i| Input::FenceCompleted {
         queue: QueueId(0),

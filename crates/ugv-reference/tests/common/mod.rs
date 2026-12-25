@@ -86,10 +86,10 @@ struct State {
 impl State {
     fn input(&mut self, at_ns: Nanos, input: &Input) {
         match *input {
-            Input::FirstUse { id, queue, .. } | Input::WholeUpload { id, queue } => {
+            Input::FirstUse { id, queue, .. } | Input::WholeUpload { id, queue, .. } => {
                 self.open.entry(queue).or_default().insert(id);
             }
-            Input::Submitted { queue, .. } | Input::Discarded { queue } => {
+            Input::Submitted { queue, .. } | Input::Discarded { queue, .. } => {
                 for id in self.open.remove(&queue).unwrap_or_default() {
                     if let Some(at) = self.dead.get_mut(&id) {
                         *at = at_ns;

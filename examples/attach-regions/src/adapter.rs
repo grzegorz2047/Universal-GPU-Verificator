@@ -78,10 +78,12 @@ impl Subject for Adapter {
             Input::Unpinned { id } => {
                 state.change(id, |known| known.pins = known.pins.saturating_sub(1));
             }
-            Input::WholeUpload { id, queue } => {
+            Input::WholeUpload { id, queue, .. } => {
                 state.use_resource(id, queue.0, AccessKind::WriteAll);
             }
-            Input::FirstUse { id, queue, kind } => {
+            Input::FirstUse {
+                id, queue, kind, ..
+            } => {
                 let kind = match kind {
                     UseKind::Upload => AccessKind::WritePart,
                     UseKind::View | UseKind::Copy => AccessKind::Read,
@@ -90,7 +92,7 @@ impl Subject for Adapter {
                 state.use_resource(id, queue.0, kind);
             }
             Input::Submitted { queue, .. } => state.regions.submit(queue.0 as usize),
-            Input::Discarded { queue } => state.regions.throw_away(queue.0 as usize),
+            Input::Discarded { queue, .. } => state.regions.throw_away(queue.0 as usize),
             _ => {}
         }
     }
