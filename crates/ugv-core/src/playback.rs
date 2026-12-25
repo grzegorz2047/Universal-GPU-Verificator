@@ -3,11 +3,13 @@ use crate::{
     Access, AccessKind, BackendOp, Clock, Journal, Nanos, Observed, Observer, PlacementId,
     ReplayError, Stage, VirtualClock,
 };
+use completions::Reach;
 use plan::Plan;
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use ugv_trace::{Content, HeapId, Input, Outcome, QueueId, Record, Recording, SubmissionId};
+use ugv_trace::{Content, HeapId, Input, Outcome, QueueId, Record, Recording};
 
+mod completions;
 mod plan;
 
 /// Shows a recording to observers as if they had watched the code that made it.
@@ -26,7 +28,9 @@ mod plan;
 ///   submitted again uses the same slots again.
 /// * A completed fence counts as known to the code at that moment, and as proof
 ///   that all earlier work on the same queue is finished. It finishes what was
-///   submitted with this number so far.
+///   submitted with this number so far. But if there are several completions for several
+///   lists with the same number, each finishes one list, in the order of the submissions,
+///   and only [perhaps](BackendOp::PerhapsFinished) the others, too.
 /// * Zeroing and waits between queues are not derived. So nothing is said about reads
 ///   of old contents or about writes that do not wait for earlier work.
 /// * [`Stage::Finish`] comes at the end if the recording contains
@@ -57,7 +61,16 @@ mod plan;
 /// * no slot is named, the slot was freed before the submission, and right after the
 ///   submission, the resource gets another one or memory is refused. Then the program
 ///   perhaps looks for memory only when it submits;
-/// * the use has no list, and its slot is freed before the submission.
+/// * the use has no list, and its slot is freed before the submission;
+/// * a [`SlotUsed`](Outcome::SlotUsed) that was perhaps meant for the use says nothing,
+///   because the resource has no such slot. Then every slot that the resource has at that
+///   time or gets later is possible, until there is another name. The same goes for a use
+///   that comes after it in the same list. If the resource has the slot, but the list has
+///   no use of it, that concerns all uses of the resource without a name. Each such record
+///   is reported as [`NameIgnored`](BackendOp::NameIgnored);
+/// * the first name for a use comes after the submission, and the slot was allocated after
+///   it, although the resource had one before or something else was submitted or recorded
+///   about it in between. It names the slot for the next submission for certain.
 ///
 /// [`Recorded`](BackendOp::Recorded) and [`RecordedOver`](BackendOp::RecordedOver) tell
 /// which slots have to stay for work that is not submitted yet, in the same way. They are
@@ -90,7 +103,7 @@ pub fn play_back(
         slots: BTreeMap::new(),
         points: vec![0; queues],
         finished: vec![0; queues],
-        submissions: BTreeMap::new(),
+        reaches: completions::reaches(&records),
     };
     for (at, r) in records.iter().enumerate() {
         clock.sleep_until(r.at_ns);
@@ -128,7 +141,8 @@ struct Player<'a> {
     slots: BTreeMap<(HeapId, u64), PlacementId>,
     points: Vec<u64>,
     finished: Vec<u64>,
-    submissions: BTreeMap<(QueueId, SubmissionId), u64>,
+    /// What the completions finish, by record.
+    reaches: BTreeMap<usize, Reach>,
 }
 
 impl Player<'_> {
@@ -138,17 +152,17 @@ impl Player<'_> {
 
     fn input(&mut self, at: usize, input: &Input) {
         match *input {
-            Input::Submitted {
-                queue, submission, ..
-            } => self.submitted(at, queue, submission),
-            Input::FenceCompleted {
-                queue, submission, ..
-            } => self.completed(queue, submission),
+            Input::Submitted { queue, .. } => self.submitted(at, queue),
+            Input::FenceCompleted { queue, .. } => {
+                if let Some(reach) = self.reaches.remove(&at) {
+                    self.completed(queue, reach);
+                }
+            }
             _ => {}
         }
     }
 
-    fn submitted(&mut self, at: usize, queue: QueueId, submission: SubmissionId) {
+    fn submitted(&mut self, at: usize, queue: QueueId) {
         let index = queue.0 as usize;
         let Some(point) = self.points.get_mut(index) else {
             return;
@@ -157,7 +171,6 @@ impl Player<'_> {
         after[index] = *point;
         *point += 1;
         let point = *point;
-        self.submissions.insert((queue, submission), point);
         let assumed = self.slots.values().map(|&placement| Access {
             placement,
             kind: AccessKind::Touch,
@@ -180,27 +193,30 @@ impl Player<'_> {
         });
     }
 
-    fn completed(&mut self, queue: QueueId, submission: SubmissionId) {
-        let Some(&point) = self.submissions.get(&(queue, submission)) else {
+    fn completed(&mut self, queue: QueueId, reach: Reach) {
+        let Some(finished) = self.finished.get_mut(queue.0 as usize) else {
             return;
         };
-        let finished = &mut self.finished[queue.0 as usize];
-        if point <= *finished {
-            return;
+        if reach.certain > *finished {
+            let point = reach.certain;
+            *finished = point;
+            let value = point;
+            self.op(BackendOp::FenceReached {
+                queue,
+                value,
+                point,
+                at_ns: self.now,
+            });
+            self.op(BackendOp::FenceObserved {
+                queue,
+                value,
+                finished: self.finished.clone(),
+            });
         }
-        *finished = point;
-        let value = point;
-        self.op(BackendOp::FenceReached {
-            queue,
-            value,
-            point,
-            at_ns: self.now,
-        });
-        self.op(BackendOp::FenceObserved {
-            queue,
-            value,
-            finished: self.finished.clone(),
-        });
+        let point = reach.perhaps;
+        if self.finished[queue.0 as usize] < point {
+            self.op(BackendOp::PerhapsFinished { queue, point });
+        }
     }
 
     fn outcome(&mut self, outcome: &Outcome) {

@@ -2,8 +2,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
-use ugv_core::{Event, Nanos};
-use ugv_trace::{Content, Contents, Recording, ResourceId};
+use ugv_core::{Event, Misnamed, Nanos};
+use ugv_trace::{Content, Contents, HeapId, ListId, QueueId, Recording, ResourceId};
 
 /// A rule that code under test must keep.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -130,6 +130,58 @@ pub struct Verdict {
     /// The open cases, like the violations. The message says what is not certain, and
     /// which field in the recording would settle it.
     pub open_cases: Vec<Violation>,
+    /// How many records `slot-used` say nothing, because the resource has no such slot or
+    /// nothing in the list uses it. The program that writes the recording is wrong there.
+    /// What such a record was perhaps meant for can only be an open case.
+    pub ignored_names: u64,
+    /// The first of them, as many as violations are listed for a rule.
+    pub first_ignored_names: Vec<IgnoredName>,
+}
+
+/// A record [`SlotUsed`](ugv_trace::Outcome::SlotUsed) that says nothing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct IgnoredName {
+    /// The sequence number of the record.
+    pub seq: u64,
+    /// Its time.
+    pub at_ns: Nanos,
+    /// The resource that it names.
+    pub resource: ResourceId,
+    /// The queue that it names.
+    pub queue: QueueId,
+    /// The command list that it names.
+    pub list: Option<ListId>,
+    /// The heap that it names.
+    pub heap: HeapId,
+    /// The start of the slot in the heap that it names.
+    pub offset: u64,
+    /// What is wrong.
+    pub why: Misnamed,
+}
+
+impl fmt::Display for IgnoredName {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self {
+            resource,
+            queue,
+            heap,
+            offset,
+            ..
+        } = self;
+        let list = self.list.map_or_else(
+            || "work without a list".to_owned(),
+            |list| format!("list {}", list.number()),
+        );
+        write!(
+            f,
+            "`slot-used` says that {list} for {queue} uses {resource} at {offset:#x} of {heap}, but "
+        )?;
+        match self.why {
+            Misnamed::NoSlot => write!(f, "no slot begins there"),
+            Misnamed::SlotOf(owner) => write!(f, "that slot belongs to {owner}"),
+            Misnamed::NoUse => write!(f, "no use of {resource} is recorded there before"),
+        }
+    }
 }
 
 impl Verdict {

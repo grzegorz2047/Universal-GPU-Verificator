@@ -99,10 +99,17 @@
 //! with what would settle it, and does not change the [`Status`]. If the same slot turns
 //! out to be a violation for another reason, the open case is dropped.
 //!
+//! * A `slot-used` that says nothing is counted in [`Verdict::ignored_names`]. The uses that
+//!   it was perhaps meant for can mean every slot of the resource.
+//! * If several lists have the same submission number and a completion each, the first one
+//!   can also be the end of all of them. So memory of a later list that is reused between
+//!   the completions is an open case. Rule 3 counts from the completion of the list.
+//!
 //! A replay has open cases only for a `ResourceEnded` that comes when a new resource has
 //! the same id: as long as both have a slot that is not dead, either can be meant.
 //! Until there is a report for each, rule 3 blames nobody for them, and the dead memory
-//! is not compared with the figures.
+//! is not compared with the figures. If one of them loses its last slot, that explains one
+//! of the reports.
 //!
 //! ## Pinned resources
 //!
@@ -215,11 +222,13 @@
 //!   it. Without such a completion, a slot that is never reclaimed is not noticed.
 //! * Heaps destroyed after the submission but before the fence, because freeing may come
 //!   before the fence.
-//! * Memory that is given away between two completions with the same `submission`. The
-//!   first one counts as the end of everything that was submitted with this number until
+//! * Memory that is given away after the first of several completions with the same
+//!   `submission`, if the recording ends or is cut off before the second one. A single
+//!   completion counts as the end of everything that was submitted with this number until
 //!   then.
-//! * A `slot-used` that names a slot which the resource does not have, or a list without
-//!   a use of the resource. It is ignored.
+//! * Dead memory that stays until the last of several completions with the same
+//!   `submission`, although the first one meant all lists.
+//! * A `slot-used` that names the wrong slot, if the resource has that one, too.
 //! * The memory figures of snapshots. They are compared in a replay only.
 //! * If the recording does not say what a submission uses, everything allocated at
 //!   that time counts as used. Code that reuses memory at once because it knows
@@ -254,7 +263,7 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 use ugv_core::{Event, Observer};
 
 pub use custom::CustomRule;
-pub use verdict::{JudgeConfig, Rule, Status, Verdict, Violation};
+pub use verdict::{IgnoredName, JudgeConfig, Rule, Status, Verdict, Violation};
 pub use work::{WAITING, WorkConfig, WorkMeter, WorkSample, judge_work};
 
 /// Watches one run and applies rules 1 to 4.

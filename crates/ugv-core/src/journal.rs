@@ -1,7 +1,7 @@
 use crate::{Access, BackendError, Call, Clock, Nanos, PlacementId};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
-use ugv_trace::{HeapId, Input, Outcome, PoolId, QueueId, ResourceId};
+use ugv_trace::{HeapId, Input, ListId, Outcome, PoolId, QueueId, ResourceId};
 
 /// A position on every queue, by queue number. Position `n` means the `n`-th piece
 /// of work that was given to the queue, counting submissions and zeroing copies
@@ -48,11 +48,29 @@ pub enum Unclear {
     /// The use was recorded without a list, and what was recorded was thrown away before
     /// this submission. That could have been another list.
     Discarded,
+    /// Something is wrong with the record that names the slot. See [`Misnamed`]. Or it is
+    /// the first one, comes after the submission, and names a slot that was allocated
+    /// after it, too, although the resource had one before.
+    WrongName,
     /// The use can mean several slots of the resource, or none, and nothing says which.
     Slot,
     /// The use was recorded without a list, and the slot was freed before the submission.
     /// The work could have been thrown away.
     NoList,
+    /// Several lists have the same submission number, and there are several completions with
+    /// it. The first one can mean the first list or all of them.
+    Completion,
+}
+
+/// What is wrong with a [`SlotUsed`](Outcome::SlotUsed) that cannot be used.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Misnamed {
+    /// There is no slot in this place.
+    NoSlot,
+    /// The slot in this place belongs to another resource.
+    SlotOf(ResourceId),
+    /// The resource has the slot, but nothing that is recorded in this list uses it.
+    NoUse,
 }
 
 /// Something that happened at the backend.
@@ -193,6 +211,30 @@ pub enum BackendOp {
         heap_gone: bool,
         /// Why it is not certain.
         unclear: Option<Unclear>,
+    },
+    /// Only from [`play_back`](crate::play_back): the recording names a slot in a way that
+    /// says nothing. The uses that it was perhaps meant for are not certain.
+    NameIgnored {
+        /// The resource that is said to have the slot.
+        resource: ResourceId,
+        /// The queue.
+        queue: QueueId,
+        /// The command list.
+        list: Option<ListId>,
+        /// The heap.
+        heap: HeapId,
+        /// Start in the heap.
+        offset: u64,
+        /// What is wrong with it.
+        why: Misnamed,
+    },
+    /// Only from [`play_back`](crate::play_back): the completion just reported perhaps
+    /// means more work than [`FenceObserved`](Self::FenceObserved) says.
+    PerhapsFinished {
+        /// The queue.
+        queue: QueueId,
+        /// The last work that is perhaps finished.
+        point: u64,
     },
     /// A queue was told to signal its fence.
     Signaled {
