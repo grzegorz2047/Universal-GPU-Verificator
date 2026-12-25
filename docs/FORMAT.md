@@ -98,12 +98,18 @@ in an unknown heap, that is a violation; if `heaps` is not listed, nobody checks
 | `heaps` | every `heap-created`, `heap-destroyed` | rule 4 |
 | `lifetimes` | every `resource-ended`, `resource-revived` | rule 3 |
 | `shutdown` | a run to its end, where everything is freed; what is left was leaked | rule 4 |
-| `resources` | what the application does with resources: `resource-created` to `released` | replay |
+| `resources` | what the application does with resources: `resource-created` to `released` | replay, pins in rule 1 |
 | `zeroing`, `steps`, `snapshots` | the records of that name | comparisons, your own rules |
 
 Without `uses`, a submission is taken to use everything that is allocated at that
 moment. That is right for most code, and wrong for code that knows better and reuses
 memory which no submission ever touched.
+
+Rule 1 also says that a pinned resource keeps its memory. This is checked if the
+recording has `pinned` records and contains `resources`, besides what rule 1 needs
+anyway. A program may free pinned resources when it ends. So that nobody has to mark the
+end, such a `slot-freed` is a violation only if the application does something
+afterwards: any input but `fence-completed`, `out-of-memory` and `maintenance`.
 
 If the key is missing, the recording is taken to contain whatever is found in it,
 except `shutdown`, and the report says so.
@@ -130,8 +136,8 @@ its resource is not wanted any more but the memory cannot be reused yet.
 | 4 | `uncovered` | `id`, `by` | The range belongs to `id` again. |
 | 5 | `first-use` | `id`, `queue`, `kind` | First use by the next submission on the queue. |
 | 6 | `whole-upload` | `id`, `queue` | The next submission on the queue overwrites all of it. |
-| 7 | `pinned` | `id` | Something outside the code under test keeps it alive. |
-| 8 | `unpinned` | `id` | That is over. |
+| 7 | `pinned` | `id` | Something outside the code under test refers to it, for example a view. Its memory has to stay, even if it is covered or released. Pins count. |
+| 8 | `unpinned` | `id` | One pin is over. |
 | 9 | `released` | `id` | The application gave it up for good. |
 | 10 | `submitted` | `queue`, `submission` | Everything recorded for the queue so far was submitted. |
 | 11 | `fence-completed` | `queue`, `submission`, `delay_ns` | The GPU finished it, this long after the submission. |

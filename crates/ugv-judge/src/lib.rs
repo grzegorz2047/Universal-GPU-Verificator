@@ -17,7 +17,7 @@
 //!   destroying a resource or a heap while a queue uses it; zeroing memory that
 //!   other work uses, or writing memory that is still being zeroed, without one
 //!   waiting for the other. A check is counted each time used memory gets a new
-//!   resource or is zeroed.
+//!   resource or is zeroed. Pinned resources are part of this rule, too, see below.
 //! * **Rule 2** counts every wrong read that the fake GPU reports, also in memory
 //!   that was never reused: a queue that does not wait for an upload on another
 //!   one reads the wrong contents either way. A check is counted for each read of
@@ -25,12 +25,65 @@
 //! * **Rule 3** measures from the death of a resource, or from the moment a fence
 //!   covers the last work that used its slot. Time that passes while a call into
 //!   the code is open does not count, because the harness cannot run maintenance
-//!   then. Work without a later fence is never held against the code.
+//!   then. Work without a later fence is never held against the code. While a
+//!   resource is pinned it may stay, whatever the code has reported, and the time
+//!   starts again when the last pin is gone.
 //! * **Rule 4** compares reports with operations when no call is open. Within a
 //!   call, a report may come before or after its operation, but the reports among
 //!   themselves have to be in order: a slot is freed before it is given out again.
 //! * **Rule 5** compares the 8th busiest step of runs with more and more waiting
 //!   resources, see [`WorkSample::sustained`].
+//!
+//! ## Pinned resources
+//!
+//! While something outside of the code refers to a resource
+//! ([`Pinned`](ugv_trace::Input::Pinned) to
+//! [`Unpinned`](ugv_trace::Input::Unpinned)), its memory has to stay, even if the
+//! application covers or releases the resource. Without any pin, nothing of this
+//! section applies and no check is counted.
+//!
+//! * **What breaks the rule**: the slot is reported free, or what lies in it is
+//!   destroyed. Whichever comes first decides, and the two together are one
+//!   violation. If the code also ignores a fence with the same act, that is another
+//!   one. What counts is whether the resource was pinned at that moment.
+//! * **What is a check**: the last pin is taken back and the memory is still there,
+//!   or shutdown finds a pinned resource in its place. These checks count for rule 1
+//!   as a whole, so it can pass in a run in which no memory was reused.
+//! * **Pins count.** `Unpinned` without a pin does nothing. A second
+//!   [`ResourceCreated`](ugv_trace::Input::ResourceCreated) with the same id begins
+//!   a new resource without pins, and pins that come after it do not protect what
+//!   is left of the old one.
+//! * **Pins belong to the resource, not to the slot.** If it has no slot yet, or
+//!   loses it and gets another, the pins hold for the next slot. Pins of resources
+//!   that never get a slot do nothing.
+//! * **Moving is fine.** The resource then has another slot, or something new in the
+//!   same slot, when the call returns. Whether the code has redirected the outside
+//!   views cannot be seen here, and code that can do this should not be blamed.
+//! * **Memory that no work has used may go**, such as a slot that is given back
+//!   because the next step failed. There is nothing in it that anyone could miss.
+//! * **Shutdown** ([`Stage::Finish`](ugv_core::Stage::Finish)) may free everything,
+//!   because the application is gone.
+//! * **When the code knows.** A pin counts from the moment when the call that
+//!   announces it returns. A maintenance step that is forced in before that may
+//!   still free the resource. If the pin arrives in the middle of a maintenance
+//!   step, the rest of the step has to respect it, even if the resource was dead.
+//!   So code that chooses under a lock what to free, and lets go of the lock, has to
+//!   look again, or report the slot free before it lets go.
+//! * A first pin that comes after
+//!   [`Released`](ugv_trace::Input::Released) makes no sense and does not count,
+//!   unless the code revives the resource or gives it a new slot.
+//!
+//! Two things are different in a recording ([`JudgeConfig::recorded`]):
+//!
+//! * A pin can be recorded a moment before the code hears of it, while another
+//!   thread frees the resource. So a pin that arrives when the resource is dead or
+//!   covered counts only after the code has revived the resource or given it a new
+//!   slot.
+//! * Nothing tells where the shutdown begins. So a pinned resource that is freed is
+//!   only held against the code once the application goes on: with any further input
+//!   other than a finished fence, a refusal of memory or maintenance. What is freed
+//!   after the last of those counts as shutdown, with or without the content
+//!   `shutdown`. The violation still has the time at which the slot was freed.
 //!
 //! # What the judge does not see
 //!
@@ -50,6 +103,11 @@
 //!   with the copies. A copy that is missing shows up as a wrong read.
 //! * Which of several dead slots of one resource a revival means. All are taken
 //!   to be alive again.
+//! * A pinned resource that is freed and gets a new, empty slot within the same
+//!   call, because that looks like a move. The same goes for one that has two slots
+//!   and loses the one that matters.
+//! * A pinned resource without any reported slot, and one whose memory only the CPU
+//!   has used.
 //! * A revival after the slot is gone, as long as the code does not use the old
 //!   handle.
 //! * Work in maintenance that grows by less than one entry per 128 waiting
@@ -65,6 +123,14 @@
 //!   that time counts as used. Code that reuses memory at once because it knows
 //!   that no work ever touched it is then blamed wrongly; the message mentions the
 //!   assumption. Recording the uses avoids that.
+//! * A pinned resource that was dead already when it was pinned, or that is freed
+//!   after the last input of the application.
+//! * Pins, if `contains` does not list `resources`: then some `unpinned` could be
+//!   missing. Without `submissions` or `fences`, rule 1 is skipped as a whole.
+//! * If the code frees a living resource on its own account, for example because
+//!   memory is short, in the very moment in which another thread records a pin of
+//!   it, it is blamed although it could not know. Recording inputs under the lock
+//!   of the code avoids that.
 
 mod custom;
 mod points;

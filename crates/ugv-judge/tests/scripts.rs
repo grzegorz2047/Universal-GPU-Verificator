@@ -6,7 +6,10 @@ use ugv_core::{
     QueuePoints, Stage, StaleCause,
 };
 use ugv_judge::{Judge, JudgeConfig, Rule, Status, Verdict};
-use ugv_trace::{HeapId, Outcome, PoolId, QueueId, ResourceId, Snapshot};
+use ugv_trace::{
+    Content, HeapId, Input, Kind, Memory, Outcome, PoolId, QueueId, ResourceDesc, ResourceId,
+    Snapshot,
+};
 
 const MS: u64 = 1_000_000;
 const HEAP: HeapId = HeapId(1);
@@ -73,6 +76,23 @@ impl Script {
 
     fn call(&self, run: impl FnOnce(&Self)) {
         self.stage(Stage::Input, run);
+    }
+
+    /// The application does something, and the code does `run` about it.
+    fn told(&self, input: Input, run: impl FnOnce(&Self)) {
+        self.stage(Stage::Input, |s| {
+            s.add(Observed::Input(input));
+            run(s);
+        });
+    }
+
+    fn pin(&self, id: u64) {
+        self.told(pinned(id), |_| {});
+    }
+
+    fn unpin(&self, id: u64) {
+        let id = ResourceId(id);
+        self.told(Input::Unpinned { id }, |_| {});
     }
 
     fn stage(&self, stage: Stage, run: impl FnOnce(&Self)) {
@@ -869,4 +889,433 @@ fn a_fence_that_is_told_late_counts_from_its_own_time() {
     s.idle(110);
     let message = &s.verdict().violations[0].message;
     assert!(message.contains("for 260.000 ms"), "{message}");
+}
+
+// Rule 1, pinned resources
+
+fn pinned(id: u64) -> Input {
+    Input::Pinned { id: ResourceId(id) }
+}
+
+fn released(id: u64) -> Input {
+    Input::Released { id: ResourceId(id) }
+}
+
+fn created(id: u64) -> Input {
+    let id = ResourceId(id);
+    let desc = ResourceDesc {
+        bytes: 4096,
+        alignment: 1,
+        kind: Kind::Buffer,
+        memory: Memory::Placed,
+        pool: PoolId(0),
+        width: 0,
+        height: 0,
+        depth: 0,
+        mips: 0,
+        format: 0,
+    };
+    Input::ResourceCreated { id, desc }
+}
+
+/// Resource 1 has been used by work that the code knows to be finished.
+fn one_in_use() -> Script {
+    let s = Script::new();
+    s.call(|s| {
+        s.slot(1, 0, 4096);
+        s.place(1, 0, 4096);
+        s.submit(Q0, 1, 1, AccessKind::WriteAll, [0, 0]);
+        s.reached(Q0, 1);
+        s.known(Q0, [1, 0]);
+    });
+    s
+}
+
+fn free_one(s: &Script) {
+    s.free(1, 0, 4096);
+    s.unplace(1);
+}
+
+#[test]
+fn freeing_a_pinned_resource_is_reported_once_with_the_time_of_the_pin() {
+    let orders: [fn(&Script); 5] = [
+        free_one,
+        |s| {
+            s.unplace(1);
+            s.free(1, 0, 4096);
+        },
+        |s| s.unplace(1),
+        |s| s.free(1, 0, 4096),
+        |s| {
+            s.unplace(1);
+            s.add(Observed::End(Stage::Maintain));
+            s.add(Observed::Begin(Stage::Maintain));
+            s.free(1, 0, 4096);
+        },
+    ];
+    for (i, free) in orders.into_iter().enumerate() {
+        let s = one_in_use();
+        s.wait(7);
+        s.pin(1);
+        s.wait(5);
+        s.told(released(1), |_| {});
+        s.wait(5);
+        s.stage(Stage::Maintain, free);
+        s.unpin(1);
+        assert_eq!(s.times(Rule::ReuseAfterFence), 1, "{i}");
+        let verdict = s.verdict();
+        let mut violations = verdict.violations.iter();
+        let violation = violations.find(|v| v.rule == Rule::ReuseAfterFence);
+        let violation = violation.expect("it is listed");
+        assert_eq!(violation.resource, Some(ResourceId(1)));
+        assert_eq!(violation.at_ns, 17 * MS);
+        let message = &violation.message;
+        assert!(message.contains("pinned since 7.000 ms"), "{message}");
+        let shown = violation.recent.iter().map(|e| &e.what);
+        assert!(shown.clone().any(|e| *e == Observed::Input(pinned(1))));
+    }
+}
+
+#[test]
+fn a_resource_that_stays_until_it_is_unpinned_is_a_passed_check() {
+    let s = one_in_use();
+    s.pin(1);
+    s.told(released(1), |_| {});
+    s.idle(500);
+    s.skipped(Rule::ReuseAfterFence);
+    s.unpin(1);
+    s.stage(Stage::Maintain, free_one);
+    s.clean();
+    let checked = Some(Status::Passed { checks: 1 });
+    assert_eq!(s.verdict().status(Rule::ReuseAfterFence), checked.as_ref());
+}
+
+#[test]
+fn every_pin_has_to_be_taken_back() {
+    for (unpins, times) in [(0, 1), (1, 1), (2, 0), (3, 0)] {
+        let s = one_in_use();
+        s.pin(1);
+        s.pin(1);
+        for _ in 0..unpins {
+            s.unpin(1);
+        }
+        s.stage(Stage::Maintain, free_one);
+        assert_eq!(s.times(Rule::ReuseAfterFence), times, "{unpins}");
+        if unpins == 0 {
+            let message = &s.verdict().violations[0].message;
+            assert!(message.contains("2 times"), "{message}");
+        }
+    }
+}
+
+#[test]
+fn unpinning_what_is_not_pinned_does_not_use_up_a_later_pin() {
+    let s = one_in_use();
+    s.unpin(1);
+    s.pin(1);
+    s.stage(Stage::Maintain, free_one);
+    assert_eq!(s.times(Rule::ReuseAfterFence), 1);
+}
+
+#[test]
+fn shutdown_may_free_pinned_resources() {
+    let s = one_in_use();
+    s.pin(1);
+    s.stage(Stage::Finish, |s| {
+        free_one(s);
+        s.op(BackendOp::HeapDestroyed {
+            heap: HEAP,
+            bytes: 1 << 20,
+        });
+        s.report(Outcome::HeapDestroyed {
+            heap: HEAP,
+            bytes: 1 << 20,
+        });
+    });
+    s.clean();
+    s.passed(Rule::ReuseAfterFence);
+}
+
+#[test]
+fn a_pin_counts_once_the_call_that_brings_it_returns() {
+    // A maintenance step comes in before the code has taken note of the pin.
+    let s = one_in_use();
+    s.call(|s| s.ended(1));
+    s.told(pinned(1), |s| s.stage(Stage::Maintain, free_one));
+    s.clean();
+    // Another pin was there before.
+    let s = one_in_use();
+    s.pin(1);
+    s.told(pinned(1), |s| s.stage(Stage::Maintain, free_one));
+    assert_eq!(s.times(Rule::ReuseAfterFence), 1);
+}
+
+#[test]
+fn a_pin_that_arrives_between_the_decision_and_the_act_counts() {
+    let s = one_in_use();
+    s.told(released(9), |s| s.ended(1));
+    s.stage(Stage::Maintain, |s| {
+        s.pin(1);
+        free_one(s);
+    });
+    assert_eq!(s.times(Rule::ReuseAfterFence), 1);
+}
+
+#[test]
+fn a_pin_that_arrives_when_the_resource_is_half_gone_does_not_count() {
+    for unplaced_first in [true, false] {
+        let s = one_in_use();
+        s.stage(Stage::Maintain, |s| {
+            if unplaced_first {
+                s.unplace(1);
+                s.pin(1);
+                s.free(1, 0, 4096);
+            } else {
+                s.free(1, 0, 4096);
+                s.pin(1);
+                s.unplace(1);
+            }
+        });
+        s.unpin(1);
+        s.clean();
+        s.skipped(Rule::ReuseAfterFence);
+    }
+}
+
+#[test]
+fn a_pin_that_goes_during_the_step_does_not_count() {
+    let s = one_in_use();
+    s.pin(1);
+    s.stage(Stage::Maintain, |s| {
+        s.unpin(1);
+        free_one(s);
+    });
+    s.clean();
+}
+
+#[test]
+fn a_pin_after_the_release_does_not_count() {
+    let s = one_in_use();
+    s.told(released(1), |s| s.ended(1));
+    s.pin(1);
+    s.stage(Stage::Maintain, free_one);
+    s.clean();
+}
+
+#[test]
+fn a_pinned_resource_gets_a_slot_later_and_keeps_it() {
+    let s = Script::new();
+    s.pin(1);
+    s.call(|s| {
+        s.slot(1, 0, 4096);
+        s.place(1, 0, 4096);
+        s.submit(Q0, 1, 1, AccessKind::WriteAll, [0, 0]);
+        s.known(Q0, [1, 0]);
+    });
+    s.stage(Stage::Maintain, free_one);
+    assert_eq!(s.times(Rule::ReuseAfterFence), 1);
+    // It is still pinned, so the next slot has to stay, too.
+    s.call(|s| {
+        s.slot(1, 8192, 4096);
+        s.place(2, 8192, 4096);
+        s.submit(Q0, 2, 2, AccessKind::WriteAll, [0, 0]);
+        s.known(Q0, [2, 0]);
+    });
+    s.stage(Stage::Maintain, |s| {
+        s.free(1, 8192, 4096);
+        s.unplace(2);
+    });
+    assert_eq!(s.times(Rule::ReuseAfterFence), 2);
+}
+
+#[test]
+fn memory_that_no_work_used_may_be_given_back() {
+    let s = Script::new();
+    s.pin(1);
+    s.call(|s| {
+        // The backend refuses the first try, and the submission after the second.
+        s.slot(1, 0, 4096);
+        s.free(1, 0, 4096);
+        s.slot(1, 0, 4096);
+        s.place(1, 0, 4096);
+    });
+    s.call(free_one);
+    s.unpin(1);
+    s.clean();
+    s.skipped(Rule::ReuseAfterFence);
+}
+
+#[test]
+fn moving_a_pinned_resource_is_fine() {
+    let new_slot = |s: &Script| {
+        s.slot(1, 8192, 4096);
+        s.place(2, 8192, 4096);
+    };
+    let moves: [&dyn Fn(&Script); 4] = [
+        &|s| {
+            new_slot(s);
+            free_one(s);
+        },
+        &|s| {
+            free_one(s);
+            new_slot(s);
+        },
+        // The old slot has to wait for a fence.
+        &|s| {
+            new_slot(s);
+            s.add(Observed::End(Stage::Maintain));
+            s.add(Observed::Begin(Stage::Maintain));
+            free_one(s);
+        },
+        // Something else in the same slot.
+        &|s| {
+            s.unplace(1);
+            s.place(2, 0, 4096);
+        },
+    ];
+    for (i, run) in moves.iter().enumerate() {
+        let s = one_in_use();
+        s.pin(1);
+        s.stage(Stage::Maintain, run);
+        assert_eq!(s.verdict().violations, [], "{i}");
+        // The new one is as pinned as the old one was.
+        s.call(|s| {
+            s.submit(Q0, 2, 2, AccessKind::WriteAll, [0, 0]);
+            s.known(Q0, [2, 0]);
+        });
+        s.stage(Stage::Maintain, |s| s.unplace(2));
+        assert_eq!(s.times(Rule::ReuseAfterFence), 1, "{i}");
+    }
+}
+
+#[test]
+fn a_new_resource_with_an_old_id_is_not_pinned() {
+    let s = one_in_use();
+    s.pin(1);
+    s.told(created(1), |_| {});
+    s.stage(Stage::Maintain, free_one);
+    s.clean();
+    // The other way round: the pin is for the new one, not for what is left of the old.
+    let s = one_in_use();
+    s.told(released(1), |s| s.ended(1));
+    s.told(created(1), |_| {});
+    s.pin(1);
+    s.stage(Stage::Maintain, free_one);
+    s.clean();
+}
+
+#[test]
+fn pins_of_unknown_resources_change_nothing() {
+    let s = one_in_use();
+    s.pin(77);
+    s.told(released(77), |_| {});
+    s.stage(Stage::Maintain, free_one);
+    s.unpin(77);
+    s.clean();
+    s.skipped(Rule::ReuseAfterFence);
+}
+
+#[test]
+fn parts_of_one_buffer_can_be_pinned() {
+    for (pin, times) in [(1, 1), (2, 0)] {
+        let s = Script::new();
+        s.call(|s| {
+            s.place(1, 0, 1 << 20);
+            s.slot(1, 0, 4096);
+            s.slot(2, 4096, 4096);
+            s.submit(Q0, 1, 1, AccessKind::WritePart, [0, 0]);
+            s.known(Q0, [1, 0]);
+        });
+        s.pin(pin);
+        s.stage(Stage::Maintain, |s| s.free(1, 0, 4096));
+        assert_eq!(s.times(Rule::ReuseAfterFence), times, "{pin}");
+    }
+}
+
+#[test]
+fn a_pin_and_a_fence_that_are_both_ignored_are_two_violations() {
+    let s = Script::new();
+    s.call(|s| {
+        s.slot(1, 0, 4096);
+        s.place(1, 0, 4096);
+        s.submit(Q0, 1, 1, AccessKind::WriteAll, [0, 0]);
+    });
+    s.pin(1);
+    s.stage(Stage::Maintain, free_one);
+    assert_eq!(s.times(Rule::ReuseAfterFence), 2);
+}
+
+#[test]
+fn pins_do_not_count_if_the_inputs_are_incomplete() {
+    let mut config = JudgeConfig::default();
+    config.contents.remove(&Content::Resources);
+    let s = Script::with(config);
+    s.call(|s| {
+        s.slot(1, 0, 4096);
+        s.place(1, 0, 4096);
+        s.submit(Q0, 1, 1, AccessKind::WriteAll, [0, 0]);
+        s.known(Q0, [1, 0]);
+    });
+    s.pin(1);
+    s.stage(Stage::Maintain, free_one);
+    assert_eq!(s.times(Rule::ReuseAfterFence), 0);
+}
+
+#[test]
+fn a_dead_resource_may_stay_as_long_as_it_is_pinned() {
+    let s = one_in_use();
+    s.pin(1);
+    s.told(released(1), |s| s.ended(1));
+    s.idle(500);
+    s.clean();
+    // The time begins with the end of the pin.
+    s.unpin(1);
+    s.idle(90);
+    s.clean();
+    s.idle(120);
+    assert_eq!(s.times(Rule::ReclaimInTime), 1);
+}
+
+#[test]
+fn a_pin_of_a_dead_resource_stops_the_time() {
+    let s = one_in_use();
+    s.told(released(1), |s| s.ended(1));
+    s.idle(50);
+    s.pin(1);
+    s.idle(500);
+    s.unpin(1);
+    s.idle(50);
+    s.stage(Stage::Maintain, free_one);
+    s.clean();
+    s.passed(Rule::ReclaimInTime);
+}
+
+#[test]
+fn a_pinned_resource_in_two_parts_is_lost_once_with_the_last_part() {
+    let two_parts = || {
+        let s = Script::new();
+        s.call(|s| {
+            s.slot(1, 0, 8192);
+            for part in [1, 2] {
+                s.place(part, (part - 1) * 4096, 4096);
+                s.submit(Q0, part, part, AccessKind::WriteAll, [0, 0]);
+            }
+            s.known(Q0, [2, 0]);
+        });
+        s.pin(1);
+        s
+    };
+    let s = two_parts();
+    s.stage(Stage::Maintain, |s| s.unplace(1));
+    s.clean();
+    s.stage(Stage::Maintain, |s| s.unplace(2));
+    assert_eq!(s.times(Rule::ReuseAfterFence), 1);
+
+    let s = two_parts();
+    s.stage(Stage::Maintain, |s| {
+        s.unplace(1);
+        s.unplace(2);
+        s.free(1, 0, 8192);
+    });
+    assert_eq!(s.times(Rule::ReuseAfterFence), 1);
 }

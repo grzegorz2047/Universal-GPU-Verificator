@@ -13,6 +13,10 @@ use ugv_core::{
 };
 use ugv_trace::{Content, HeapId, Outcome, QueueId, ResourceId, Snapshot};
 
+mod pins;
+
+use pins::Pins;
+
 /// A position on a queue.
 type Work = (QueueId, u64);
 
@@ -25,6 +29,8 @@ struct Placed {
     uses: Points,
     /// Work reads or writes it. State changes alone do not count.
     contents: bool,
+    /// The last event that uses it, by index.
+    last_use: u64,
     /// Something else used its memory before.
     reused: bool,
     /// The slot it lies in, by number.
@@ -40,7 +46,11 @@ struct Placed {
 struct Slot {
     /// Counts up, so that slots at the same place can be told apart.
     number: u64,
+    /// The event that reported it, by index.
+    since: u64,
     resource: ResourceId,
+    /// Its resource is gone, and another one got the same id.
+    outdated: bool,
     bytes: u64,
     dead: Option<Death>,
     /// Work that uses it, other than that of resources still placed in it.
@@ -146,6 +156,8 @@ struct Changed {
     unnamed: Vec<(usize, HeapId, u64, u64)>,
     /// Memory for which an overlap has been reported.
     overlaps: Vec<(HeapId, u64, u64)>,
+    /// Slots that were freed although their resource is pinned.
+    losses: Vec<pins::Loss>,
 }
 
 #[derive(Default)]
@@ -155,6 +167,7 @@ pub(crate) struct State {
     /// Time and sequence number of the current event.
     at: Nanos,
     seq: u64,
+    index: u64,
     /// Time without that spent inside calls, in which no maintenance can run.
     now: Nanos,
     in_calls: Nanos,
@@ -175,6 +188,9 @@ pub(crate) struct State {
     /// Dead slots by the time and the death at which to look at them.
     deadlines: BTreeMap<(Nanos, u64), (HeapId, u64)>,
     changed: Changed,
+    pins: Pins,
+    /// The code is told to give everything back.
+    finishing: bool,
     /// Slots and heaps that were part of a mistake. Their end is no further one.
     forgiven_slots: BTreeSet<(HeapId, u64, ResourceId)>,
     forgiven_heaps: BTreeSet<HeapId>,
@@ -213,12 +229,14 @@ impl State {
     pub fn observe(&mut self, event: &Event) {
         self.at = event.at_ns;
         self.seq = event.seq;
+        self.index = event.index;
         if self.depth == 0 {
             self.now = self.now.max(self.at.saturating_sub(self.in_calls));
             self.look_at_deadlines();
         }
         match &event.what {
-            Observed::Begin(_) => {
+            Observed::Begin(stage) => {
+                self.finishing |= *stage == Stage::Finish;
                 if self.depth == 0 {
                     self.settle();
                     self.called_at = self.at;
@@ -226,6 +244,8 @@ impl State {
                 self.depth += 1;
             }
             Observed::End(stage) if self.depth > 0 => {
+                self.pins_heard();
+                self.finishing &= *stage != Stage::Finish;
                 self.depth -= 1;
                 if self.depth == 0 {
                     self.in_calls += self.at.saturating_sub(self.called_at);
@@ -236,8 +256,8 @@ impl State {
                     }
                 }
             }
-            Observed::End(_) | Observed::Input(_) | Observed::Outcome(Outcome::StepDone { .. }) => {
-            }
+            Observed::Input(input) => self.input(input, event),
+            Observed::End(_) | Observed::Outcome(Outcome::StepDone { .. }) => {}
             Observed::Op(op) => {
                 let note = trail::shorten(event);
                 self.latest.push(&note);
@@ -485,6 +505,7 @@ impl State {
                 end,
                 uses: Points::default(),
                 contents: false,
+                last_use: 0,
                 reused,
                 slot: None,
                 resource,
@@ -544,6 +565,7 @@ impl State {
             return;
         };
         let (heap, start, end) = (p.heap, p.start, p.end);
+        self.unplaced_while_pinned(&p);
         let running = p.uses.beyond(&self.known);
         let Some(h) = self.heaps.get_mut(&heap) else {
             return;
@@ -601,6 +623,7 @@ impl State {
         let (heap, start, end) = (p.heap, p.start, p.end);
         h.region(start, end).push_use(note, access);
         p.uses.raise(queue, point);
+        p.last_use = self.index;
         p.contents |= access.kind != AccessKind::Touch;
         match access.kind {
             AccessKind::Touch => return,
@@ -788,6 +811,7 @@ impl State {
             Outcome::ResourceEnded { resource } => self.ended(resource, note),
             Outcome::ResourceRevived { resource } => {
                 self.each_slot(resource, note, |_, slot, _, _| slot.dead = None);
+                self.bind(resource);
             }
             Outcome::Snapshot(ref figures) if self.depth == 0 && self.has(Content::Snapshots) => {
                 self.settle();
@@ -832,7 +856,9 @@ impl State {
         self.next += 1;
         let slot = Slot {
             number,
+            since: self.index,
             resource,
+            outdated: false,
             bytes,
             dead: None,
             uses,
@@ -843,6 +869,8 @@ impl State {
             self.forgiven_slots.insert((heap, *s, old.resource));
             self.forget(old.resource, heap, *s);
         }
+        self.bind(resource);
+        self.pins.moved(resource);
         let list = self.slots_of.entry(resource).or_default();
         list.push((heap, start));
         if !self.reports_slots {
@@ -903,6 +931,7 @@ impl State {
             return;
         };
         self.forget(slot.resource, heap, start);
+        self.slot_freed_while_pinned((heap, start, end), &slot);
         self.changed.freed.push((heap, start, end, slot.number));
         if slot.dead.is_some_and(|d| !d.blamed) {
             self.check(Rule::ReclaimInTime);
@@ -995,6 +1024,12 @@ impl State {
             let Some(death) = slot.dead.as_ref().filter(|d| d.number == number) else {
                 continue;
             };
+            let limit = self.config.reclaim_within_ns;
+            if self.pins.hold(slot.resource) {
+                let due = self.now.saturating_add(limit);
+                self.deadlines.insert((due, number), (heap, start));
+                continue;
+            }
             let mut uses = slot.uses.clone();
             for (_, _, id) in h.placed.overlapping(start, end) {
                 if let Some(p) = self.placements.get(id) {
@@ -1007,7 +1042,6 @@ impl State {
                 let finished = self.queues.get(&queue).and_then(|q| q.finished_at(point));
                 since = since.zip(finished).map(|(a, b)| a.max(b));
             }
-            let limit = self.config.reclaim_within_ns;
             let due = since.unwrap_or(self.now).saturating_add(limit);
             if due >= self.now {
                 self.deadlines.insert((due, number), (heap, start));
@@ -1051,6 +1085,7 @@ impl State {
         for &(heap, start, end, number) in &changed.freed {
             self.settle_freed(heap, start, end, number);
         }
+        self.settle_losses(changed.losses);
         for heap in &changed.heaps {
             self.settle_heap(*heap);
         }

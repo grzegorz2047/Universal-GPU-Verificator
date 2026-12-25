@@ -11,7 +11,7 @@ use ugv_judge::{
     judge_work,
 };
 use ugv_trace::InputTrace;
-use ugv_trace::synth::{Streaming, streaming, waiting_plateau};
+use ugv_trace::synth::{Scenario, waiting_plateau};
 
 fn run(inputs: &InputTrace, design: Design, faults: FaultPlan, observer: Arc<dyn Observer>) {
     let config = ReplayConfig {
@@ -23,15 +23,9 @@ fn run(inputs: &InputTrace, design: Design, faults: FaultPlan, observer: Arc<dyn
     replay(inputs, &config, &make, &[observer]).expect("the replay reaches its end");
 }
 
-fn judge(seed: u64, design: Design, profile: Profile) -> Verdict {
-    let settings = Streaming::quick(seed);
-    let inputs = streaming(settings);
-    let faults = FaultPlan::seeded(
-        profile,
-        seed,
-        settings.layout.queues,
-        settings.duration_ms * 1_000_000,
-    );
+fn judge(scenario: Scenario, seed: u64, design: Design, profile: Profile) -> Verdict {
+    let inputs = scenario.quick(seed);
+    let faults = FaultPlan::seeded(profile, seed, inputs.queues(), scenario.quick_duration_ns());
     let judge = Arc::new(Judge::new(JudgeConfig::default()));
     run(&inputs, design, faults, judge.clone());
     judge.verdict()
@@ -61,18 +55,23 @@ const EAGER: Design = Design {
 /// Every rule is kept under every fault, and checked where the design allows it.
 #[track_caller]
 fn keeps_the_rules(design: Design) {
-    for profile in Profile::ALL {
+    let runs = Scenario::ALL.into_iter().flat_map(|scenario| {
+        let profiles = Profile::ALL.into_iter();
+        profiles.map(move |profile| (scenario, profile))
+    });
+    for (scenario, profile) in runs {
         for seed in 0..SEEDS {
-            let verdict = judge(seed, design, profile);
-            assert_eq!(verdict.violations, [], "{profile:?} {seed}");
+            let verdict = judge(scenario, seed, design, profile);
+            assert_eq!(verdict.violations, [], "{scenario:?} {profile:?} {seed}");
             for (rule, status) in verdict.rules {
                 let skipped = matches!(status, Status::Skipped { .. });
                 let expected = match rule {
                     Rule::BoundedWork => true,
-                    Rule::ReuseAfterFence | Rule::CleanBeforeRead => design.dedicated,
+                    // Rule 1 still has the pins.
+                    Rule::CleanBeforeRead => design.dedicated,
                     _ => false,
                 };
-                assert_eq!(skipped, expected, "{profile:?} {seed} {rule}");
+                assert_eq!(skipped, expected, "{scenario:?} {profile:?} {seed} {rule}");
             }
         }
     }
@@ -102,6 +101,8 @@ fn code_that_zeroes_free_memory_keeps_the_rules() {
 fn every_bug_breaks_its_rule() {
     let cases = [
         (Bug::ForgetsCopyQueue, PLAIN, Rule::ReuseAfterFence),
+        (Bug::IgnoresPins, PLAIN, Rule::ReuseAfterFence),
+        (Bug::LooksOnce, PLAIN, Rule::ReuseAfterFence),
         (Bug::TrustsLuck, PLAIN, Rule::ReuseAfterFence),
         (Bug::ForgetsZeroing, EAGER, Rule::ReuseAfterFence),
         (Bug::DropsHeapEarly, EAGER, Rule::ReuseAfterFence),
@@ -117,7 +118,12 @@ fn every_bug_breaks_its_rule() {
         let mut caught = 0;
         let mut others = Vec::new();
         for seed in 0..6 {
-            let verdict = judge(seed, Design { bug, ..design }, Profile::Everything);
+            let verdict = judge(
+                Scenario::Streaming,
+                seed,
+                Design { bug, ..design },
+                Profile::Everything,
+            );
             let broken = matches!(verdict.status(rule), Some(Status::Broken { .. }));
             caught += u32::from(broken);
             others.extend(
@@ -138,7 +144,14 @@ fn every_bug_breaks_its_rule() {
 #[test]
 fn the_same_input_gives_the_same_verdict() {
     let bug = Bug::FreesTooMuch;
-    let run = || judge(3, Design { bug, ..PLAIN }, Profile::Everything);
+    let run = || {
+        judge(
+            Scenario::Streaming,
+            3,
+            Design { bug, ..PLAIN },
+            Profile::Everything,
+        )
+    };
     assert_eq!(run(), run());
 }
 

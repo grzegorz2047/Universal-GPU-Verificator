@@ -12,7 +12,7 @@ the test.
 
 | | Name | Rule |
 |---|---|---|
-| 1 | `reuse-after-fence` | A freed slot is not reused before every queue that used it has passed its fence. |
+| 1 | `reuse-after-fence` | A freed slot is not reused before every queue that used it has passed its fence. A resource that something outside still refers to (pinned) is not freed at all. |
 | 2 | `clean-before-read` | No queue reads a reused slot before its zeroing or a full overwrite is complete and visible to that queue. |
 | 3 | `reclaim-in-time` | A resource that stays dead is reclaimed within a set time (2 s). |
 | 4 | `books-balance` | Units, heaps and handles add up at every step, and nothing is left at the end. |
