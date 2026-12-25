@@ -3,12 +3,11 @@
 //! Lists that are submitted together have the same number, and a recording can have one
 //! completion for all of them or one for each. A program can also use a number again for
 //! later work, even while the earlier work still runs. What a completion means is told by
-//! the time that the work took, or else by the number of completions. If neither tells, the
-//! work after the first list is only perhaps finished.
+//! the time that the work took. If it does not tell, each completion finishes one more list,
+//! and the others are only perhaps finished.
 //!
 //! The times only count if they make sense as a whole: they have to name the submissions one
-//! after the other, without leaving any out, and none more often than it has lists. Without
-//! them, there can be one completion for each submission, before the next one.
+//! after the other, without leaving any out, and none more often than it has lists.
 //!
 //! A program can also measure the time from the first of several lists. Then the time points
 //! to that one, and nothing ever names the others. So they are perhaps finished, too, and if
@@ -17,8 +16,8 @@
 //! number was used again.
 //!
 //! Everything with a number is looked at together, until the number is used again after its
-//! work was over. So it does not matter if a program reads its fences newest first and records
-//! the end of later work before the last completion of earlier work.
+//! work was over and had a completion without a time. So it does not matter if a program reads
+//! its fences newest first and records the end of later work before that of earlier work.
 
 use crate::Nanos;
 use std::collections::BTreeMap;
@@ -64,16 +63,14 @@ struct Completion {
 struct Number {
     submissions: Vec<Submission>,
     completions: Vec<Completion>,
-    /// Everything before this one was finished when it was submitted, and no completion came
-    /// since.
-    again: Option<usize>,
 }
 
 impl Number {
-    /// The positions of submissions that have the `same` as their neighbours.
-    fn groups(&self, same: impl Fn(&Submission, &Submission) -> bool) -> Vec<Range<usize>> {
+    /// The positions of submissions that are close to their neighbours.
+    fn groups(&self) -> Vec<Range<usize>> {
         let mut end = 0;
-        let groups = self.submissions.chunk_by(same).map(|group| {
+        let close = |a: &Submission, b: &Submission| b.at_ns - a.at_ns < CLOSE;
+        let groups = self.submissions.chunk_by(close).map(|group| {
             let start = end;
             end += group.len();
             start..end
@@ -109,7 +106,7 @@ impl Number {
         if self.completions.iter().all(|c| c.took < MEASURED) {
             return None;
         }
-        let groups = self.groups(|a, b| b.at_ns - a.at_ns < CLOSE);
+        let groups = self.groups();
         let mut found: Vec<(Range<usize>, usize)> = Vec::new();
         for completion in &self.completions {
             let group = self.told(completion, &groups)?;
@@ -125,26 +122,6 @@ impl Number {
         Some(found)
     }
 
-    /// The lists that a completion is about, with the number of completions for them.
-    fn finished_groups(&self) -> Vec<(Range<usize>, usize)> {
-        if let Some(found) = self.told_groups() {
-            return found;
-        }
-        // Lists that follow each other on the queue.
-        let mut runs = self.groups(|a, b| a.point + 1 == b.point);
-        // One completion for each run, before the next one begins.
-        let mut each = self.completions.iter().zip(&runs);
-        if self.completions.len() <= runs.len()
-            && each.all(|(completion, run)| {
-                run.start < completion.before && completion.before <= run.end
-            })
-        {
-            runs.truncate(self.completions.len());
-            return runs.into_iter().map(|run| (run, 1)).collect();
-        }
-        vec![(0..self.submissions.len(), self.completions.len())]
-    }
-
     /// Notes how far the completions reach, now that all are known. The queue is `finished` up
     /// to a point, and then there is no other completion for the work before that.
     fn close(&self, finished: u64, reaches: &mut BTreeMap<usize, Reach>) {
@@ -156,7 +133,10 @@ impl Number {
         let last = self.completions.last();
         let over = last.is_some_and(|last| point(last.before - 1) <= finished);
         let mut completions = self.completions.iter();
-        let mut groups = self.finished_groups().into_iter().peekable();
+        // Without times, only the count tells.
+        let all = || vec![(0..self.submissions.len(), self.completions.len())];
+        let groups = self.told_groups().unwrap_or_else(all);
+        let mut groups = groups.into_iter().peekable();
         while let Some((lists, count)) = groups.next() {
             let last = groups.peek().is_none();
             let over = over || !last;
@@ -191,21 +171,6 @@ impl Number {
             }
         }
     }
-
-    /// Whether a completion is about the use of the number that began last.
-    fn is_about_new(&self, again: usize, completion: &Completion) -> bool {
-        let at_ns = |i: usize| self.submissions[i].at_ns;
-        let (old, new, since) = (at_ns(again - 1), at_ns(again), completion.since);
-        let told = completion.took >= MEASURED && new - old >= CLOSE;
-        let nearer = since.saturating_sub(old) > new.saturating_sub(since);
-        // If the time does not tell, it can only be late if it is the first one.
-        let new = if told {
-            nearer
-        } else {
-            !self.completions.is_empty()
-        };
-        new || self.completions.len() == again
-    }
 }
 
 #[derive(Default)]
@@ -230,10 +195,17 @@ pub(super) fn reaches(records: &[Recorded<Record>], lost: bool) -> BTreeMap<usiz
                 let number = numbers.entry((queue, submission)).or_default();
                 let queue = queues.entry(queue).or_default();
                 queue.submissions += 1;
+                // A new use begins if all is finished, and a completion came after the last
+                // one. But if the time can tell, it decides.
                 let last = number.submissions.last();
-                if last.is_some_and(|last| last.point <= queue.finished) {
-                    number.again = Some(number.submissions.len());
+                if let (Some(last), Some(told)) = (last, number.completions.last())
+                    && last.point <= queue.finished
+                    && told.before == number.submissions.len()
+                    && (told.took < MEASURED || record.at_ns.saturating_sub(last.at_ns) < CLOSE)
+                {
+                    std::mem::take(number).close(over(queue), &mut reaches);
                 }
+                let last = number.submissions.last();
                 number.submissions.push(Submission {
                     point: queue.submissions,
                     at_ns: last.map_or(0, |last| last.at_ns).max(record.at_ns),
@@ -248,23 +220,12 @@ pub(super) fn reaches(records: &[Recorded<Record>], lost: bool) -> BTreeMap<usiz
                     continue;
                 };
                 let queue = queues.entry(queue).or_default();
-                let mut completion = Completion {
+                let completion = Completion {
                     record: at,
                     since: record.at_ns.saturating_sub(delay_ns),
                     took: delay_ns,
                     before: number.submissions.len(),
                 };
-                if let Some(again) = number.again.take()
-                    && number.is_about_new(again, &completion)
-                {
-                    let submissions = number.submissions.split_off(again);
-                    completion.before = submissions.len();
-                    let new = Number {
-                        submissions,
-                        ..Number::default()
-                    };
-                    std::mem::replace(number, new).close(over(queue), &mut reaches);
-                }
                 // One too many does no harm.
                 if let Some(next) = number.submissions.get(number.completions.len()) {
                     queue.finished = queue.finished.max(next.point);

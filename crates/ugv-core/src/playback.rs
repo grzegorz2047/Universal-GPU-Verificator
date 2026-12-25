@@ -36,16 +36,16 @@ mod plan;
 ///   the recording ends or the number is used again, and the recording lost no records. Else
 ///   another completion can be missing.
 /// * Lists count as one submission only if they follow each other on the queue. If the number
-///   is used again after its earlier work was finished, in the order of the queue, that is a
-///   new use, and has nothing to do with the earlier one.
+///   is used again after its earlier work was finished, in the order of the queue, and after
+///   a completion that came when all of it was submitted, the new work has nothing to do with
+///   it. If `delay_ns` was measured, it can still name the earlier work.
 /// * If later work has the same number while the earlier work still runs, `delay_ns` tells
 ///   which work a completion is about: the submissions have to be at least 1 ms apart, and
 ///   the time may be off by a quarter of the distance. The times have to make sense
 ///   together: they name the submissions one after the other without a gap, and none more
 ///   often than it has lists. Nothing was measured if no work took 1 µs.
-/// * If the times do not make sense, or tell nothing, there can still be one completion for
-///   each submission, before the next one with this number. If not, each completion only
-///   finishes one more list for certain, and perhaps everything that was submitted before it.
+/// * If the times do not make sense, or tell nothing, each completion only finishes one more
+///   list for certain, and perhaps everything that was submitted before it.
 /// * The time can also be that from the first of several lists. So if no completion names the
 ///   last lists of a submission, the last one before it perhaps means them, too. It means them
 ///   for certain if it is the only one, later work is finished, and the recording lost no

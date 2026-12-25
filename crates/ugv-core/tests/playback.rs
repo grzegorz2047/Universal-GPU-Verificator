@@ -308,8 +308,11 @@ fn a_completion_that_is_not_the_only_one_finishes_one_list_for_certain() {
         ("SsSF", "1 3?"),
         // The last completion of the first two came after the number was used again.
         ("SSsFSfFSFF", "1 2? 3 4? 4 5? 5"),
-        // In turn, with one completion for all lists each time.
-        ("SSssFSSfssFSSf", "2 4 6 7 (8) 8?"),
+        // In turn, with one completion for all lists each time, or for each one.
+        ("SSssFSSfssFSSf", "1 2? 3 4? 6? 4 8?"),
+        ("SsFSfsFSf", "1 2 3 4"),
+        // The second use begins after all work was finished, also if a late completion follows.
+        ("SFSsfSFF", "1 3 4? 4"),
         // The earlier work never had one, so this one can be late.
         ("SsfSF", "2 3?"),
         ("SsfsfSF", "2 3 4?"),
@@ -337,20 +340,23 @@ fn a_completion_that_is_not_the_only_one_finishes_one_list_for_certain() {
 #[test]
 fn the_time_tells_which_work_a_completion_is_about() {
     // `S5` is a submission after 5 ms, and `F7-5` a completion after 7 ms of what was
-    // submitted after 5 ms, all with the same number.
+    // submitted after 5 ms, all with the same number. `s` and `f` have another one.
     let reach = |script: &str| {
         let ns = |ms: &str| (ms.parse::<f64>().unwrap() * 1e6) as u64;
-        let records = script.split(' ').map(|record| match record.split_once('-') {
-            None => {
-                let t = ns(&record[1..]);
-                format!(r#"{{"t":{t},"type":"submitted","queue":0,"submission":1}}"#)
-            }
-            Some((at, since)) => {
-                let t = ns(&at[1..]);
-                let ran = t - ns(since);
-                format!(
-                    r#"{{"t":{t},"type":"fence-completed","queue":0,"submission":1,"delay_ns":{ran}}}"#
-                )
+        let records = script.split(' ').map(|record| {
+            let number = 1 + u8::from(record.starts_with(char::is_lowercase));
+            match record.split_once('-') {
+                None => {
+                    let t = ns(&record[1..]);
+                    format!(r#"{{"t":{t},"type":"submitted","queue":0,"submission":{number}}}"#)
+                }
+                Some((at, since)) => {
+                    let t = ns(&at[1..]);
+                    let ran = t - ns(since);
+                    format!(
+                        r#"{{"t":{t},"type":"fence-completed","queue":0,"submission":{number},"delay_ns":{ran}}}"#
+                    )
+                }
             }
         });
         let watch = watch(&records.collect::<Vec<_>>().join("\n"), END);
@@ -370,6 +376,10 @@ fn the_time_tells_which_work_a_completion_is_about() {
             "S0 S0.1 S10 S10.1 F15-0.1 S20 S20.1 F25-10.1 F35-20.1",
             "2 4 5 (6) 6?",
         ),
+        // The second completion of the first work comes after the number was used again.
+        ("S0 S0 s1 F3-0 f3-1 S4 F5-0 F8-4", "1 2? 3 4"),
+        // Later work with another number is over, which only its time tells.
+        ("s0 s0 f3-0 S4 S4 s8 s8 F9-4 f12-8", "2 4 5 (6) 6?"),
         // They are too far apart, so the first completion can be about earlier work.
         (
             "S0 S2 S10 S12 F15-2 S20 S22 F25-12 F35-22",
@@ -458,8 +468,8 @@ fn a_time_from_the_first_list_does_not_matter_if_there_is_only_one_completion() 
     assert_eq!(reach("S S F0 s f4", lost), "1 2? 3");
     // The fences are read newest first, so the completion of the second list follows.
     assert_eq!(reach("S S F0 s f4 F2", END), "1 3");
-    // It does not if that one is about work that has the number again.
-    assert_eq!(reach("S S F0 s S f4 F6", END), "2 3 4");
+    // That one can also be about work that has the number again.
+    assert_eq!(reach("S S F0 s S f4 F6", END), "1 2? 3 4?");
     // The time names the first submission. With other work between, the others are not lists
     // of the same one.
     assert_eq!(reach("S s S F0 f2 s f6", END), "1 2 4");
@@ -749,7 +759,28 @@ fn a_long_recording_takes_no_longer_for_each_record() {
         }
         records.join("\n")
     };
-    let shapes: [&dyn Fn(u64) -> String; 2] = [&numbers, &names];
+    // One submission uses many resources, and all the names are late.
+    let large = |n: u64| {
+        let mut records = Vec::new();
+        for i in 1..=n {
+            records.push(format!(
+                r#"{{"type":"slot-allocated","resource":{i},"heap":{i},"offset":0,"bytes":65536}}"#
+            ));
+        }
+        for i in 1..=n {
+            records.push(format!(
+                r#"{{"type":"first-use","id":{i},"queue":0,"kind":"view"}}"#
+            ));
+        }
+        records.push(r#"{"type":"submitted","queue":0,"submission":1}"#.to_owned());
+        for i in 1..=n {
+            records.push(format!(
+                r#"{{"type":"slot-used","resource":{i},"queue":0,"heap":{i},"offset":0}}"#
+            ));
+        }
+        records.join("\n")
+    };
+    let shapes: [&dyn Fn(u64) -> String; 3] = [&numbers, &names, &large];
     for (shape, records) in shapes.into_iter().enumerate() {
         // The best of several runs, as something else can slow down any of them.
         let time = |n: u64| -> Nanos {

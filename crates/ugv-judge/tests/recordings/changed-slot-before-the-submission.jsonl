@@ -1,0 +1,15 @@
+{"ugv": 1, "contains": ["allocations", "submissions", "fences", "uses"]}
+{"t": 1000000, "type": "slot-allocated", "resource": 1, "heap": 0, "offset": 0, "bytes": 65536}
+{"t": 2000000, "type": "slot-allocated", "resource": 1, "heap": 0, "offset": 65536, "bytes": 65536}
+{"t": 3000000, "type": "slot-allocated", "resource": 1, "heap": 0, "offset": 131072, "bytes": 65536}
+{"t": 4000000, "type": "first-use", "id": 1, "queue": 0, "kind": "view"}
+{"t": 5000000, "type": "submitted", "queue": 0, "submission": 1}
+{"t": 6000000, "type": "first-use", "id": 1, "queue": 0, "kind": "view"}
+{"t": 7000000, "type": "slot-used", "resource": 1, "queue": 0, "heap": 0, "offset": 0}
+{"t": 8000000, "type": "slot-used", "resource": 1, "queue": 0, "heap": 0, "offset": 65536}
+{"t": 9000000, "type": "submitted", "queue": 0, "submission": 2}
+{"t": 10000000, "type": "slot-freed", "resource": 1, "heap": 0, "offset": 131072, "bytes": 65536}
+{"t": 11000000, "type": "slot-allocated", "resource": 2, "heap": 0, "offset": 131072, "bytes": 65536}
+{"t": 12000000, "type": "fence-completed", "queue": 0, "submission": 1, "delay_ns": 7000000}
+{"t": 13000000, "type": "fence-completed", "queue": 0, "submission": 2, "delay_ns": 4000000}
+{"type": "end", "records": 13, "dropped": 0}

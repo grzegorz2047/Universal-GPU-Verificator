@@ -2532,6 +2532,44 @@ fn a_number_that_is_used_again_without_a_time_is_open_until_its_completions_are_
     assert_eq!(only_open(&judge_file(dead)), [(Rule::ReclaimInTime, 1)]);
     let reused = include_str!("recordings/number-used-again-read-newest-first-and-reused.jsonl");
     assert_eq!(only_open(&judge_file(reused)), RULE_1_OPEN);
+    // There can be one completion for each submission or for each list, as the last work still
+    // runs. In the second pair, this is about work with a number of its own.
+    let last_runs = [
+        (
+            include_str!("recordings/number-used-again-and-the-last-work-runs-reused.jsonl"),
+            Rule::ReuseAfterFence,
+        ),
+        (
+            include_str!("recordings/number-used-again-and-the-last-work-runs-dead.jsonl"),
+            Rule::ReclaimInTime,
+        ),
+        (
+            include_str!("recordings/number-used-again-and-other-work-runs-reused.jsonl"),
+            Rule::ReuseAfterFence,
+        ),
+        (
+            include_str!("recordings/number-used-again-and-other-work-runs-dead.jsonl"),
+            Rule::ReclaimInTime,
+        ),
+    ];
+    // The completion of the work before comes after the number was used again.
+    let in_turn = [
+        (
+            include_str!("recordings/number-used-in-turn-read-newest-first-reused.jsonl"),
+            Rule::ReuseAfterFence,
+        ),
+        (
+            include_str!("recordings/number-used-in-turn-read-newest-first-dead.jsonl"),
+            Rule::ReclaimInTime,
+        ),
+        (
+            include_str!("recordings/number-used-in-turn-for-two-lists-dead.jsonl"),
+            Rule::ReclaimInTime,
+        ),
+    ];
+    for (n, (text, rule)) in last_runs.into_iter().chain(in_turn).enumerate() {
+        assert_eq!(only_open(&judge_file(text)), [(rule, 1)], "{n}");
+    }
 }
 
 #[test]
@@ -2611,6 +2649,18 @@ fn another_name_after_the_submission_without_a_list_is_counted_and_changes_nothi
     let without = judge_changed(text, |records| drop(records.remove(7)));
     assert_eq!(without.violations[0].message, verdict.violations[0].message);
     assert_eq!((without.ignored_names, verdict.ignored_names), (0, 1));
+    // The same goes if some uses had a wrong name before.
+    let text = include_str!("recordings/late-name-after-a-wrong-one-and-the-end-of-the-work.jsonl");
+    let verdict = judge_file(text);
+    assert_eq!((only_open(&verdict), verdict.ignored_names), (vec![], 2));
+    let text = include_str!("recordings/late-name-after-a-wrong-one-and-a-mistake.jsonl");
+    let verdict = judge_file(text);
+    assert_eq!(broken(&verdict), [(Rule::ReuseAfterFence, 1)]);
+    assert_eq!((verdict.ignored_names, &verdict.open[..]), (2, &[][..]));
+    // Only the slot that was named last fits.
+    let text = include_str!("recordings/late-name-of-an-earlier-slot.jsonl");
+    let verdict = judge_file(text);
+    assert_eq!((only_open(&verdict), verdict.ignored_names), (vec![], 1));
     // The first slot is still certain, also for other work that uses the resource.
     let verdict = judge_changed(second, |records| {
         records.splice(6..8, [FREE_A.to_owned(), B.to_owned()]);
@@ -2633,6 +2683,22 @@ fn another_name_after_the_submission_without_a_list_is_counted_and_changes_nothi
         records[5] = records[2].clone();
     });
     assert_eq!((only_open(&verdict), verdict.ignored_names), (vec![], 0));
+}
+
+#[test]
+fn a_name_without_a_list_is_only_about_the_last_work() {
+    // Work before that, or on another queue, uses the resource and has no name. The mistake
+    // is about that.
+    let texts = [
+        include_str!("recordings/same-name-again-after-the-submission.jsonl"),
+        include_str!("recordings/same-name-again-after-discarded-work.jsonl"),
+        include_str!("recordings/changed-slot-before-the-submission.jsonl"),
+    ];
+    for (n, text) in texts.into_iter().enumerate() {
+        let verdict = judge_file(text);
+        assert_eq!(broken(&verdict), [(Rule::ReuseAfterFence, 1)], "{n}");
+        assert_eq!((verdict.ignored_names, &verdict.open[..]), (0, &[][..]));
+    }
 }
 
 #[test]

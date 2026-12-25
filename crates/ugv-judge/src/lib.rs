@@ -124,8 +124,7 @@
 //! * A number that is used again while its work runs, if `delay_ns` was not measured or makes no
 //!   sense, as when more completions are told to a submission than it has lists. Then each
 //!   completion finishes only one more list for certain, and all others that were submitted
-//!   before it are perhaps finished. That is not so if there is one completion for each
-//!   submission, before the next one with this number.
+//!   before it are perhaps finished.
 //! * A `ResourceEnded` that can mean another resource, see below. If the resource is pinned
 //!   after such a report and then loses its memory, that is an open case of rule 1.
 //!
@@ -243,6 +242,9 @@
 //!   recording does not say what waits for what.
 //! * A completion that is recorded twice, while other work with the same number runs. It
 //!   counts for the next list.
+//! * A completion without a time that is recorded after its number was used again, if another
+//!   one for the same submission came before, and later work was finished in between. It counts
+//!   for the new work, so rule 3 can blame correct code.
 //! * A `delay_ns` that does not run up to the record. A GPU time that is learned later can
 //!   point exactly to later work with the same number. If nothing contradicts that, such as
 //!   the other completions, it is believed.
