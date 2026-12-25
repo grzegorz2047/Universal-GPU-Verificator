@@ -1,20 +1,37 @@
-use crate::{HeapId, Offset, QueueId, ResourceId, SubmissionId};
+use crate::{HeapId, Offset, PoolId, QueueId, ResourceId, SubmissionId};
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
 
-/// What a resource is used for.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum Class {
-    /// A sampled texture.
+/// What a resource is.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Kind {
+    /// An image.
+    #[default]
     Texture,
-    /// A colour target.
-    RenderTarget,
-    /// A depth or stencil target.
-    DepthStencil,
-    /// A linear buffer.
+    /// Linear memory.
     Buffer,
+    /// Something else. The settings of a recording can give the number a name.
+    Other(u32),
+}
+
+/// How a resource gets its memory.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Memory {
+    /// At a place in a heap that it may share with others.
+    #[default]
+    Placed,
+    /// In a heap of its own.
+    Dedicated,
+    /// Page by page, possibly not everywhere. Can be described, but is not judged
+    /// yet.
+    PageMapped,
 }
 
 /// How work touches a resource.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
 pub enum UseKind {
     /// Data is written to a part of the resource. The rest keeps its contents.
     Upload,
@@ -26,32 +43,55 @@ pub enum UseKind {
     Copy,
 }
 
-/// The shape of a resource.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+/// The shape of a resource. Only the size is required in the text form.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ResourceDesc {
     /// Size in memory.
     pub bytes: u64,
-    /// Required alignment. Always a power of two.
+    /// Alignment it needs, a power of two. The settings may ask for more.
+    #[serde(default = "one")]
     pub alignment: u64,
-    /// Purpose.
-    pub class: Class,
-    /// Width in texels, or bytes for a buffer.
+    /// What it is.
+    #[serde(default)]
+    pub kind: Kind,
+    /// How it gets its memory.
+    #[serde(default)]
+    pub memory: Memory,
+    /// The pool its memory comes from.
+    #[serde(default = "first_pool")]
+    pub pool: PoolId,
+    /// Width in texels, or 0 if it has none.
+    #[serde(default)]
     pub width: u32,
     /// Height in texels.
+    #[serde(default)]
     pub height: u32,
     /// Depth in texels, or the number of array layers.
+    #[serde(default)]
     pub depth: u32,
     /// Number of mip levels.
+    #[serde(default)]
     pub mips: u8,
     /// Opaque format number. `ugv` never interprets it.
+    #[serde(default)]
     pub format: u32,
+}
+
+fn one() -> u64 {
+    1
+}
+
+fn first_pool() -> PoolId {
+    PoolId(0)
 }
 
 /// Something the application or the GPU did.
 ///
 /// "Use" records are per batch: one record for the first time a resource is
 /// touched by the work that will become the next submission on that queue.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "kebab-case", deny_unknown_fields)]
 pub enum Input {
     /// The application created a resource. No memory is needed until first use.
     ResourceCreated {
@@ -121,7 +161,8 @@ pub enum Input {
         /// The name of this piece of work.
         submission: SubmissionId,
     },
-    /// The GPU finished a submission.
+    /// The GPU finished a submission. Record this before anything that the code
+    /// does because of it, for example where it reads the fence.
     FenceCompleted {
         /// The queue.
         queue: QueueId,
@@ -132,13 +173,17 @@ pub enum Input {
     },
     /// The system refused to provide memory.
     OutOfMemory {
+        /// The pool that had none.
+        #[serde(default = "first_pool")]
+        pool: PoolId,
         /// Size of the refused request.
         requested_bytes: u64,
     },
 }
 
 /// Memory figures at one moment. `heap = in use + dead + free`.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Snapshot {
     /// Bytes of all resources the application has created so far.
     pub streamed_bytes: u64,
@@ -154,7 +199,8 @@ pub struct Snapshot {
 ///
 /// Report an outcome right after it took effect, before the call that caused it
 /// returns to the harness.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "kebab-case", deny_unknown_fields)]
 pub enum Outcome {
     /// A resource received memory.
     SlotAllocated {
@@ -182,6 +228,9 @@ pub enum Outcome {
     HeapCreated {
         /// The heap.
         heap: HeapId,
+        /// The pool its memory comes from.
+        #[serde(default = "first_pool")]
+        pool: PoolId,
         /// Its size.
         bytes: u64,
     },
@@ -223,6 +272,39 @@ pub enum Outcome {
     Snapshot(Snapshot),
 }
 
+/// A record that this version does not know, or that belongs to a project. It is
+/// kept and otherwise ignored.
+#[derive(Clone, Debug, PartialEq)]
+pub enum OtherRecord {
+    /// In the common shape, which both forms of a recording can hold.
+    Raw {
+        /// The number of its type.
+        kind: u16,
+        /// A small field.
+        small: u32,
+        /// Five more fields.
+        data: [u64; 5],
+    },
+    /// With fields of its own, which only the text form can hold.
+    Text {
+        /// The name of its type.
+        name: String,
+        /// Its fields.
+        fields: Map<String, Value>,
+    },
+}
+
+/// Any record.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Record {
+    /// What the application or the GPU did.
+    Input(Input),
+    /// What the code under test decided.
+    Outcome(Outcome),
+    /// Neither, as far as this version knows.
+    Other(OtherRecord),
+}
+
 /// A record with its place in the recording.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Recorded<T> {
@@ -234,52 +316,13 @@ pub struct Recorded<T> {
     pub what: T,
 }
 
-/// The inputs of a recording, in sequence order.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct InputTrace {
-    records: Vec<Recorded<Input>>,
-    dropped: u64,
-}
-
-/// The outcomes of a recording, in sequence order.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct OutcomeTrace {
-    records: Vec<Recorded<Outcome>>,
-    dropped: u64,
-}
-
-macro_rules! trace {
-    ($name:ident, $record:ty) => {
-        impl $name {
-            /// Builds a trace. Records are sorted by sequence number.
-            pub fn new(mut records: Vec<Recorded<$record>>, dropped: u64) -> Self {
-                records.sort_by_key(|r| r.seq);
-                Self { records, dropped }
-            }
-
-            /// The records in sequence order.
-            pub fn records(&self) -> &[Recorded<$record>] {
-                &self.records
-            }
-
-            /// Number of records of either kind that the recorder had to drop.
-            pub fn dropped(&self) -> u64 {
-                self.dropped
-            }
+impl<T> Recorded<T> {
+    pub(crate) fn map<U>(self, f: impl FnOnce(T) -> U) -> Recorded<U> {
+        Recorded {
+            seq: self.seq,
+            at_ns: self.at_ns,
+            what: f(self.what),
         }
-    };
-}
-trace!(InputTrace, Input);
-trace!(OutcomeTrace, Outcome);
-
-impl OutcomeTrace {
-    /// The memory snapshots, in order.
-    pub fn snapshots(&self) -> Vec<Snapshot> {
-        let snapshot = |r: &Recorded<Outcome>| match r.what {
-            Outcome::Snapshot(s) => Some(s),
-            _ => None,
-        };
-        self.records.iter().filter_map(snapshot).collect()
     }
 }
 
@@ -299,13 +342,35 @@ fn unpair(word: u64) -> (u32, u32) {
     (word as u32, (word >> 32) as u32)
 }
 
-/// Kinds from here on are outcomes, below are inputs.
+/// Types below are inputs, from here on outcomes, both reserved for `ugv`.
 const FIRST_OUTCOME: u16 = 0x100;
+/// Types from here on belong to projects.
+pub(crate) const FIRST_CUSTOM: u16 = 0x8000;
 
-#[derive(Clone, Copy, Debug)]
-pub(crate) enum Either {
-    Input(Input),
-    Outcome(Outcome),
+pub(crate) fn encode_raw(seq: u64, at_ns: u64, kind: u16, small: u32, data: [u64; 5]) -> Words {
+    let [a, b, c, d, e] = data;
+    [seq, at_ns, head(kind, small), a, b, c, d, e]
+}
+
+/// Checks what the types alone do not ensure.
+pub(crate) fn check(record: &Record) -> Result<(), &'static str> {
+    match record {
+        Record::Input(Input::ResourceCreated { desc, .. }) if !desc.alignment.is_power_of_two() => {
+            Err("alignment")
+        }
+        Record::Input(Input::RangeAssigned { start, bytes, .. })
+            if start.bytes().checked_add(*bytes).is_none() =>
+        {
+            Err("address range")
+        }
+        Record::Outcome(
+            Outcome::SlotAllocated { offset, bytes, .. }
+            | Outcome::SlotFreed { offset, bytes, .. }
+            | Outcome::ZeroingIssued { offset, bytes, .. },
+        ) if offset.checked_add(*bytes).is_none() => Err("range in a heap"),
+        Record::Outcome(Outcome::SlotAllocated { bytes: 0, .. }) => Err("size"),
+        _ => Ok(()),
+    }
 }
 
 pub(crate) fn encode_input(seq: u64, at_ns: u64, input: &Input) -> Words {
@@ -313,18 +378,31 @@ pub(crate) fn encode_input(seq: u64, at_ns: u64, input: &Input) -> Words {
         |kind, small, p: [u64; 5]| [seq, at_ns, head(kind, small), p[0], p[1], p[2], p[3], p[4]];
     match *input {
         Input::ResourceCreated { id, desc } => {
-            let class = match desc.class {
-                Class::Texture => 0,
-                Class::RenderTarget => 1,
-                Class::DepthStencil => 2,
-                Class::Buffer => 3,
+            let (kind, number) = match desc.kind {
+                Kind::Texture => (0, 0),
+                Kind::Buffer => (1, 0),
+                Kind::Other(number) => (2, number),
             };
-            let small = desc.alignment.trailing_zeros() | class << 8 | u32::from(desc.mips) << 16;
+            let memory = match desc.memory {
+                Memory::Placed => 0,
+                Memory::Dedicated => 1,
+                Memory::PageMapped => 2,
+            };
+            let small = desc.alignment.trailing_zeros()
+                | kind << 8
+                | u32::from(desc.mips) << 16
+                | memory << 24;
             let size = pair(desc.width, desc.height);
             body(
                 1,
                 small,
-                [id.0, desc.bytes, size, pair(desc.depth, desc.format), 0],
+                [
+                    id.0,
+                    desc.bytes,
+                    size,
+                    pair(desc.depth, desc.format),
+                    pair(number, desc.pool.0),
+                ],
             )
         }
         Input::RangeAssigned { id, start, bytes } => body(2, 0, [id.0, start.bytes(), bytes, 0, 0]),
@@ -349,7 +427,10 @@ pub(crate) fn encode_input(seq: u64, at_ns: u64, input: &Input) -> Words {
             submission,
             delay_ns,
         } => body(11, queue.0, [submission.0, delay_ns, 0, 0, 0]),
-        Input::OutOfMemory { requested_bytes } => body(12, 0, [requested_bytes, 0, 0, 0, 0]),
+        Input::OutOfMemory {
+            pool,
+            requested_bytes,
+        } => body(12, pool.0, [requested_bytes, 0, 0, 0, 0]),
     }
 }
 
@@ -371,7 +452,7 @@ pub(crate) fn encode_outcome(seq: u64, at_ns: u64, outcome: &Outcome) -> Words {
             offset,
             bytes,
         } => body(2, 0, [resource.0, heap.0, offset, bytes, 0]),
-        Outcome::HeapCreated { heap, bytes } => body(3, 0, [heap.0, bytes, 0, 0, 0]),
+        Outcome::HeapCreated { heap, pool, bytes } => body(3, pool.0, [heap.0, bytes, 0, 0, 0]),
         Outcome::HeapDestroyed { heap, bytes } => body(4, 0, [heap.0, bytes, 0, 0, 0]),
         Outcome::ResourceEnded { resource } => body(5, 0, [resource.0, 0, 0, 0, 0]),
         Outcome::ResourceRevived { resource } => body(6, 0, [resource.0, 0, 0, 0, 0]),
@@ -397,8 +478,8 @@ pub(crate) fn encode_outcome(seq: u64, at_ns: u64, outcome: &Outcome) -> Words {
 }
 
 /// Decodes a record, or names the first field that makes no sense.
-pub(crate) fn decode(words: &Words) -> Result<Either, &'static str> {
-    let [_, _, header, a, b, c, d, _] = *words;
+pub(crate) fn decode(words: &Words) -> Result<Record, &'static str> {
+    let [_, _, header, a, b, c, d, e] = *words;
     let kind = header as u16;
     if (header >> 16) as u16 != 0 {
         return Err("reserved bits are set");
@@ -407,24 +488,32 @@ pub(crate) fn decode(words: &Words) -> Result<Either, &'static str> {
     let queue = QueueId(small);
     let id = ResourceId(a);
     if kind >= FIRST_OUTCOME {
-        return decode_outcome(kind - FIRST_OUTCOME, words).map(Either::Outcome);
+        let outcome = decode_outcome(kind - FIRST_OUTCOME, words);
+        return Ok(outcome.map_or_else(|| raw(words), Record::Outcome));
     }
-    Ok(Either::Input(match kind {
+    Ok(Record::Input(match kind {
         1 => {
             let (width, height) = unpair(c);
             let (depth, format) = unpair(d);
+            let (number, pool) = unpair(e);
             Input::ResourceCreated {
                 id,
                 desc: ResourceDesc {
                     bytes: b,
                     alignment: 1u64.checked_shl(small & 0xff).ok_or("alignment")?,
-                    class: match small >> 8 & 0xff {
-                        0 => Class::Texture,
-                        1 => Class::RenderTarget,
-                        2 => Class::DepthStencil,
-                        3 => Class::Buffer,
-                        _ => return Err("resource class"),
+                    kind: match small >> 8 & 0xff {
+                        0 => Kind::Texture,
+                        1 => Kind::Buffer,
+                        2 => Kind::Other(number),
+                        _ => return Err("resource kind"),
                     },
+                    memory: match small >> 24 {
+                        0 => Memory::Placed,
+                        1 => Memory::Dedicated,
+                        2 => Memory::PageMapped,
+                        _ => return Err("kind of memory"),
+                    },
+                    pool: PoolId(pool),
                     width,
                     height,
                     depth,
@@ -433,14 +522,11 @@ pub(crate) fn decode(words: &Words) -> Result<Either, &'static str> {
                 },
             }
         }
-        2 => {
-            b.checked_add(c).ok_or("address range")?;
-            Input::RangeAssigned {
-                id,
-                start: Offset::new(b),
-                bytes: c,
-            }
-        }
+        2 => Input::RangeAssigned {
+            id,
+            start: Offset::new(b),
+            bytes: c,
+        },
         3 => Input::Covered {
             id,
             by: ResourceId(b),
@@ -473,15 +559,27 @@ pub(crate) fn decode(words: &Words) -> Result<Either, &'static str> {
             submission: SubmissionId(a),
             delay_ns: b,
         },
-        12 => Input::OutOfMemory { requested_bytes: a },
-        _ => return Err("record kind"),
+        12 => Input::OutOfMemory {
+            pool: PoolId(small),
+            requested_bytes: a,
+        },
+        _ => return Ok(raw(words)),
     }))
 }
 
-fn decode_outcome(kind: u16, words: &Words) -> Result<Outcome, &'static str> {
+fn raw(words: &Words) -> Record {
+    let [_, _, header, data @ ..] = *words;
+    Record::Other(OtherRecord::Raw {
+        kind: header as u16,
+        small: (header >> 32) as u32,
+        data,
+    })
+}
+
+fn decode_outcome(kind: u16, words: &Words) -> Option<Outcome> {
     let [_, _, header, a, b, c, d, _] = *words;
     let resource = ResourceId(a);
-    Ok(match kind {
+    Some(match kind {
         1 => Outcome::SlotAllocated {
             resource,
             heap: HeapId(b),
@@ -496,6 +594,7 @@ fn decode_outcome(kind: u16, words: &Words) -> Result<Outcome, &'static str> {
         },
         3 => Outcome::HeapCreated {
             heap: HeapId(a),
+            pool: PoolId((header >> 32) as u32),
             bytes: b,
         },
         4 => Outcome::HeapDestroyed {
@@ -517,6 +616,6 @@ fn decode_outcome(kind: u16, words: &Words) -> Result<Outcome, &'static str> {
             dead_bytes: c,
             free_bytes: d,
         }),
-        _ => return Err("record kind"),
+        _ => return None,
     })
 }

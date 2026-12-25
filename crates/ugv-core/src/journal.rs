@@ -1,11 +1,12 @@
-use crate::{Access, BackendError, Call, Clock, MAX_QUEUES, Nanos, PlacementId};
+use crate::{Access, BackendError, Call, Clock, Nanos, PlacementId};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
-use ugv_trace::{HeapId, Outcome, QueueId};
+use ugv_trace::{HeapId, Outcome, PoolId, QueueId};
 
-/// A position on every queue. Position `n` means the `n`-th piece of work that
-/// was given to the queue, counting submissions and zeroing copies from 1.
-pub type QueuePoints = [u64; MAX_QUEUES];
+/// A position on every queue, by queue number. Position `n` means the `n`-th piece
+/// of work that was given to the queue, counting submissions and zeroing copies
+/// from 1.
+pub type QueuePoints = Vec<u64>;
 
 /// Receives what the code under test decides.
 pub trait OutcomeSink: Send + Sync {
@@ -37,6 +38,8 @@ pub enum BackendOp {
     HeapCreated {
         /// The heap.
         heap: HeapId,
+        /// The pool its memory comes from.
+        pool: PoolId,
         /// Its size.
         bytes: u64,
     },
@@ -130,6 +133,8 @@ pub enum BackendOp {
         value: u64,
         /// The last work that is finished now.
         point: u64,
+        /// When that was. The event itself can come later.
+        at_ns: Nanos,
     },
     /// The code learned, from `completed` or `wait`, that a fence reached a value.
     /// Reported only when this is news.
@@ -147,6 +152,10 @@ pub enum BackendOp {
         call: Call,
         /// The error.
         error: BackendError,
+        /// More about it, if there is more to say.
+        why: &'static str,
+        /// The pool that was asked for, if any.
+        pool: Option<PoolId>,
         /// The size that was asked for, or 0 if the call has none.
         bytes: u64,
     },

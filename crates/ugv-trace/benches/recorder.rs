@@ -8,7 +8,7 @@ use std::io;
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
-use ugv_trace::{DEFAULT_MEMORY_BYTES, Input, Recorder, ResourceId};
+use ugv_trace::{DEFAULT_MEMORY_BYTES, Input, Recorder, ResourceId, Settings};
 
 /// Smaller than the queue, so that a burst measures recording, not dropping.
 const BURST: u64 = 2_000;
@@ -17,7 +17,9 @@ const BURSTS: u64 = 200;
 fn main() {
     println!("threads  ns/record (median)  ns/record (worst burst)  dropped");
     for threads in [1, 2, 4] {
-        let recorder = Arc::new(Recorder::new(io::sink(), DEFAULT_MEMORY_BYTES).unwrap());
+        let recorder = Arc::new(
+            Recorder::new(io::sink(), &Settings::default(), DEFAULT_MEMORY_BYTES).unwrap(),
+        );
         let workers: Vec<_> = (0..threads)
             .map(|_| {
                 let recorder = Arc::clone(&recorder);

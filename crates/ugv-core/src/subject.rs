@@ -1,10 +1,14 @@
 use crate::{Backend, Clock, OutcomeSink, SyncPoints};
 use std::sync::Arc;
-use ugv_trace::Input;
+use ugv_trace::{Input, Settings};
 
 /// Everything the harness gives to the code under test.
 #[derive(Clone)]
 pub struct Harness {
+    /// Sizes, pools and queues of the system that the recording comes from.
+    pub settings: Arc<Settings>,
+    /// Number of queues.
+    pub queues: u32,
     /// The only source of time.
     pub clock: Arc<dyn Clock>,
     /// The only way to the GPU.

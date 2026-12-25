@@ -1,5 +1,5 @@
-use crate::record::{Words, encode_input, encode_outcome};
-use crate::{Input, Outcome, TraceWriter};
+use crate::record::{Words, encode_input, encode_outcome, encode_raw};
+use crate::{Input, Outcome, Settings, TraceWriter};
 use std::fs::File;
 use std::io::{self, BufWriter, Write};
 use std::path::Path;
@@ -118,15 +118,19 @@ pub struct Recorder<W: Write + Send + 'static> {
 
 impl Recorder<BufWriter<File>> {
     /// Records into a new file.
-    pub fn create(path: impl AsRef<Path>) -> io::Result<Self> {
-        Self::to_file(path, DEFAULT_MEMORY_BYTES)
+    pub fn create(path: impl AsRef<Path>, settings: &Settings) -> io::Result<Self> {
+        Self::to_file(path, settings, DEFAULT_MEMORY_BYTES)
     }
 
     /// Records into a new file, using at most about `memory_bytes`.
-    pub fn to_file(path: impl AsRef<Path>, memory_bytes: usize) -> io::Result<Self> {
+    pub fn to_file(
+        path: impl AsRef<Path>,
+        settings: &Settings,
+        memory_bytes: usize,
+    ) -> io::Result<Self> {
         let buffer = Self::buffer_bytes(memory_bytes);
         let file = BufWriter::with_capacity(buffer, File::create(path)?);
-        Self::new(file, memory_bytes)
+        Self::new(file, settings, memory_bytes)
     }
 }
 
@@ -136,7 +140,7 @@ impl<W: Write + Send + 'static> Recorder<W> {
     }
 
     /// Records into `out`. The queue takes at most `memory_bytes`.
-    pub fn new(out: W, memory_bytes: usize) -> io::Result<Self> {
+    pub fn new(out: W, settings: &Settings, memory_bytes: usize) -> io::Result<Self> {
         let room = memory_bytes - Self::buffer_bytes(memory_bytes);
         let fitting = (room / size_of::<Slot>()).max(2);
         let capacity = 1 << fitting.ilog2();
@@ -146,10 +150,11 @@ impl<W: Write + Send + 'static> Recorder<W> {
             dropped: AtomicU64::new(0),
             closed: AtomicBool::new(false),
         });
+        let writer = TraceWriter::new(out, settings)?;
         let for_writer = Arc::clone(&shared);
         let writer = thread::Builder::new()
             .name("ugv-recorder".into())
-            .spawn(move || write_all(&for_writer, out))?;
+            .spawn(move || write_all(&for_writer, writer))?;
         Ok(Self {
             shared,
             writer: Mutex::new(Some(writer)),
@@ -166,6 +171,13 @@ impl<W: Write + Send + 'static> Recorder<W> {
     pub fn outcome(&self, at_ns: u64, outcome: &Outcome) {
         let seq = self.shared.next_seq.fetch_add(1, Ordering::Relaxed);
         self.push(&encode_outcome(seq, at_ns, outcome));
+    }
+
+    /// Records something of the project's own. `kind` is the number that
+    /// [`Settings::records`] gives to its name.
+    pub fn custom(&self, at_ns: u64, kind: u16, small: u32, data: [u64; 5]) {
+        let seq = self.shared.next_seq.fetch_add(1, Ordering::Relaxed);
+        self.push(&encode_raw(seq, at_ns, kind, small, data));
     }
 
     fn push(&self, words: &Words) {
@@ -212,8 +224,7 @@ impl<W: Write + Send + 'static> Drop for Recorder<W> {
     }
 }
 
-fn write_all<W: Write>(shared: &Shared, out: W) -> io::Result<W> {
-    let mut writer = TraceWriter::new(out)?;
+fn write_all<W: Write>(shared: &Shared, mut writer: TraceWriter<W>) -> io::Result<W> {
     let mut head = 0;
     loop {
         // Read before draining, so that nothing queued earlier is missed.

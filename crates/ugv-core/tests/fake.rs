@@ -2,10 +2,11 @@
 
 use std::sync::{Arc, Mutex};
 use ugv_core::*;
-use ugv_trace::{HeapId, QueueId};
+use ugv_trace::{HeapId, Pool, PoolAccess, PoolId, QueueId, Settings};
 
 const A: QueueId = QueueId(0);
 const B: QueueId = QueueId(1);
+const POOL: PoolId = PoolId(0);
 const LATENCY: Nanos = 1_000;
 
 #[derive(Default)]
@@ -28,12 +29,17 @@ fn rig(faults: FaultPlan) -> Rig {
     let clock = Arc::new(VirtualClock::new());
     let log = Arc::new(Log::default());
     let journal = Arc::new(Journal::new(clock.clone(), vec![log.clone()]));
-    let config = FakeConfig {
-        latency_ns: LATENCY,
-        ..FakeConfig::default()
+    let pool = |name: &str, bytes| Pool {
+        name: name.into(),
+        bytes,
+        access: PoolAccess::DeviceOnly,
     };
-    let gpu = FakeBackend::new(clock.clone(), journal, config, faults);
-    let heap = gpu.create_heap(1 << 20).unwrap();
+    let settings = Settings {
+        pools: vec![pool("large", 1 << 30), pool("small", 1 << 20)],
+        ..Settings::default()
+    };
+    let gpu = FakeBackend::new(clock.clone(), journal, settings.into(), 2, LATENCY, faults);
+    let heap = gpu.create_heap(POOL, 1 << 20).unwrap();
     Rig {
         clock,
         log,
@@ -203,29 +209,35 @@ fn a_late_queue_does_not_delay_the_other() {
 fn memory_runs_out() {
     let r = rig(FaultPlan::default());
     let oom = Err(BackendError::OutOfMemory);
-    assert_eq!(r.gpu.create_heap(4 << 30), oom);
-    assert_eq!(r.gpu.free_memory(), Ok((4 << 30) - (1 << 20)));
+    assert_eq!(r.gpu.create_heap(POOL, 1 << 30), oom);
+    assert_eq!(r.gpu.free_memory(POOL), Ok((1 << 30) - (1 << 20)));
     r.gpu.refuse_memory([MemoryRefusal {
         from: 10,
         until: 20,
+        pool: Some(POOL),
         at_least: 4096,
     }]);
     r.clock.advance_to(10);
-    assert_eq!(r.gpu.create_heap(4096), oom);
-    assert!(r.gpu.create_heap(4095).is_ok());
+    assert_eq!(r.gpu.free_memory(PoolId(1)), Ok(1 << 20));
+    assert_eq!(r.gpu.create_heap(POOL, 4096), oom);
+    assert!(r.gpu.create_heap(POOL, 4095).is_ok());
     r.clock.advance_to(20);
-    assert!(r.gpu.create_heap(4096).is_ok());
+    assert!(r.gpu.create_heap(POOL, 4096).is_ok());
+    assert!(r.gpu.create_heap(PoolId(1), 1 << 20).is_ok());
+    assert_eq!(r.gpu.create_heap(PoolId(1), 1), oom);
 }
 
 #[test]
 fn wrong_use_is_an_error() {
     let r = rig(FaultPlan::default());
-    let invalid = |e| matches!(e, Err(BackendError::Invalid(_)));
+    let invalid = |e: Result<(), BackendError>| e == Err(BackendError::Invalid);
     let p = r.place(0);
     assert!(invalid(r.gpu.destroy_heap(r.heap)));
     r.gpu.unplace(p).unwrap();
     assert!(invalid(r.gpu.unplace(p)));
     r.gpu.destroy_heap(r.heap).unwrap();
     assert!(invalid(r.gpu.destroy_heap(r.heap)));
-    assert!(invalid(r.gpu.signal(QueueId(2), 1)));
+    assert_eq!(r.gpu.signal(QueueId(2), 1), Err(BackendError::Invalid));
+    let nowhere = r.gpu.create_heap(PoolId(2), 1);
+    assert_eq!(nowhere, Err(BackendError::Invalid));
 }

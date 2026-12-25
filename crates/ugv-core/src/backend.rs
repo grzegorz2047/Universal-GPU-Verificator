@@ -1,5 +1,5 @@
 use std::fmt;
-use ugv_trace::{HeapId, QueueId};
+use ugv_trace::{HeapId, PoolId, QueueId};
 
 /// A resource placed in a heap. Opaque: only the backend knows what it means.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -11,17 +11,18 @@ impl fmt::Display for PlacementId {
     }
 }
 
-/// Why an operation failed.
+/// Why an operation failed. Success is 0 where these are used as status codes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[repr(u32)]
 pub enum BackendError {
     /// Not enough memory. Trying again later can work.
-    OutOfMemory,
+    OutOfMemory = 1,
     /// The call failed and had no effect. Trying again can work.
-    Failed,
+    Failed = 2,
     /// A CPU or queue wait for a value that nobody has signalled yet.
-    NotSignaled,
+    NotSignaled = 3,
     /// The caller broke the contract, for example with an unknown handle.
-    Invalid(&'static str),
+    Invalid = 4,
 }
 
 impl fmt::Display for BackendError {
@@ -30,7 +31,7 @@ impl fmt::Display for BackendError {
             Self::OutOfMemory => write!(f, "out of memory"),
             Self::Failed => write!(f, "the call failed"),
             Self::NotSignaled => write!(f, "waiting for a value that was never signalled"),
-            Self::Invalid(why) => write!(f, "invalid call: {why}"),
+            Self::Invalid => write!(f, "invalid call"),
         }
     }
 }
@@ -39,15 +40,16 @@ impl std::error::Error for BackendError {}
 
 /// What a submission does to the memory of a placement.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[repr(u32)]
 pub enum AccessKind {
     /// Uses it without reading or writing contents, for example a state change.
-    Touch,
+    Touch = 0,
     /// Reads the contents.
-    Read,
+    Read = 1,
     /// Writes some of it. The rest keeps its contents and may be read later.
-    WritePart,
+    WritePart = 2,
     /// Overwrites all of it.
-    WriteAll,
+    WriteAll = 3,
 }
 
 /// One use of a placement by a submission.
@@ -86,15 +88,15 @@ pub struct Placement {
 
 /// The GPU operations that resource-lifetime code needs.
 ///
-/// Every queue has one fence with 64-bit values, like an `ID3D12Fence` or a
-/// Vulkan timeline semaphore that belongs to it. The value starts at 0. Callers
-/// choose the values they signal and should make them increase.
+/// Every queue has one fence, a 64-bit number that starts at 0. Callers choose the
+/// values they signal and should make them increase.
 ///
 /// All handles are integers, all calls are synchronous and may come from any
-/// thread. Errors are part of the contract: every call can fail.
+/// thread. Errors are part of the contract: every call can fail. Nothing here
+/// needs more than C can express; `ARCHITECTURE.md` shows the mapping.
 pub trait Backend: Send + Sync {
-    /// Creates a heap. Its memory starts out as zeros.
-    fn create_heap(&self, bytes: u64) -> Result<HeapId, BackendError>;
+    /// Creates a heap in a pool. Its memory starts out as zeros.
+    fn create_heap(&self, pool: PoolId, bytes: u64) -> Result<HeapId, BackendError>;
 
     /// Destroys a heap. Nothing may be placed in it, and no queue may use it.
     fn destroy_heap(&self, heap: HeapId) -> Result<(), BackendError>;
@@ -131,6 +133,6 @@ pub trait Backend: Send + Sync {
         bytes: u64,
     ) -> Result<(), BackendError>;
 
-    /// How much more memory the system would give out now.
-    fn free_memory(&self) -> Result<u64, BackendError>;
+    /// How much more memory the pool would give out now.
+    fn free_memory(&self, pool: PoolId) -> Result<u64, BackendError>;
 }

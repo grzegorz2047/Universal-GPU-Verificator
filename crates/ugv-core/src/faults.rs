@@ -1,5 +1,5 @@
 use crate::{BackendError, Nanos};
-use ugv_trace::{QueueId, Rng};
+use ugv_trace::{PoolId, QueueId, Rng};
 
 /// The calls of a [`Backend`](crate::Backend).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -49,6 +49,8 @@ pub struct MemoryRefusal {
     pub from: Nanos,
     /// and before this time,
     pub until: Nanos,
+    /// in this pool, or in all,
+    pub pool: Option<PoolId>,
     /// to heaps of at least this size.
     pub at_least: u64,
 }
@@ -124,8 +126,9 @@ impl Profile {
 }
 
 impl FaultPlan {
-    /// The faults of `profile` for a recording that lasts `duration`.
-    pub fn seeded(profile: Profile, seed: u64, duration: Nanos) -> Self {
+    /// The faults of `profile` for a recording with so many queues that lasts
+    /// `duration`.
+    pub fn seeded(profile: Profile, seed: u64, queues: u32, duration: Nanos) -> Self {
         const MS: Nanos = 1_000_000;
         let mut rng = Rng::new(seed ^ 0xfa17);
         let mut plan = Self::default();
@@ -134,7 +137,7 @@ impl FaultPlan {
             for _ in 0..2 {
                 let from = rng.below(duration);
                 plan.late_fences.push(LateFence {
-                    queue: QueueId(rng.below(2) as u32),
+                    queue: QueueId(rng.below(u64::from(queues)) as u32),
                     from,
                     until: from + rng.between(20, 300) * MS,
                     extra: rng.between(50, 400) * MS,
@@ -150,6 +153,7 @@ impl FaultPlan {
                 plan.refusals.push(MemoryRefusal {
                     from,
                     until: from + rng.between(50, 600) * MS,
+                    pool: None,
                     at_least: 0,
                 });
             }
