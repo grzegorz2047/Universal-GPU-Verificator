@@ -57,8 +57,10 @@ of your choice.
 * Record a decision (`slot-allocated`, `slot-freed`, …) right after it took effect.
 * Records from several threads need one common counter for the sequence number. If your
   code has a lock, record inputs while holding it. Otherwise two threads can be recorded
-  in one order and get the lock in the other. That is harmless for most code, but a
-  replay of an allocator that depends on who comes first can drift away.
+  in one order and get the lock in the other. Mostly that is harmless, with two
+  exceptions: a replay of an allocator that depends on who comes first can drift away,
+  and if a `pinned` is recorded before a `covered` or `released` of the same resource
+  that your code got first, freeing the resource looks as if it ignored the pin.
 * If you cannot keep up, drop records and count them. Reports on such recordings
   begin with a warning.
 
@@ -107,9 +109,18 @@ memory which no submission ever touched.
 
 Rule 1 also says that a pinned resource keeps its memory. This is checked if the
 recording has `pinned` records and contains `resources`, besides what rule 1 needs
-anyway. A program may free pinned resources when it ends. So that nobody has to mark the
-end, such a `slot-freed` is a violation only if the application does something
-afterwards: any input but `fence-completed`, `out-of-memory` and `maintenance`.
+anyway. Two things are allowed, and need no record of their own:
+
+* **Moving** a pinned resource: record the new `slot-allocated` and the old
+  `slot-freed`, in any order. If the old slot is freed first, the new one has to come
+  before the next input with the `id` of this resource. Inputs about others may come in
+  between.
+* **Freeing** pinned resources when the program ends: after such a `slot-freed`, there
+  is no input any more but `fence-completed`, `out-of-memory` and `maintenance`.
+
+Rule 3 does not blame anyone for keeping a pinned resource. It trusts every `pinned`,
+also if the recording does not contain `resources` or the resource was released before.
+A forgotten `unpinned` therefore hides a leak from rule 3.
 
 If the key is missing, the recording is taken to contain whatever is found in it,
 except `shutdown`, and the report says so.

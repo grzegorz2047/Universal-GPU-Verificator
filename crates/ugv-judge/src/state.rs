@@ -49,7 +49,8 @@ struct Slot {
     /// The event that reported it, by index.
     since: u64,
     resource: ResourceId,
-    /// Its resource is gone, and another one got the same id.
+    /// Its resource is gone, and another one got the same id. Pins of that id do not
+    /// concern this slot.
     outdated: bool,
     bytes: u64,
     dead: Option<Death>,
@@ -272,6 +273,7 @@ impl State {
     }
 
     pub fn verdict(&self) -> Verdict {
+        let findings = self.with_open_losses();
         let status = |rule| {
             let missing = self.missing(rule);
             if let Some(why) = missing {
@@ -286,11 +288,11 @@ impl State {
                 Rule::BoundedWork => "needs runs with many waiting resources",
                 Rule::Custom(_) => "not a built-in rule",
             };
-            (rule, self.findings.status(rule, unchecked))
+            (rule, findings.status(rule, unchecked))
         };
         Verdict {
             rules: Rule::ALL.into_iter().map(status).collect(),
-            violations: self.findings.listed().to_vec(),
+            violations: findings.listed().to_vec(),
         }
     }
 
@@ -337,9 +339,25 @@ impl State {
         if self.missing(rule).is_some() || !self.findings.count(rule, self.config.list_at_most) {
             return;
         }
+        let violation = self.violation(rule, &about, queues, resource, message());
+        let position = self.findings.list(violation);
+        if let (None, About::Range(heap, start, end)) = (resource, about) {
+            self.changed.unnamed.push((position, heap, start, end));
+        }
+    }
+
+    /// Describes what is wrong now, with the events that led to it.
+    fn violation(
+        &self,
+        rule: Rule,
+        about: &About,
+        queues: &[Work],
+        resource: Option<ResourceId>,
+        message: String,
+    ) -> Violation {
         let side = queues.iter().filter_map(|(q, _)| self.queues.get(q));
         let side = side.map(|q| &q.trail);
-        let recent = match &about {
+        let recent = match about {
             About::Everything => trail::join([&self.latest], side),
             About::Heap(heap) => trail::join(self.heaps.get(heap).map(|h| &h.trail), side),
             About::Range(heap, start, end) => {
@@ -347,16 +365,13 @@ impl State {
                 trail::join(heap.flat_map(|h| h.trails(*start, *end)), side)
             }
         };
-        let position = self.findings.list(Violation {
+        Violation {
             rule,
             seq: self.seq,
             at_ns: self.at,
             resource,
-            message: message(),
+            message,
             recent,
-        });
-        if let (None, About::Range(heap, start, end)) = (resource, about) {
-            self.changed.unnamed.push((position, heap, start, end));
         }
     }
 
@@ -811,7 +826,7 @@ impl State {
             Outcome::ResourceEnded { resource } => self.ended(resource, note),
             Outcome::ResourceRevived { resource } => {
                 self.each_slot(resource, note, |_, slot, _, _| slot.dead = None);
-                self.bind(resource);
+                self.code_wants(resource);
             }
             Outcome::Snapshot(ref figures) if self.depth == 0 && self.has(Content::Snapshots) => {
                 self.settle();
@@ -869,8 +884,10 @@ impl State {
             self.forgiven_slots.insert((heap, *s, old.resource));
             self.forget(old.resource, heap, *s);
         }
-        self.bind(resource);
-        self.pins.moved(resource);
+        self.pins.has_moved(resource);
+        if !self.any_slot(resource, |_, _, _| true) {
+            self.code_wants(resource);
+        }
         let list = self.slots_of.entry(resource).or_default();
         list.push((heap, start));
         if !self.reports_slots {
@@ -1025,7 +1042,7 @@ impl State {
                 continue;
             };
             let limit = self.config.reclaim_within_ns;
-            if self.pins.hold(slot.resource) {
+            if !slot.outdated && self.pins.hold(slot.resource) {
                 let due = self.now.saturating_add(limit);
                 self.deadlines.insert((due, number), (heap, start));
                 continue;

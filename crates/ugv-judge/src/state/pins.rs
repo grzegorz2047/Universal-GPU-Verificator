@@ -2,7 +2,8 @@
 //! rule 1 that is about them.
 
 use super::{About, Placed, Slot, State, ms};
-use crate::{Rule, trail};
+use crate::verdict::Findings;
+use crate::{Rule, Violation, trail};
 use std::collections::{BTreeMap, BTreeSet};
 use ugv_core::{Event, Nanos};
 use ugv_trace::{Content, HeapId, Input, ResourceId};
@@ -34,6 +35,7 @@ pub(super) struct Loss {
     pins: u64,
     pinned_since: Nanos,
     /// When it was freed.
+    index: u64,
     seq: u64,
     at: Nanos,
 }
@@ -41,12 +43,17 @@ pub(super) struct Loss {
 #[derive(Default)]
 pub(super) struct Pins {
     pinned: BTreeMap<ResourceId, Pin>,
+    /// Resources whose creation was seen.
+    created: BTreeSet<ResourceId>,
     gone: BTreeMap<ResourceId, Gone>,
     /// Pins that the code hears of in the calls that are open now, with the depth
     /// of the call.
     announced: Vec<(u32, ResourceId)>,
-    /// Losses in a recording that could still be its shutdown.
-    unsure: Vec<Loss>,
+    /// Losses in a recording that could still be part of a move or of the shutdown,
+    /// with the index of the event.
+    unsure: BTreeMap<ResourceId, (u64, Violation)>,
+    /// The last thing that the application did, as the index of the event.
+    last_input: u64,
 }
 
 impl Pins {
@@ -56,8 +63,8 @@ impl Pins {
     }
 
     /// A resource got a new slot.
-    pub fn moved(&mut self, id: ResourceId) {
-        self.unsure.retain(|loss| loss.resource != id);
+    pub fn has_moved(&mut self, id: ResourceId) {
+        self.unsure.remove(&id);
     }
 }
 
@@ -79,6 +86,25 @@ impl Slot {
 
 impl State {
     pub(super) fn input(&mut self, input: &Input, event: &Event) {
+        let id = match *input {
+            Input::ResourceCreated { id, .. }
+            | Input::RangeAssigned { id, .. }
+            | Input::Covered { id, .. }
+            | Input::Uncovered { id, .. }
+            | Input::FirstUse { id, .. }
+            | Input::WholeUpload { id, .. }
+            | Input::Pinned { id }
+            | Input::Unpinned { id }
+            | Input::Released { id } => Some(id),
+            Input::Submitted { .. } => None,
+            // The others go on while a program shuts down.
+            _ => return,
+        };
+        self.pins.last_input = self.index;
+        // The code had time to move the resource before the application came back to it.
+        if let Some((_, violation)) = id.and_then(|id| self.pins.unsure.remove(&id)) {
+            self.blame(violation);
+        }
         match *input {
             Input::Pinned { id } => {
                 self.each_slot(id, &trail::shorten(event), |_, _, _, _| {});
@@ -98,23 +124,32 @@ impl State {
             }
             Input::Uncovered { id, .. } => {
                 if self.pins.gone.get(&id) == Some(&Gone::Covered) {
-                    self.pins.gone.remove(&id);
+                    self.application_wants(id);
                 }
+            }
+            Input::FirstUse { id, .. } | Input::WholeUpload { id, .. } => {
+                self.application_wants(id);
             }
             Input::Released { id } => {
                 self.pins.gone.insert(id, Gone::Released);
             }
-            Input::RangeAssigned { .. }
-            | Input::FirstUse { .. }
-            | Input::WholeUpload { .. }
-            | Input::Submitted { .. } => {}
-            // The others go on while a program shuts down.
-            _ => return,
+            _ => {}
         }
-        // The application is still at work, so this was no shutdown.
-        for loss in std::mem::take(&mut self.pins.unsure) {
-            self.lost(&loss);
+    }
+
+    /// The application uses a resource again.
+    fn application_wants(&mut self, id: ResourceId) {
+        let was = self.pins.gone.remove(&id);
+        // The code hears of this after the pin. In a recording, that is not certain.
+        if was.is_some() && !self.config.recorded && self.pins.hold(id) {
+            self.announce(id);
         }
+    }
+
+    /// The code shows that it keeps memory for a resource, so it knows its state.
+    pub(super) fn code_wants(&mut self, id: ResourceId) {
+        self.pins.gone.remove(&id);
+        self.bind(id);
     }
 
     fn pinned(&mut self, id: ResourceId) {
@@ -133,8 +168,13 @@ impl State {
             None => self.config.recorded && self.any_slot(id, |_, _, slot| slot.dead.is_some()),
         };
         if !excused {
-            self.pins.announced.push((self.depth, id));
+            self.announce(id);
         }
+    }
+
+    /// The code hears of the pins of a resource in the call that is open now.
+    fn announce(&mut self, id: ResourceId) {
+        self.pins.announced.push((self.depth, id));
         if self.depth == 0 {
             self.pins_heard();
         }
@@ -149,7 +189,7 @@ impl State {
     }
 
     /// From now on, the code has to respect the pins of a resource.
-    pub(super) fn bind(&mut self, id: ResourceId) {
+    fn bind(&mut self, id: ResourceId) {
         let complete = self.has(Content::Resources);
         if let Some(pin) = self.pins.pinned.get_mut(&id) {
             pin.binding = complete;
@@ -167,14 +207,19 @@ impl State {
         // Only now does the time for rule 3 begin.
         let now = self.now;
         self.change_slots(id, |slot| {
-            if let Some(death) = &mut slot.dead {
+            if let Some(death) = slot.dead.as_mut().filter(|_| !slot.outdated) {
                 death.since = death.since.max(now);
             }
         });
     }
 
-    /// Whatever had this id before is another resource.
+    /// Whatever had this id before is another resource. But if nothing says that
+    /// there was one, the creation has only been recorded late.
     fn created(&mut self, id: ResourceId) {
+        let first = self.pins.created.insert(id);
+        if first && self.pins.gone.get(&id) != Some(&Gone::Released) {
+            return;
+        }
         if self.pins.hold(id) {
             self.no_longer_pinned(id);
         }
@@ -192,7 +237,7 @@ impl State {
     }
 
     /// Whether any slot of a resource is as `wanted`.
-    fn any_slot(
+    pub(super) fn any_slot(
         &self,
         id: ResourceId,
         wanted: impl Fn(&Self, (HeapId, u64, u64), &Slot) -> bool,
@@ -258,6 +303,7 @@ impl State {
             end,
             pins: pin.count,
             pinned_since: pin.since,
+            index: self.index,
             seq: self.seq,
             at: self.at,
         });
@@ -270,10 +316,12 @@ impl State {
             if !seen.insert(loss.slot) || self.still_has_memory(&loss) {
                 continue;
             }
+            let violation = self.describe(&loss);
             if self.config.recorded {
-                self.pins.unsure.push(loss);
+                let unsure = (loss.index, violation);
+                self.pins.unsure.insert(loss.resource, unsure);
             } else {
-                self.lost(&loss);
+                self.blame(violation);
             }
         }
     }
@@ -287,8 +335,8 @@ impl State {
         })
     }
 
-    fn lost(&mut self, loss: &Loss) {
-        let Loss {
+    fn describe(&self, loss: &Loss) -> Violation {
+        let &Loss {
             resource,
             heap,
             start,
@@ -296,22 +344,48 @@ impl State {
             pins,
             pinned_since,
             ..
-        } = *loss;
-        let now = (self.seq, self.at);
-        (self.seq, self.at) = (loss.seq, loss.at);
+        } = loss;
+        let count = if pins == 1 {
+            String::new()
+        } else {
+            format!(", {pins} times now")
+        };
+        let message = format!(
+            "{resource} lost its memory at {start:#x}..{end:#x} of {heap}, but it is pinned \
+             since {}{count}: something outside of the code still refers to it",
+            ms(pinned_since)
+        );
         let about = About::Range(heap, start, end);
-        self.broken(Rule::ReuseAfterFence, about, &[], Some(resource), || {
-            let count = if pins == 1 {
-                String::new()
-            } else {
-                format!(", {pins} times now")
-            };
-            format!(
-                "{resource} lost its memory at {start:#x}..{end:#x} of {heap}, but it is pinned \
-                 since {}{count}: something outside of the code still refers to it",
-                ms(pinned_since)
-            )
-        });
-        (self.seq, self.at) = now;
+        let rule = Rule::ReuseAfterFence;
+        Violation {
+            seq: loss.seq,
+            at_ns: loss.at,
+            ..self.violation(rule, &about, &[], Some(resource), message)
+        }
+    }
+
+    fn blame(&mut self, violation: Violation) {
+        let rule = violation.rule;
+        if self.missing(rule).is_none() && self.findings.count(rule, self.config.list_at_most) {
+            self.findings.list(violation);
+        }
+    }
+
+    /// The findings if nothing comes after this: resources that lost their memory
+    /// before the application's last input did not get any other.
+    pub(super) fn with_open_losses(&self) -> Findings {
+        let mut findings = self.findings.clone();
+        let mut open: Vec<_> = self.pins.unsure.values().collect();
+        open.sort_by_key(|(index, _)| *index);
+        for (index, violation) in open {
+            let rule = violation.rule;
+            if *index < self.pins.last_input
+                && self.missing(rule).is_none()
+                && findings.count(rule, self.config.list_at_most)
+            {
+                findings.list(violation.clone());
+            }
+        }
+        findings
     }
 }
