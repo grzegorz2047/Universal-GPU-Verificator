@@ -9,7 +9,8 @@ use ugv_trace::{Content, Contents, Recording, ResourceId};
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Rule {
     /// 1. A freed slot is not reused before every queue that used it has passed
-    ///    its fence.
+    ///    its fence, and not freed at all while something outside of the code still
+    ///    refers to its resource.
     ReuseAfterFence,
     /// 2. No queue reads a reused slot before the zeroing or a full overwrite is
     ///    complete and visible to that queue.
@@ -147,6 +148,10 @@ pub struct JudgeConfig {
     /// only the reuse of its memory is judged. For recordings in which "freed"
     /// means "given up", with the wait for the GPU still to come.
     pub may_free_in_flight: bool,
+    /// The events come from a recording of a run with several threads, not from a
+    /// replay. The code may hear of an input a moment after it appears, and nothing
+    /// but the absence of further inputs tells that the application has ended.
+    pub recorded: bool,
     /// Rules that are not applied.
     pub off: BTreeSet<Rule>,
     /// For every rule, this many violations are listed. All are counted.
@@ -160,6 +165,7 @@ impl Default for JudgeConfig {
             contents: Content::ALL.into(),
             knows_reads: true,
             may_free_in_flight: false,
+            recorded: false,
             off: BTreeSet::new(),
             list_at_most: 10,
         }
@@ -174,6 +180,7 @@ impl JudgeConfig {
             contents: recording.contents(),
             knows_reads: false,
             may_free_in_flight: true,
+            recorded: true,
             ..Self::default()
         }
     }
