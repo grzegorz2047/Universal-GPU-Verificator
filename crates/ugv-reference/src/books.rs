@@ -100,6 +100,16 @@ struct Slot {
     written: Option<(usize, u64)>,
 }
 
+impl Slot {
+    /// Notes that `queue` is done with the slot when its fence reaches `value`.
+    fn note_use(&mut self, queue: usize, value: u64, bug: Option<Bug>) {
+        if bug == Some(Bug::LastQueueOnly) {
+            self.used = Values::default();
+        }
+        self.used.raise(queue, value);
+    }
+}
+
 struct Resource {
     desc: ResourceDesc,
     covered: bool,
@@ -297,9 +307,13 @@ impl Books {
                 r.slot = slot;
             }
         }
+        let trusting = self.has(Bug::UploadTrustedTooEarly);
         if let Some(r) = self.resources.get_mut(&id)
-            && r.slot.is_some()
+            && let Some(slot) = &mut r.slot
         {
+            if trusting && kind == AccessKind::WriteAll {
+                slot.old_bytes = 0;
+            }
             r.open += 1;
             self.queues[queue].recorded.push((id, kind));
         }
@@ -320,7 +334,9 @@ impl Books {
         });
         self.memory.free_bytes -= bytes;
         let Ok(placement) = placed else {
-            self.give_back(pool, room, bytes, false);
+            if !self.has(Bug::LeakAfterFailedPlacement) {
+                self.give_back(pool, room, bytes, false);
+            }
             return None;
         };
         self.report(Outcome::SlotAllocated {
@@ -657,7 +673,7 @@ impl Books {
         let q = &mut self.queues[queue];
         q.owe_signal();
         slot.old_bytes = 0;
-        slot.used.raise(queue, q.next_value());
+        slot.note_use(queue, q.next_value(), self.config.bug);
         slot.written = Some((queue, q.next_value()));
         self.report(Outcome::ZeroingIssued {
             queue: queue_id,
@@ -699,7 +715,7 @@ impl Books {
         };
         r.open -= 1;
         if let (Some(value), Some(slot)) = (value, &mut r.slot) {
-            slot.used.raise(queue, value);
+            slot.note_use(queue, value, self.config.bug);
             if matches!(kind, AccessKind::WritePart | AccessKind::WriteAll) {
                 slot.written = Some((queue, value));
             }

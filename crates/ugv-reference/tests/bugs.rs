@@ -62,6 +62,26 @@ fn without_zeroing_old_contents_are_read() {
 }
 
 #[test]
+fn a_forgotten_queue_leads_to_early_reuse() {
+    let reused = |f: &Findings| f.early_reuse > 0;
+    assert!(share(Bug::LastQueueOnly, Profile::LateFence, SHORT, reused) > 0);
+}
+
+#[test]
+fn a_failed_placement_leaves_a_heap_behind() {
+    let left = |f: &Findings| f.left > 0;
+    let bug = Bug::LeakAfterFailedPlacement;
+    assert!(share(bug, Profile::FlakyCalls, DEFAULT, left) > 0);
+}
+
+#[test]
+fn after_a_lost_upload_old_contents_are_read() {
+    let stale = |f: &Findings| f.stale_reads > 0;
+    let bug = Bug::UploadTrustedTooEarly;
+    assert!(share(bug, Profile::FlakyCalls, DEFAULT, stale) > 0);
+}
+
+#[test]
 fn rebuilding_costs_more_with_more_waiting() {
     let config = Config {
         bug: Some(Bug::RebuildAndSortEveryStep),
