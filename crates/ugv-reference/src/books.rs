@@ -3,7 +3,7 @@
 use crate::heaps::{Heaps, Room};
 use crate::{Bug, Config};
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap, VecDeque};
 use ugv_core::{
     Access, AccessKind, BackendError, Harness, MemoryReport, Nanos, Placement, PlacementId,
 };
@@ -151,6 +151,8 @@ pub struct Books {
     pools: Vec<Pool>,
     pub queues: Vec<Queue>,
     next_ticket: u64,
+    /// With [`Bug::WaitsInOrder`], all dead resources, the first to die in front.
+    in_order: VecDeque<Entry>,
     /// Slots that could not be freed because a call failed.
     retry: Vec<Entry>,
     /// Heaps that are to be destroyed because a call failed.
@@ -184,6 +186,7 @@ impl Books {
             pools: (0..pools).map(|_| Pool::default()).collect(),
             queues: (0..queues).map(|_| Queue::default()).collect(),
             next_ticket: 0,
+            in_order: VecDeque::new(),
             retry: Vec::new(),
             unwanted: Vec::new(),
             memory: MemoryReport::default(),
@@ -245,7 +248,10 @@ impl Books {
     }
 
     pub fn unpin(&mut self, id: ResourceId) {
-        self.change(id, |r| r.pins = r.pins.saturating_sub(1));
+        let all = self.has(Bug::OneUnpinEndsAll);
+        self.change(id, |r| {
+            r.pins = if all { 0 } else { r.pins.saturating_sub(1) };
+        });
     }
 
     /// Changes a resource and finds out whether that ends or revives it.
@@ -474,6 +480,10 @@ impl Books {
         if let Some(r) = self.resources.get_mut(&id) {
             r.candidate = Some(Candidate { ticket, due });
         }
+        if self.has(Bug::WaitsInOrder) {
+            self.in_order.push_back(Entry { id, ticket });
+            return;
+        }
         self.free_due(Entry { id, ticket });
     }
 
@@ -517,6 +527,22 @@ impl Books {
         *examined += due.len() as u64;
         if self.has(Bug::RebuildAndSortEveryStep) {
             due = self.rebuild(examined);
+        }
+        while let Some(&entry) = self.in_order.front() {
+            *examined += 1;
+            let waits = self.resources.get(&entry.id).is_some_and(|r| {
+                let used = r.slot.iter().flat_map(|slot| &slot.used.0);
+                let running = |&(q, value): &(usize, u64)| value > self.queues[q].seen;
+                let early = r.candidate.is_some_and(|c| c.due > now);
+                r.is(entry) && (r.open > 0 || early || used.copied().any(|u| running(&u)))
+            });
+            if waits {
+                break;
+            }
+            self.in_order.pop_front();
+            if self.route(entry, now) {
+                due.push(entry);
+            }
         }
         for i in 0..self.queues.len() {
             while let Some(&Reverse((value, entry))) = self.queues[i].waiting.peek() {
@@ -719,6 +745,9 @@ impl Books {
         };
         let before: Vec<(usize, u64)> = match kind {
             AccessKind::Touch | AccessKind::Read => slot.written.into_iter().collect(),
+            AccessKind::WritePart | AccessKind::WriteAll if self.has(Bug::WriteIgnoresReads) => {
+                slot.written.into_iter().collect()
+            }
             AccessKind::WritePart | AccessKind::WriteAll => slot.used.0.clone(),
         };
         let mut others = before.into_iter().filter(|(on, _)| *on != queue);

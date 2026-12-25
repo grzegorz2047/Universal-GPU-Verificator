@@ -110,14 +110,19 @@ impl Target for ReferenceTarget {
             Bug::ClearNotAnnounced => (Rule::CleanBeforeRead, Profile::None, ALL),
             Bug::RevivedWhileBeingFreed => (Rule::ReuseAfterFence, Profile::ThreadSwitch, NO_GRACE),
             Bug::PinsIgnored => (Rule::ReuseAfterFence, Profile::None, ALL),
+            Bug::WriteIgnoresReads => (Rule::ReuseAfterFence, Profile::None, ALL),
+            Bug::OneUnpinEndsAll => (Rule::ReuseAfterFence, Profile::None, ALL),
+            Bug::WaitsInOrder => (Rule::ReclaimInTime, Profile::None, ALL),
         };
         let scenario = |bug| match bug {
             // These need several queues that use the same memory.
             Bug::LastQueueOnly | Bug::ClearNotAnnounced => Scenario::Sharing,
             // Resources have to come back at about the time they are freed.
             Bug::RevivedWhileBeingFreed => Scenario::Sharing,
-            // Here, resources stay pinned for long after they were released.
-            Bug::PinsIgnored => Scenario::Sharing,
+            // Here, resources stay pinned for long after they were released, some twice.
+            Bug::PinsIgnored | Bug::OneUnpinEndsAll => Scenario::Sharing,
+            // Only here, a queue overwrites what others read, and one is busy for long.
+            Bug::WriteIgnoresReads | Bug::WaitsInOrder => Scenario::Sharing,
             _ => Scenario::Streaming,
         };
         let known = |bug: Bug| {

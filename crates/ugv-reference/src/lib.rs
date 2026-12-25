@@ -73,11 +73,19 @@ pub enum Bug {
     /// Whether something outside still holds a resource makes no difference to when
     /// its slot is freed.
     PinsIgnored,
+    /// A write waits for the last write on another queue, but not for reads there
+    /// that are still running.
+    WriteIgnoresReads,
+    /// If a resource is held twice from outside, letting go once counts for both.
+    OneUnpinEndsAll,
+    /// Dead resources wait in one list, in the order in which they died. Maintenance
+    /// stops at the first one that the GPU still uses.
+    WaitsInOrder,
 }
 
 impl Bug {
     /// All bugs.
-    pub const ALL: [Self; 11] = [
+    pub const ALL: [Self; 14] = [
         Self::LostRevivedCandidate,
         Self::EarlyReturnAfterSignalFailure,
         Self::FencePublishedBeforeSignal,
@@ -89,6 +97,9 @@ impl Bug {
         Self::ClearNotAnnounced,
         Self::RevivedWhileBeingFreed,
         Self::PinsIgnored,
+        Self::WriteIgnoresReads,
+        Self::OneUnpinEndsAll,
+        Self::WaitsInOrder,
     ];
 
     /// Those that were added after the judge was finished, by somebody who had not
@@ -113,6 +124,9 @@ impl Bug {
             Self::ClearNotAnnounced => "clear-not-announced",
             Self::RevivedWhileBeingFreed => "revived-while-being-freed",
             Self::PinsIgnored => "pins-ignored",
+            Self::WriteIgnoresReads => "write-ignores-reads",
+            Self::OneUnpinEndsAll => "one-unpin-ends-all",
+            Self::WaitsInOrder => "waits-in-order",
         }
     }
 }

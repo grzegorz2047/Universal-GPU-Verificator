@@ -8,6 +8,7 @@ use crate::{
     ResourceDesc, ResourceId, Rng, Settings, SubmissionId, UseKind,
 };
 use std::collections::{BTreeMap, VecDeque};
+use std::ops::Range;
 
 mod sharing;
 
@@ -270,6 +271,10 @@ impl Tape {
         list.push_back((done, completed));
     }
 
+    fn discard(&mut self, queue: QueueId) {
+        self.event(5_000, Input::Discarded { queue });
+    }
+
     fn finish(mut self, layout: Layout) -> InputTrace {
         self.advance(u64::MAX);
         InputTrace::new(layout.settings(), self.records, 0)
@@ -279,7 +284,7 @@ impl Tape {
 struct Resident {
     start: u64,
     bytes: u64,
-    pinned: bool,
+    pins: u32,
     /// The resource that covers this one now.
     covered_by: Option<ResourceId>,
 }
@@ -301,17 +306,24 @@ struct World {
     covered: Vec<ResourceId>,
     /// Uploaded on the copy queue, not yet seen by the direct queue.
     to_view: Vec<ResourceId>,
+    /// Between these times, work for the compute queue is recorded but not submitted.
+    held: Range<u64>,
 }
 
 /// Texture streaming: bursts of small textures over a steady trickle, a few
 /// large resources, ranges that overlap, resources that come back, periods in
 /// which the system has no memory.
+///
+/// If there is a compute queue, its work is not submitted for a few seconds, or half
+/// of the time thrown away in the end. Meanwhile, resources that it uses die.
 pub fn streaming(settings: Streaming) -> InputTrace {
     let mut rng = Rng::new(settings.seed);
     let frame_ns = 16_666_667;
     let frames = (settings.duration_ms * MS / frame_ns).max(1);
     let plan = plan_creations(&mut rng, frames, &settings);
     let pressure = plan_pressure(&mut rng, settings.duration_ms);
+    let held = rng.below(settings.duration_ms / 2 + 1) * MS;
+    let held = held..held + rng.between(2_500, 3_500) * MS;
     let mut world = World {
         rng,
         tape: Tape::new(),
@@ -324,6 +336,7 @@ pub fn streaming(settings: Streaming) -> InputTrace {
         cursor: 0,
         covered: Vec::new(),
         to_view: Vec::new(),
+        held,
     };
     let mut refusals = pressure.into_iter().peekable();
     for (frame, (small, large)) in plan.into_iter().enumerate() {
@@ -438,12 +451,24 @@ impl World {
             let delay = self.rng.between(2 * MS, 14 * MS);
             self.tape.submit(MAIN, delay);
         }
+        let held = self.held.contains(&self.tape.now);
+        // The first frame after that.
+        let over = !held && self.tape.now >= self.held.end && !self.held.is_empty();
+        if over {
+            self.held = 0..0;
+        }
         for queue in (2..self.settings.layout.queues).map(QueueId) {
+            if over && self.rng.percent(50) {
+                self.tape.discard(queue);
+            }
             if self.rng.percent(50)
                 && let Some(id) = self.any_in_use()
             {
                 let kind = UseKind::View;
                 self.tape.event(500, Input::FirstUse { id, queue, kind });
+                if held {
+                    continue;
+                }
                 let delay = self.rng.between(MS, 20 * MS);
                 self.tape.submit(queue, delay);
             }
@@ -517,7 +542,7 @@ impl World {
         let resident = Resident {
             start,
             bytes: pages,
-            pinned: false,
+            pins: 0,
             covered_by: None,
         };
         self.resources.insert(id, resident);
@@ -668,18 +693,20 @@ impl World {
         false
     }
 
-    /// Sometimes pins one resource and unpins another.
+    /// Sometimes pins one resource, once or twice, and unpins another.
     fn pins(&mut self) {
         if self.rng.percent(10)
             && let Some(id) = self.any_in_use()
             && let Some(r) = self.resources.get_mut(&id)
-            && !r.pinned
+            && r.pins == 0
         {
-            r.pinned = true;
-            self.tape.event(500, Input::Pinned { id });
+            r.pins = self.rng.between(1, 2) as u32;
+            for _ in 0..r.pins {
+                self.tape.event(500, Input::Pinned { id });
+            }
         }
         if self.rng.percent(12) {
-            let pinned = self.resources.iter().filter(|(_, r)| r.pinned);
+            let pinned = self.resources.iter().filter(|(_, r)| r.pins > 0);
             let pinned: Vec<ResourceId> = pinned.map(|(id, _)| *id).collect();
             if !pinned.is_empty() {
                 let id = pinned[self.rng.below(pinned.len() as u64) as usize];
@@ -690,9 +717,9 @@ impl World {
 
     fn unpin(&mut self, id: ResourceId) {
         if let Some(r) = self.resources.get_mut(&id)
-            && r.pinned
+            && r.pins > 0
         {
-            r.pinned = false;
+            r.pins -= 1;
             self.tape.event(500, Input::Unpinned { id });
         }
     }
@@ -721,7 +748,9 @@ impl World {
     }
 
     fn release(&mut self, id: ResourceId) {
-        self.unpin(id);
+        for _ in 0..self.resources.get(&id).map_or(0, |r| r.pins) {
+            self.unpin(id);
+        }
         if let Some(r) = self.resources.remove(&id) {
             if r.covered_by.is_none() {
                 self.live_bytes -= r.bytes;

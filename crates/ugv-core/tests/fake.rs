@@ -76,6 +76,22 @@ impl Rig {
         };
         log.iter().filter_map(cause).collect()
     }
+
+    /// For each write that did not wait for a read: where it was, and the read.
+    fn unordered(&self) -> Vec<[(QueueId, u64); 2]> {
+        let log = self.log.0.lock().unwrap();
+        let pair = |e: &Event| match e.what {
+            Observed::Op(BackendOp::UnorderedWrite {
+                queue,
+                point,
+                reader,
+                read_at,
+                ..
+            }) => Some([(queue, point), (reader, read_at)]),
+            _ => None,
+        };
+        log.iter().filter_map(pair).collect()
+    }
 }
 
 #[test]
@@ -151,6 +167,48 @@ fn a_write_is_visible_after_the_cpu_saw_the_fence() {
     r.gpu.completed(B).unwrap();
     r.submit(A, p, AccessKind::Read);
     assert_eq!(r.stale().len(), 1);
+}
+
+#[test]
+fn a_write_has_to_wait_for_reads_on_other_queues() {
+    for write in [AccessKind::WriteAll, AccessKind::WritePart] {
+        let r = rig(FaultPlan::default());
+        let p = r.place(0);
+        r.submit(A, p, AccessKind::Read);
+        r.submit(A, p, AccessKind::Read);
+        r.submit(B, p, AccessKind::Read);
+        r.submit(B, r.place(8192), write); // something else
+        assert!(r.unordered().is_empty());
+        // Its own queue is in order, the other one is not.
+        r.submit(B, p, write);
+        assert_eq!(r.unordered(), [[(B, 3), (A, 2)]]);
+        // The next write only has to wait for this one.
+        r.submit(B, p, write);
+        assert_eq!(r.unordered().len(), 1);
+        assert!(r.stale().is_empty());
+    }
+}
+
+#[test]
+fn a_write_may_follow_reads_after_a_wait_or_a_fence() {
+    let r = rig(FaultPlan::default());
+    let p = r.place(0);
+    r.submit(A, p, AccessKind::Read);
+    r.gpu.signal(A, 1).unwrap();
+    r.gpu.queue_wait(B, A, 1).unwrap();
+    r.submit(B, p, AccessKind::WriteAll);
+    r.gpu.signal(B, 1).unwrap();
+    r.gpu.queue_wait(A, B, 1).unwrap();
+    r.submit(A, p, AccessKind::Read);
+    r.gpu.signal(A, 2).unwrap();
+    r.gpu.wait(A, 2).unwrap();
+    r.submit(B, p, AccessKind::WritePart);
+    assert!(r.unordered().is_empty());
+    // A new resource in the same place has nothing to do with old reads.
+    r.submit(A, p, AccessKind::Read);
+    r.gpu.unplace(p).unwrap();
+    r.submit(B, r.place(0), AccessKind::WriteAll);
+    assert!(r.unordered().is_empty());
 }
 
 #[test]

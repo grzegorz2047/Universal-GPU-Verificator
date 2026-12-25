@@ -312,6 +312,8 @@ fn the_generator_covers_every_kind_of_input_in_every_layout() {
             let name = format!("{:?}", r.what);
             seen.insert(name.split([' ', '{']).next().unwrap().to_owned());
         }
+        // Work is thrown away only on the compute queue, in some of the seeds.
+        seen.remove("Discarded");
         assert_eq!(seen.len(), 12, "{seen:?}");
         assert_eq!(trace.queues(), settings.layout.queues);
         let times: Vec<u64> = trace.records().iter().map(|r| r.at_ns).collect();
@@ -368,4 +370,96 @@ fn most_resources_are_shared_while_a_queue_is_late() {
             shared.len()
         );
     }
+}
+
+/// One queue is busy for seconds with resources that die at once, resources are
+/// pinned twice, and a queue overwrites what another one reads.
+#[test]
+fn shared_queues_have_a_long_job_second_pins_and_overwrites() {
+    use std::collections::{BTreeMap, BTreeSet};
+    use ugv_trace::synth::Scenario;
+    for seed in 0..9 {
+        let trace = Scenario::Sharing.quick(seed);
+        let records = trace.records();
+        let long: Vec<(QueueId, SubmissionId)> = (records.iter())
+            .filter_map(|r| match r.what {
+                Input::FenceCompleted {
+                    queue,
+                    submission,
+                    delay_ns: 4_500_000_000..,
+                } => Some((queue, submission)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(long.len(), 1, "seed {seed}");
+        let begin = records.iter().position(|r| {
+            let (queue, submission) = long[0];
+            r.what == Input::Submitted { queue, submission }
+        });
+        let on = |input: &Input| match *input {
+            Input::Submitted { queue, .. } => Some(queue),
+            _ => None,
+        };
+        let after = records[begin.unwrap() + 1..].iter();
+        let after: Vec<QueueId> = after.filter_map(|r| on(&r.what)).collect();
+        assert!(after.len() > 5, "seed {seed}: {after:?}");
+        assert!(!after.contains(&long[0].0), "seed {seed}: {after:?}");
+
+        let mut pins: BTreeMap<ResourceId, u32> = BTreeMap::new();
+        let mut twice = 0;
+        let mut readers: BTreeMap<ResourceId, BTreeSet<QueueId>> = BTreeMap::new();
+        let mut overwrites = 0;
+        for r in records {
+            match r.what {
+                Input::Pinned { id } => {
+                    let count = pins.entry(id).or_default();
+                    *count += 1;
+                    twice += u32::from(*count == 2);
+                }
+                Input::FirstUse {
+                    id,
+                    queue,
+                    kind: UseKind::View,
+                } => {
+                    readers.entry(id).or_default().insert(queue);
+                }
+                Input::FirstUse { id, queue, .. } | Input::WholeUpload { id, queue } => {
+                    let read = readers.remove(&id).unwrap_or_default();
+                    overwrites += u32::from(read.iter().any(|q| *q != queue));
+                }
+                _ => {}
+            }
+        }
+        assert!(
+            twice >= 3 && overwrites >= 3,
+            "{seed}: {twice}, {overwrites}"
+        );
+    }
+}
+
+/// Uses can wait for their submission for seconds, or never get there.
+#[test]
+fn streaming_holds_work_back_and_throws_some_away() {
+    let (mut held, mut discarded) = (0, 0);
+    for seed in [1, 4, 7, 10, 13, 16] {
+        let settings = Streaming::quick(seed);
+        assert_eq!(settings.layout.queues, 3);
+        let mut since = None;
+        for r in streaming(settings).records() {
+            match r.what {
+                Input::FirstUse { queue, .. } if queue.0 == 2 => {
+                    since.get_or_insert(r.at_ns);
+                }
+                Input::Submitted { queue, .. } if queue.0 == 2 => {
+                    held += u32::from(since.take().is_some_and(|t| r.at_ns - t > 2_000_000_000));
+                }
+                Input::Discarded { .. } => {
+                    discarded += 1;
+                    since = None;
+                }
+                _ => {}
+            }
+        }
+    }
+    assert!(held > 0 && discarded > 0, "{held}, {discarded}");
 }

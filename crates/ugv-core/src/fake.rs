@@ -14,6 +14,10 @@ use ugv_trace::{HeapId, PoolId, QueueId, Settings};
 ///   which position. A read of memory that somebody else wrote, or whose last
 ///   write the reading queue does not wait for, is reported as
 ///   [`BackendOp::StaleRead`].
+/// * A write has to wait for the reads of the same placement on other queues since
+///   its last write. If the writing queue does not, that is reported as
+///   [`BackendOp::UnorderedWrite`], even if the reads happen to be over by then: the
+///   code cannot know that.
 /// * A queue sees a write if it made the write itself, waited for the writing
 ///   queue, or was given the work after the CPU had learned that the write is
 ///   finished.
@@ -93,10 +97,16 @@ fn invalid(why: &'static str) -> Problem {
     Problem { error, why }
 }
 
+/// Queues and positions on them.
+type QueueReads = Vec<(QueueId, u64)>;
+
 struct State {
     queues: Vec<Queue>,
     heaps: BTreeMap<HeapId, Heap>,
     placements: BTreeMap<PlacementId, Placed>,
+    /// For each placement, the queues that read it since the last write, each with
+    /// the position of its last read.
+    reads: BTreeMap<PlacementId, QueueReads>,
     next_heap: u64,
     next_placement: u64,
     /// Bytes of all heaps in each pool.
@@ -160,6 +170,7 @@ impl FakeBackend {
             queues: (0..queues).map(queue).collect(),
             heaps: BTreeMap::new(),
             placements: BTreeMap::new(),
+            reads: BTreeMap::new(),
             next_heap: 1,
             next_placement: 1,
             used: vec![0; settings.pools.len()],
@@ -433,6 +444,7 @@ impl Backend for FakeBackend {
         self.call(Call::Unplace, None, 0, |s, _| {
             let placed = s.placements.remove(&placement);
             let placed = placed.ok_or(invalid("unknown placement"))?;
+            s.reads.remove(&placement);
             if let Some(heap) = s.heaps.get_mut(&placed.heap) {
                 heap.placements -= 1;
             }
@@ -463,6 +475,29 @@ impl Backend for FakeBackend {
             sees[queue.0 as usize] = point;
             for &Access { placement, kind } in work.accesses {
                 let placed = s.placements[&placement];
+                match kind {
+                    AccessKind::Touch => {}
+                    AccessKind::WriteAll | AccessKind::WritePart => {
+                        for (reader, read_at) in s.reads.remove(&placement).unwrap_or_default() {
+                            if sees[reader.0 as usize] < read_at {
+                                self.op(BackendOp::UnorderedWrite {
+                                    queue,
+                                    point,
+                                    placement,
+                                    reader,
+                                    read_at,
+                                });
+                            }
+                        }
+                    }
+                    AccessKind::Read => {
+                        let reads = s.reads.entry(placement).or_default();
+                        match reads.iter_mut().find(|(q, _)| *q == queue) {
+                            Some((_, last)) => *last = point,
+                            None => reads.push((queue, point)),
+                        }
+                    }
+                }
                 let Some(heap) = s.heaps.get_mut(&placed.heap) else {
                     continue;
                 };

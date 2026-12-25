@@ -67,8 +67,18 @@ struct World {
     live: Vec<Shared>,
     /// Covered by another one. Comes back in the given frame, or is released then.
     covered: Vec<(Shared, ResourceId, bool)>,
-    /// Pinned until the given frame.
+    /// Pinned until the given frame. Contains those with two pins twice.
     pinned: Vec<Shared>,
+    /// The queue with the long job, and when that is done.
+    busy: Option<(QueueId, u64)>,
+}
+
+/// Which queue overwrites a resource instead of reading it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Write {
+    Nobody,
+    First,
+    Last,
 }
 
 /// Short-lived resources of which most are used on two or three queues at the same
@@ -78,7 +88,12 @@ struct World {
 /// A resource often dies while the late queue still uses it and the others are done
 /// with it. Half of the resources are read without being written first, on one queue
 /// right after the other. Some come back shortly after they went away, and some are
-/// pinned and stay so after the application has let go of them.
+/// pinned, once or twice, and stay so after the application has let go of them. Now
+/// and then, a queue overwrites a resource while another one still reads it.
+///
+/// Towards the end, one queue gets a job that takes several seconds, and no other
+/// work until it is done. The resources of that job die at once. The other queues
+/// go on without waiting for it.
 pub fn sharing(settings: Sharing) -> InputTrace {
     let mut world = World {
         rng: Rng::new(settings.seed ^ 0x5ba2_ed00),
@@ -88,11 +103,17 @@ pub fn sharing(settings: Sharing) -> InputTrace {
         live: Vec::new(),
         covered: Vec::new(),
         pinned: Vec::new(),
+        busy: None,
     };
     let queues = u64::from(settings.layout.queues.max(1));
     let mut late = 0;
-    for frame in 0..(settings.duration_ms * MS / FRAME).max(1) {
+    let frames = (settings.duration_ms * MS / FRAME).max(1);
+    let long_job = frames * 3 / 4 + world.rng.below(frames / 8 + 1);
+    for frame in 0..frames {
         world.tape.advance(frame * FRAME);
+        if frame == long_job {
+            world.long_job(frame);
+        }
         if frame % 16 == 0 {
             late = world.rng.below(queues) as u32;
         }
@@ -103,10 +124,18 @@ pub fn sharing(settings: Sharing) -> InputTrace {
 
 impl World {
     fn frame(&mut self, frame: u64, late: QueueId) {
+        let busy = self.busy.filter(|(_, until)| frame * FRAME < *until);
+        let busy = busy.map(|(queue, _)| queue);
+        let late = if busy == Some(late) {
+            QueueId((late.0 + 1) % self.layout.queues)
+        } else {
+            late
+        };
         // Mostly, a fast queue fills the memory, the late one uses it, and a fast one
         // is the last to use it but the first to be done. If the late queue comes
         // first, all others have to wait for it.
-        let others = (0..self.layout.queues).map(QueueId).filter(|q| *q != late);
+        let others = (0..self.layout.queues).map(QueueId);
+        let others = others.filter(|q| *q != late && Some(*q) != busy);
         let others: Vec<QueueId> = others.collect();
         let count = others.len() as u64;
         let mut queues = vec![late];
@@ -123,18 +152,27 @@ impl World {
         self.unpin(frame);
         self.let_go(frame);
         for id in self.come_back(frame) {
-            self.share(id, &queues, &mut uses, false);
+            self.share(id, &queues, &mut uses, Write::Nobody);
         }
         for _ in 0..self.rng.between(2, 6) {
             let id = self.create(frame);
-            let written = self.rng.percent(50);
-            self.share(id, &queues, &mut uses, written);
+            let write = if self.rng.percent(50) {
+                Write::First
+            } else {
+                Write::Nobody
+            };
+            self.share(id, &queues, &mut uses, write);
         }
         for _ in 0..self.rng.below(3) {
             if !self.live.is_empty() {
                 let at = self.rng.below(self.live.len() as u64) as usize;
-                self.share(self.live[at].id, &queues, &mut uses, false);
+                self.share(self.live[at].id, &queues, &mut uses, Write::Nobody);
             }
+        }
+        // Seldom, because the queue has to wait for the others then.
+        if self.rng.percent(6) && !self.live.is_empty() {
+            let at = self.rng.below(self.live.len() as u64) as usize;
+            self.share(self.live[at].id, &queues, &mut uses, Write::Last);
         }
         for (queue, uses) in queues.into_iter().zip(uses) {
             for input in uses {
@@ -175,17 +213,32 @@ impl World {
         self.live.push(Shared { id, until });
         if self.rng.percent(4) {
             // Long after the application has let go of it.
-            let until = until + self.rng.between(40, 80);
+            let until = until + self.rng.between(60, 90);
             self.pinned.push(Shared { id, until });
             self.tape.event(500, Input::Pinned { id });
+            if self.rng.percent(50) {
+                // The second pin goes first, long before the other one.
+                let until = until - self.rng.between(45, 55);
+                self.pinned.push(Shared { id, until });
+                self.tape.event(500, Input::Pinned { id });
+            }
         }
         id
     }
 
     /// Uses a resource on most queues in this frame.
-    fn share(&mut self, id: ResourceId, queues: &[QueueId], uses: &mut [Vec<Input>], new: bool) {
-        let mut first = new;
+    fn share(&mut self, id: ResourceId, queues: &[QueueId], uses: &mut [Vec<Input>], write: Write) {
+        let mut first = write == Write::First;
         for (at, &queue) in queues.iter().enumerate() {
+            if write == Write::Last && at + 1 == queues.len() {
+                uses[at].push(if self.rng.percent(50) {
+                    Input::WholeUpload { id, queue }
+                } else {
+                    let kind = UseKind::Upload;
+                    Input::FirstUse { id, queue, kind }
+                });
+                continue;
+            }
             if !self.rng.percent(if at < 2 { 90 } else { 70 }) {
                 continue;
             }
@@ -196,6 +249,24 @@ impl World {
                 Input::FirstUse { id, queue, kind }
             });
         }
+    }
+
+    /// Gives one queue work for several seconds, with a few resources that the
+    /// application releases right after that.
+    fn long_job(&mut self, frame: u64) {
+        let queue = QueueId(self.rng.below(u64::from(self.layout.queues)) as u32);
+        let delay = self.rng.between(4_500, 6_000) * MS;
+        let count = self.live.len().min(3);
+        let used: Vec<Shared> = self.live.drain(..count).collect();
+        for r in &used {
+            let (id, kind) = (r.id, UseKind::View);
+            self.tape.event(500, Input::FirstUse { id, queue, kind });
+        }
+        self.tape.submit(queue, delay);
+        for r in used {
+            self.tape.event(500, Input::Released { id: r.id });
+        }
+        self.busy = Some((queue, frame * FRAME + delay));
     }
 
     /// Releases or covers what the application has no use for any more.
