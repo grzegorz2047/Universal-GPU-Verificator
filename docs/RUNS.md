@@ -1,0 +1,133 @@
+# Comparing two runs of a real program
+
+```bash
+ugv runs compare before.jsonl after.jsonl
+```
+
+This compares what a program wrote down about itself in two runs, for example before and
+after a change. It runs no code, replays nothing and knows no rules. (`ugv compare` is
+something else: it replays **one** recording against two configurations of an allocator.)
+
+It compares at equal **progress**, for example after the same number of bytes loaded, and
+not at equal time: a slower run has loaded less by then, and lower memory would look like
+a gain.
+
+## The file
+
+One JSON object per line. A complete example:
+
+```json
+{"ugv_run":1,"name":"before","axis":"loaded","settings":{"cache":512,"build":"a1"},"figures":{"free":{"kind":"level","unit":"MiB","better":"more"},"loaded":{"kind":"total","unit":"MiB"},"evicted":{"kind":"amount","unit":"MiB","better":"less"}}}
+{"t":0.5,"values":{"free":3000,"loaded":12,"evicted":0}}
+{"t":1.0,"values":{"free":2950,"loaded":60,"evicted":0}}
+{"t":1.5,"values":{"free":2890,"loaded":118}}
+{"t":1.6,"mark":"loading finished"}
+{"t":2.0,"values":{"free":null,"loaded":118,"evicted":7}}
+{"t":2.5,"values":{"free":2904,"loaded":131,"evicted":2}}
+{"t":2.6,"end":"closed by the user"}
+```
+
+`t` is the time in seconds, from any starting point. Only the first line and the samples
+are needed, and in the first line only `"ugv_run":1`.
+
+| In the first line | Meaning |
+|---|---|
+| `name` | what the report calls the run; otherwise the name of the file |
+| `axis` | the total that measures progress, or `time` |
+| `settings` | names and values of what was set for this run |
+| `known_for` | how many seconds may lie between two values, see [Gaps](#gaps) |
+| `figures` | for each name what it is, see below |
+
+| Other lines | Meaning |
+|---|---|
+| `values` | samples: names and numbers. A line can have one or many. `null` means that the value is not known from here to the next one |
+| `mark` | a named moment |
+| `end` | the end of the run, with the reason in free text. Without it, the report says that the log was cut off |
+
+A key that is not in these tables is an error, so that a slip does not pass unnoticed.
+
+### What a figure is
+
+You choose the names; only `time` is taken. For each one:
+
+| | |
+|---|---|
+| `kind` | `level`: how much there is now. `total`: a sum that only grows. `amount`: how much was added since the last sample |
+| `unit` | free text |
+| `better` | `more` or `less`. Without it, the report never says better or worse |
+
+A figure without a `kind` is treated as a level, and the report says so. Nothing is guessed
+from the values. The report shows an amount as the **sum so far**, because a single amount
+depends on how often the program takes a sample. After a `null`, that sum is not known any
+more.
+
+### What is refused, and what is only counted
+
+* **A total that falls**, a time that goes back by more than 5 s, a second first line, and
+  anything after the `end` mean that the program started again or that two logs were mixed.
+  The file is refused with the number of the line. If the program did start again, add the
+  number of the part to the name: `log.jsonl#1`, `log.jsonl#2`.
+* Lines that are up to 5 s late are sorted, and counted.
+* A broken last line is ignored with a warning. Any other broken line is an error.
+
+## How it compares
+
+**The axis** is a total that both files have. Name it in the files or with `--axis`. There is
+no default. With `--axis time` the report begins with a warning.
+
+**Between two samples** the report reads the straight line between them, for the figures and
+for the axis.
+
+### Gaps
+
+A value is never carried on. If two values of a figure are more than `known_for` seconds
+apart, there is a gap between them: nothing is compared there, and the curve is
+interrupted. Without `known_for`, it is three times the usual (median) distance between the
+values of this figure. The report says which it was. Write values at regular times, also if
+nothing has changed.
+
+### When the axis stands still
+
+If the program waits, many samples have the same progress. At this point of the axis, the
+**first** one counts: what the program had when it got there, however long it waited after
+that. The lowest and highest value further on include all of them. The report lists the
+longest pauses of each run, because they are often what matters.
+
+### Where two runs part
+
+The part of the axis that both runs reached is divided into 100 steps, and each figure is
+averaged in every step. Two runs part at the first step from which their difference stays
+larger than the scatter, always on the same side, until the end of that part, for at least
+three steps. If that never happens, the report says "no difference that can be told from the
+scatter", and how large a difference it would have noticed.
+
+**With `--same`**, the scatter is measured between runs:
+
+```bash
+ugv runs compare a1.jsonl b1.jsonl --same a2.jsonl a3.jsonl b2.jsonl b3.jsonl
+```
+
+A further run belongs to the side with the same `settings`. In each step, the report takes
+the standard deviation between runs of the same kind, together with the five steps before
+and after it, and multiplies it by a factor: so large that two runs without a difference
+exceed it in one of a hundred cases (Student's t). With few runs the factor is large, because
+the scatter itself is not well known then:
+
+| Further runs | 2 | 3 | 4 | 6 | 8 |
+|---|---|---|---|---|---|
+| Factor | 14.0 | 8.3 | 6.5 | 5.2 | 4.7 |
+
+**Without `--same`**, the report only knows how much a figure moves from sample to sample
+within one run. Two runs of the same program differ by more than that. So the point where
+they part then only says where to look: one run on each side proves little.
+
+## Exit status
+
+0 if the comparison could be made, whatever it says, and 2 if not. For use in CI:
+
+```bash
+ugv runs compare a1.jsonl b1.jsonl --same a2.jsonl b2.jsonl --fail-if 'free worse by 5%'
+```
+
+This gives 1 if the two part in the worse direction **and** the second run is worse by more
+than 5 % of the first one, on average from the point where they part.
