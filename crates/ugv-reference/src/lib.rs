@@ -70,11 +70,14 @@ pub enum Bug {
     /// frees them without looking again. A resource that came back in between loses
     /// its slot.
     RevivedWhileBeingFreed,
+    /// Whether something outside still holds a resource makes no difference to when
+    /// its slot is freed.
+    PinsIgnored,
 }
 
 impl Bug {
     /// All bugs.
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 11] = [
         Self::LostRevivedCandidate,
         Self::EarlyReturnAfterSignalFailure,
         Self::FencePublishedBeforeSignal,
@@ -85,6 +88,7 @@ impl Bug {
         Self::UploadTrustedTooEarly,
         Self::ClearNotAnnounced,
         Self::RevivedWhileBeingFreed,
+        Self::PinsIgnored,
     ];
 
     /// Those that were added after the judge was finished, by somebody who had not
@@ -108,6 +112,7 @@ impl Bug {
             Self::UploadTrustedTooEarly => "upload-trusted-too-early",
             Self::ClearNotAnnounced => "clear-not-announced",
             Self::RevivedWhileBeingFreed => "revived-while-being-freed",
+            Self::PinsIgnored => "pins-ignored",
         }
     }
 }

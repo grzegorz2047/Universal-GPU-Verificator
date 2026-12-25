@@ -1,9 +1,9 @@
 //! `ugv calibrate`: does the harness find mistakes, and only mistakes?
 
-use crate::report::{LIMITS, Report, VerdictReport, limits, write_json};
+use crate::report::{LIMITS, Report, VerdictReport, limits, mib, write_json};
 use crate::run::parallel;
 use crate::{
-    Checker, Difference, Judged, KnownBug, RuleSettings, Target, judge_recording,
+    Checker, Deviation, Judged, KnownBug, RuleSettings, Target, Tolerance, judge_recording,
     largest_difference,
 };
 use serde::Serialize;
@@ -22,6 +22,8 @@ pub(crate) struct Request<'a> {
     pub bug_seeds: u64,
     pub clean_seeds: u64,
     pub live_seconds: u64,
+    /// How many bytes the replay of the live run may be off. One heap if not given.
+    pub live_allow_bytes: Option<u64>,
     pub rules: RuleSettings,
     pub json: Option<PathBuf>,
 }
@@ -30,7 +32,8 @@ pub(crate) struct Request<'a> {
 /// the seeds.
 const REQUIRED_PERCENT: u64 = 80;
 
-/// A replay may differ this much from the live run it was recorded from.
+/// A replay may differ this much from the live run it was recorded from, or by the
+/// fixed amount in the request, whichever is more.
 const LIVE_TOLERANCE_PERCENT: f64 = 3.0;
 
 /// The name of the workload of rule 5.
@@ -130,8 +133,13 @@ struct Timing {
     total_ms: u64,
     /// Not a time, but it comes from a run in real time.
     live_snapshots: usize,
-    live_heap_difference_percent: f64,
-    live_dead_difference_percent: f64,
+    live_heap_difference: Deviation,
+    live_dead_difference: Deviation,
+    /// The largest figures in the recording, to compare the differences with.
+    live_heap_bytes: u64,
+    live_dead_bytes: u64,
+    live_allowed_percent: f64,
+    live_allowed_bytes: u64,
     live_records_dropped: u64,
 }
 
@@ -498,20 +506,34 @@ fn check_live(
         Err(e) => return Ok((check(FAILED, e.to_string()), direct)),
     };
     let replayed: Vec<Snapshot> = replayed.iter().map(|(_, s)| *s).collect();
-    let d: Difference = largest_difference(&recorded, &replayed);
+    let allowed = Tolerance {
+        percent: LIVE_TOLERANCE_PERCENT,
+        bytes: request
+            .live_allow_bytes
+            .unwrap_or(script.settings().heap_bytes),
+    };
+    let d = largest_difference(&recorded, &replayed, allowed);
     timing.live_snapshots = d.snapshots;
-    timing.live_heap_difference_percent = d.heap_percent;
-    timing.live_dead_difference_percent = d.dead_percent;
+    timing.live_heap_difference = d.heap;
+    timing.live_dead_difference = d.dead;
+    let largest = |f: fn(&Snapshot) -> u64| recorded.iter().map(f).max().unwrap_or(0);
+    timing.live_heap_bytes = largest(|s| s.heap_bytes);
+    timing.live_dead_bytes = largest(|s| s.dead_bytes);
+    timing.live_allowed_percent = allowed.percent;
+    timing.live_allowed_bytes = allowed.bytes;
     if d.snapshots == 0 {
         return Ok((
             check(SKIPPED, "too short for a snapshot".to_owned()),
             direct,
         ));
     }
-    let close = d.heap_percent.max(d.dead_percent) <= LIVE_TOLERANCE_PERCENT;
+    let close = d.heap.exceeded + d.dead.exceeded == 0;
     // No measured numbers here: they are part of `timing`.
-    let detail =
-        format!("heap and dead memory within {LIVE_TOLERANCE_PERCENT} % at every snapshot");
+    let detail = format!(
+        "heap and dead memory within {LIVE_TOLERANCE_PERCENT} % or {} MiB, whichever is \
+         more, at every snapshot",
+        mib(allowed.bytes)
+    );
     let check = if close {
         check(PASSED, detail)
     } else {
@@ -604,13 +626,25 @@ fn text(report: &Report<Calibration, Timing>) -> String {
     if t.live_snapshots > 0 {
         let _ = writeln!(
             text,
-            "\nLive run against its replay, largest difference at {} snapshots: heap {:.2} %, \
-             dead {:.2} % ({} records dropped)",
+            "\nLive run against its replay, {} snapshots, {} records dropped\n\
+             allowed: {} % or {} MiB, whichever is more",
             t.live_snapshots,
-            t.live_heap_difference_percent,
-            t.live_dead_difference_percent,
-            t.live_records_dropped
+            t.live_records_dropped,
+            t.live_allowed_percent,
+            mib(t.live_allowed_bytes)
         );
+        for (name, d, most) in [
+            ("heap", t.live_heap_difference, t.live_heap_bytes),
+            ("dead", t.live_dead_difference, t.live_dead_bytes),
+        ] {
+            let _ = writeln!(
+                text,
+                "  {name}: up to {:.1} MiB, off by at most {:.2} MiB or {:.2} %",
+                mib(most),
+                mib(d.bytes),
+                d.percent
+            );
+        }
     }
     let _ = writeln!(
         text,

@@ -17,5 +17,7 @@ mod target;
 
 pub use args::main_with;
 pub use rules::RuleSettings;
-pub use run::{Checker, Difference, Judged, judge_recording, largest_difference};
+pub use run::{
+    Checker, Deviation, Difference, Judged, Tolerance, judge_recording, largest_difference,
+};
 pub use target::{KnownBug, ReferenceTarget, Target};

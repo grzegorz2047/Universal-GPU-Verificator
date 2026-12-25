@@ -2,7 +2,7 @@
 
 use crate::report::{LIMITS, mib};
 use crate::report::{Report, RunReport, VerdictReport, dropped_warning, limits, notes, write_json};
-use crate::{Checker, RuleSettings, Target, largest_difference};
+use crate::{Checker, RuleSettings, Target, Tolerance, largest_difference};
 use serde::Serialize;
 use std::fmt::Write as _;
 use std::path::PathBuf;
@@ -43,7 +43,9 @@ struct Outcome {
 #[derive(Serialize)]
 struct RecordedDifference {
     snapshots: usize,
+    heap_bytes: u64,
     heap_percent: f64,
+    dead_bytes: u64,
     dead_percent: f64,
 }
 
@@ -100,11 +102,18 @@ pub(crate) fn run(request: &Request<'_>) -> Result<bool, String> {
     let recorded = request.recording.outcomes.snapshots();
     let recorded_difference = judged.summary.as_ref().ok().and_then(|summary| {
         let replayed: Vec<Snapshot> = summary.snapshots.iter().map(|(_, s)| *s).collect();
-        let d = largest_difference(&recorded, &replayed);
+        // Only shown. Another configuration than the recorded one is not a mistake.
+        let any = Tolerance {
+            percent: f64::INFINITY,
+            bytes: u64::MAX,
+        };
+        let d = largest_difference(&recorded, &replayed, any);
         (d.snapshots > 0).then_some(RecordedDifference {
             snapshots: d.snapshots,
-            heap_percent: d.heap_percent,
-            dead_percent: d.dead_percent,
+            heap_bytes: d.heap.bytes,
+            heap_percent: d.heap.percent,
+            dead_bytes: d.dead.bytes,
+            dead_percent: d.dead.percent,
         })
     });
     let broken = judged.verdict.rules.iter();
@@ -186,8 +195,13 @@ fn text(report: &Report<Outcome, Timing>) -> String {
     if let Some(d) = &r.recorded_difference {
         let _ = writeln!(
             text,
-            "\nLargest difference from the {} recorded snapshots: heap {:.2} %, dead {:.2} %",
-            d.snapshots, d.heap_percent, d.dead_percent
+            "\nLargest difference from the {} recorded snapshots: heap {:.1} MiB ({:.2} %), \
+             dead {:.1} MiB ({:.2} %)",
+            d.snapshots,
+            mib(d.heap_bytes),
+            d.heap_percent,
+            mib(d.dead_bytes),
+            d.dead_percent
         );
     }
     let _ = writeln!(

@@ -7,8 +7,8 @@
 
 use crate::replay::{delays, refusals};
 use crate::{
-    BackendError, BackendOp, Call, Clock, Event, Factory, FakeBackend, FaultPlan, Harness, Journal,
-    Nanos, Observed, Observer, Subject, SyncPoints,
+    BackendError, BackendOp, Call, Clock, Event, Factory, FakeBackend, FaultPlan, Harness,
+    InputLog, Journal, Nanos, Observed, Observer, Subject, SyncPoints,
 };
 use std::collections::{BTreeMap, VecDeque};
 use std::io::Write;
@@ -90,6 +90,14 @@ struct Submissions {
 }
 
 impl<W: Write + Send + 'static> Tap<W> {
+    /// Records what the application does, or that a maintenance step begins.
+    fn record(&self, now: Nanos, input: &Input) {
+        self.recorder.input(now, input);
+        if let Input::Submitted { queue, submission } = *input {
+            self.submissions(queue).current = Some((submission, now));
+        }
+    }
+
     fn submissions(&self, queue: QueueId) -> MutexGuard<'_, Submissions> {
         let queue = &self.queues[queue.0 as usize];
         queue.lock().unwrap_or_else(PoisonError::into_inner)
@@ -233,6 +241,10 @@ pub fn run_and_record<W: Write + Send + 'static>(
         backend: backend.clone(),
         outcomes: journal.clone(),
         points: SyncPoints::none(),
+        inputs: InputLog::new({
+            let (tap, clock) = (tap.clone(), clock.clone());
+            Arc::new(move |input| tap.record(clock.now(), input))
+        }),
     });
     let threads = split(script, queues);
     let live = Live {
@@ -303,18 +315,17 @@ impl<W: Write + Send + 'static> Live<'_, W> {
     }
 
     fn input(&self, input: &Input) {
-        let now = self.clock.now();
-        self.tap.recorder.input(now, input);
         if let Input::ResourceCreated { desc, .. } = input {
             self.streamed_bytes.fetch_add(desc.bytes, Ordering::SeqCst);
         }
-        let Input::Submitted { queue, submission } = *input else {
-            return self.subject.input(input);
-        };
-        if let Some(&delay) = self.delays.get(&(queue, submission)) {
+        if let Input::Submitted { queue, submission } = *input
+            && let Some(&delay) = self.delays.get(&(queue, submission))
+        {
             self.backend.set_latency(queue, delay);
         }
-        self.tap.submissions(queue).current = Some((submission, now));
+        if !self.subject.records_inputs() {
+            self.tap.record(self.clock.now(), input);
+        }
         self.subject.input(input);
     }
 
@@ -323,8 +334,9 @@ impl<W: Write + Send + 'static> Live<'_, W> {
         let mut snapshots = 1;
         while !self.stop.load(Ordering::SeqCst) {
             self.clock.sleep_until(step * config.step_ns);
-            let begin = self.clock.now();
-            self.tap.recorder.input(begin, &Input::Maintenance);
+            if !self.subject.records_inputs() {
+                self.tap.record(self.clock.now(), &Input::Maintenance);
+            }
             self.subject.maintain();
             let now = self.clock.now();
             if now >= snapshots * config.snapshot_ns {

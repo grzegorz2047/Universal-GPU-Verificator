@@ -105,6 +105,10 @@ enum Command {
         /// Length of the run in real time, 0 to skip it.
         #[arg(long, default_value_t = 12)]
         live_seconds: u64,
+        /// How far the replay of that run may be off in MiB, if that is more than
+        /// 3 % [default: one heap].
+        #[arg(long)]
+        live_allow_mib: Option<u64>,
         /// Settings file for the rules.
         #[arg(long)]
         rules: Option<PathBuf>,
@@ -290,6 +294,7 @@ fn run(target: &dyn Target, command: Command) -> Result<bool, String> {
             bug_seeds,
             clean_seeds,
             live_seconds,
+            live_allow_mib,
             rules: file,
             json,
         } => calibrate::run(&calibrate::Request {
@@ -297,6 +302,7 @@ fn run(target: &dyn Target, command: Command) -> Result<bool, String> {
             bug_seeds,
             clean_seeds,
             live_seconds,
+            live_allow_bytes: live_allow_mib.map(|mib| mib.saturating_mul(1 << 20)),
             rules: rules(file)?,
             json,
         }),

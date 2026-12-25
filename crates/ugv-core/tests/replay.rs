@@ -436,3 +436,60 @@ fn a_recording_can_be_shown_as_it_is() {
         }
     );
 }
+
+/// Code that records its inputs under its own lock: the recording has each input
+/// once, in the order in which the threads got the lock.
+#[test]
+fn code_can_record_its_inputs_itself() {
+    struct Own {
+        inputs: InputLog,
+        handled: Arc<Mutex<Vec<Input>>>,
+    }
+    impl Own {
+        fn handle(&self, input: &Input) {
+            let mut handled = self.handled.lock().unwrap();
+            self.inputs.record(input);
+            handled.push(*input);
+        }
+    }
+    impl Subject for Own {
+        fn input(&self, input: &Input) {
+            self.handle(input);
+        }
+        fn maintain(&self) {
+            self.handle(&Input::Maintenance);
+        }
+        fn records_inputs(&self) -> bool {
+            true
+        }
+        fn memory(&self) -> MemoryReport {
+            MemoryReport::default()
+        }
+        fn finish(&self) {}
+    }
+    let script = synth::Scenario::Sharing.quick(1);
+    let script = InputTrace::new(
+        script.settings().clone(),
+        script.records().iter().take(1500).copied().collect(),
+        0,
+    );
+    let recorder = Recorder::new(Vec::new(), &settings(&script), DEFAULT_MEMORY_BYTES);
+    let recorder = Arc::new(recorder.unwrap());
+    let handled = Arc::new(Mutex::new(Vec::new()));
+    let make = |h: Harness| -> Box<dyn Subject> {
+        Box::new(Own {
+            inputs: h.inputs,
+            handled: handled.clone(),
+        })
+    };
+    run_and_record(&script, LiveConfig::default(), &make, &recorder);
+    let file = recorder.finish().unwrap().unwrap();
+    let recording = Recording::read(&file[..]).unwrap();
+    let recorded = recording.inputs.records().iter().map(|r| r.what);
+    let recorded: Vec<Input> = recorded
+        .filter(|i| !matches!(i, Input::FenceCompleted { .. }))
+        .collect();
+    let handled = handled.lock().unwrap();
+    assert!(handled.len() > 1000 && handled.contains(&Input::Maintenance));
+    assert_eq!(recorded, *handled);
+}

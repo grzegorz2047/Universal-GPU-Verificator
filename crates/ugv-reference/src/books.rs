@@ -251,12 +251,13 @@ impl Books {
     /// Changes a resource and finds out whether that ends or revives it.
     fn change(&mut self, id: ResourceId, change: impl FnOnce(&mut Resource)) {
         let keep_candidate = self.has(Bug::LostRevivedCandidate);
+        let ignore_pins = self.has(Bug::PinsIgnored);
         let Some(r) = self.resources.get_mut(&id) else {
             return;
         };
         change(r);
         let was_dead = r.dead;
-        r.dead = (r.covered || r.released) && r.pins == 0;
+        r.dead = (r.covered || r.released) && (r.pins == 0 || ignore_pins);
         let dead = r.dead;
         let Some(slot) = &r.slot else {
             if dead && r.released {

@@ -1,6 +1,6 @@
 use crate::{
-    Event, Factory, FakeBackend, FaultPlan, Harness, Journal, MemoryRefusal, Nanos, Observed,
-    Observer, OutcomeSink, Stage, Subject, Switch, SyncHook, SyncPoints, VirtualClock,
+    Event, Factory, FakeBackend, FaultPlan, Harness, InputLog, Journal, MemoryRefusal, Nanos,
+    Observed, Observer, OutcomeSink, Stage, Subject, Switch, SyncHook, SyncPoints, VirtualClock,
 };
 use std::any::Any;
 use std::collections::BTreeMap;
@@ -243,6 +243,7 @@ pub fn replay(
             backend: backend.clone(),
             outcomes: journal.clone(),
             points,
+            inputs: InputLog::none(),
         }));
         let _ = switcher.subject.set(Arc::downgrade(&subject));
         let mut driver = Driver {

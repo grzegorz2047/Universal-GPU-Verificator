@@ -5,12 +5,13 @@ use crate::rule::{NAME, RecycleEmpty};
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use ugv_cli::{RuleSettings, Target};
-use ugv_core::{AccessKind, Factory, Harness, MemoryReport, OutcomeSink, Subject};
+use ugv_core::{AccessKind, Factory, Harness, InputLog, MemoryReport, OutcomeSink, Subject};
 use ugv_judge::CustomRule;
 use ugv_trace::{Input, Memory, Outcome, ResourceDesc, ResourceId, UseKind};
 
 struct Adapter {
     outcomes: Arc<dyn OutcomeSink>,
+    inputs: InputLog,
     state: Mutex<State>,
 }
 
@@ -56,6 +57,7 @@ impl State {
 impl Subject for Adapter {
     fn input(&self, input: &Input) {
         let mut state = self.lock();
+        self.inputs.record(input);
         match *input {
             // There is no code for these.
             Input::ResourceCreated { desc, .. } if desc.memory == Memory::PageMapped => {}
@@ -90,8 +92,18 @@ impl Subject for Adapter {
     }
 
     fn maintain(&self) {
-        let examined = self.lock().regions.maintain();
+        let mut state = self.lock();
+        self.inputs.record(&Input::Maintenance);
+        let examined = state.regions.maintain();
+        drop(state);
         self.outcomes.report(Outcome::StepDone { examined });
+    }
+
+    /// Resources lie next to each other in the order in which they come, and the
+    /// neighbours decide when a region is recycled. So the recording needs the order
+    /// in which threads got the lock.
+    fn records_inputs(&self) -> bool {
+        true
     }
 
     fn memory(&self) -> MemoryReport {
@@ -144,6 +156,7 @@ impl Target for RegionTarget {
             );
             Box::new(Adapter {
                 outcomes: h.outcomes,
+                inputs: h.inputs,
                 state: Mutex::new(State {
                     regions,
                     known: BTreeMap::new(),
