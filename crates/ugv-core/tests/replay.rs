@@ -664,7 +664,12 @@ fn a_wrong_use_of_the_input_log_is_an_error() {
 /// the same fences all the time, unless it waits for one, because in a replay it does.
 #[test]
 fn a_live_step_sees_one_state_of_the_gpu() {
-    struct Slow(Arc<dyn Backend>, Mutex<u64>, Arc<Mutex<[u64; 3]>>);
+    struct Slow(
+        Arc<dyn Backend>,
+        Mutex<u64>,
+        Arc<Mutex<[u64; 3]>>,
+        Arc<dyn Clock>,
+    );
     impl Subject for Slow {
         fn input(&self, input: &Input) {
             if let Input::Submitted { .. } = input {
@@ -681,7 +686,7 @@ fn a_live_step_sees_one_state_of_the_gpu() {
         fn maintain(&self) {
             let look = || self.0.completed(QueueId(0)).unwrap();
             let first = look();
-            std::thread::sleep(std::time::Duration::from_millis(4));
+            self.3.sleep_until(self.3.now() + 4 * MS);
             let second = look();
             let next = *self.1.lock().unwrap();
             self.0.wait(QueueId(0), next).unwrap();
@@ -715,7 +720,7 @@ fn a_live_step_sees_one_state_of_the_gpu() {
     let recorder = Arc::new(recorder.unwrap());
     let count = Arc::new(Mutex::new([0; 3]));
     let make = |h: Harness| -> Box<dyn Subject> {
-        Box::new(Slow(h.backend, Mutex::new(0), count.clone()))
+        Box::new(Slow(h.backend, Mutex::new(0), count.clone(), h.clock))
     };
     run_and_record(&script, LiveConfig::default(), &make, &recorder).unwrap();
     let [steps, changed, too_early] = *count.lock().unwrap();
