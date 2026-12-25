@@ -1,0 +1,14 @@
+{"ugv":1,"contains":["allocations","submissions","fences","uses","lifetimes","resources"]}
+{"t":0,"type":"resource-created","id":1,"desc":{"bytes":65536}}
+{"t":0,"type":"slot-allocated","resource":1,"heap":0,"offset":0,"bytes":65536}
+{"t":0,"type":"released","id":1}
+{"t":0,"type":"resource-created","id":1,"desc":{"bytes":65536}}
+{"t":0,"type":"slot-allocated","resource":1,"heap":0,"offset":65536,"bytes":65536}
+{"t":0,"type":"slot-allocated","resource":1,"heap":0,"offset":131072,"bytes":65536}
+{"t":0,"type":"released","id":1}
+{"t":0,"type":"resource-ended","resource":1}
+{"t":0,"type":"resource-ended","resource":1}
+{"t":1000,"type":"slot-freed","resource":1,"heap":0,"offset":131072,"bytes":65536}
+{"t":2000,"type":"slot-freed","resource":1,"heap":0,"offset":0,"bytes":65536}
+{"t":9000000000,"type":"maintenance"}
+{"type":"end","records":12,"dropped":0}

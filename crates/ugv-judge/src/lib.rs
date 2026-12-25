@@ -104,17 +104,26 @@
 //!   it was perhaps meant for can mean every slot of the resource.
 //! * Work can have the number of earlier work that still runs. If the completions tell by
 //!   their `delay_ns` which work they are about, everything is certain.
-//! * If several lists have the same submission number and a completion each, the first one
+//! * If several lists have the same submission number and several completions, the first one
 //!   can also be the end of all of them. So memory of a later list that is reused between
 //!   the completions is an open case. Rule 3 counts from the completion of the list. If there
 //!   is not one for each, dead memory that is due after one that perhaps means the list is an
 //!   open case, too.
+//! * A single completion for several lists is the end of all for rule 1. Dead memory of the
+//!   later lists is an open case until work with another number is finished on the same
+//!   queue, as the recording can have ended before their own completion.
+//! * If `delay_ns` makes no sense, as when more completions are told to a submission than it
+//!   has lists, all lists with this number since the last work with another number count as
+//!   submitted together.
+//! * A `ResourceEnded` that can mean another resource, see below. If the resource is pinned
+//!   after such a report and then loses its memory, that is an open case of rule 1.
 //!
 //! A replay has open cases only for a `ResourceEnded` that comes when a new resource has
 //! the same id: as long as both have a slot that is not dead, either can be meant.
 //! Until there is a report for each slot, rule 3 blames nobody for them, and the dead memory
-//! is not compared with the figures. If one of them loses its last slot, that explains one
-//! of the reports.
+//! is not compared with the figures. Each report means the newest slot of either resource
+//! that no earlier report can mean. If one of the slots that a report can mean is freed,
+//! that explains one of the reports.
 //!
 //! ## Pinned resources
 //!
@@ -221,10 +230,11 @@
 //!
 //! * Rule 2, and zeroing and writes that do not wait for a read in rule 1: the
 //!   recording does not say what waits for what.
-//! * Which work a completion finishes, if a number is used again while earlier work with it
-//!   still runs and no `delay_ns` tells it. If there are fewer completions than lists, and
-//!   never two without a submission in between, each counts for everything so far. A
-//!   completion that is recorded twice then counts for the next list.
+//! * A completion that is recorded twice, while other work with the same number runs. It
+//!   counts for the next list.
+//! * A `delay_ns` that does not run up to the record. A GPU time that is learned later can
+//!   point exactly to later work with the same number. If nothing contradicts that, such as
+//!   the other completions, it is believed.
 //! * Memory that is given away while it is still being zeroed. Nothing tells when such a
 //!   copy ends, or whether the new resource waits for it. Rule 3 does count the copy: a
 //!   slot may stay until something is finished that was submitted on the same queue after
@@ -232,12 +242,15 @@
 //! * Heaps destroyed after the submission but before the fence, because freeing may come
 //!   before the fence.
 //! * Memory that is given away after the first of several completions with the same
-//!   `submission`, if the recording ends or is cut off before the second one. A single
-//!   completion counts as the end of everything that was submitted with this number until
-//!   then.
+//!   `submission`, if the recording ends or is cut off before the second one. For rule 1, a
+//!   single completion counts as the end of everything that was submitted with this number
+//!   until then.
 //! * Dead memory that stays until its own of as many completions as lists with the same
 //!   `submission`, although the first one meant all lists.
-//! * A `slot-used` that names the wrong slot, if the resource has that one, too.
+//! * A `slot-used` that names the wrong slot, if the resource has that one, too. The same
+//!   goes for a wrong list or queue in which the resource is used as well.
+//! * Which of several `slot-used` is wrong if one of them is. If two for the same resource
+//!   are wrong in a row, a right one can be taken for the wrong uses.
 //! * The memory figures of snapshots. They are compared in a replay only.
 //! * If the recording does not say what a submission uses, everything allocated at
 //!   that time counts as used. Code that reuses memory at once because it knows

@@ -20,7 +20,7 @@ impl Notes {
         };
         let of_slot = &self.slots[index(slot)];
         if of_slot.resource != resource {
-            let owner = of_slot.resource;
+            let (owner, creation) = (of_slot.resource, of_slot.creation);
             self.name_ignored(at, list, resource, place, Misnamed::SlotOf(owner));
             // Perhaps only the resource is wrong.
             for i in self
@@ -30,8 +30,10 @@ impl Notes {
                 .into_iter()
                 .flatten()
             {
-                self.perhaps_misnamed(i);
+                self.perhaps_misnamed(i, at);
             }
+            let for_new = self.has_new(list, owner);
+            self.perhaps_changed(at, list, owner, creation, for_new);
             return;
         }
         let (creation, since) = (of_slot.creation, of_slot.since);
@@ -44,7 +46,7 @@ impl Notes {
         unnamed.retain(|i| {
             let open = &uses[*i];
             // Work that was submitted and is not the current list must fit otherwise.
-            let had = (current.is_none() || open.waiting) && since < open.end;
+            let had = since < open.end;
             let mine = open.creation == creation
                 && Some(open.batch) == newest
                 && (newest == current || had || open.slots.contains(&slot));
@@ -53,16 +55,16 @@ impl Notes {
             }
             !mine
         });
-        let mut fits = !meant.is_empty();
+        let mut fits = false;
         if meant.is_empty() || newest != current {
             // The program has changed the recorded work.
             let (changed, perhaps) = self.named_last(list, resource, creation);
-            fits |= !changed.is_empty() || !perhaps.is_empty();
+            fits = !changed.is_empty() || !perhaps.is_empty();
             for i in perhaps {
                 self.name_is_unknown(i, at);
                 self.can_mean(i, slot);
             }
-            if !meant.is_empty() && !changed.is_empty() {
+            if !meant.is_empty() && fits {
                 // Or it is about the work before that.
                 for i in meant.into_iter().chain(changed) {
                     self.name_is_unknown(i, at);
@@ -74,14 +76,46 @@ impl Notes {
             }
             meant.extend(changed);
         }
-        if !fits {
+        if meant.is_empty() && !fits {
             self.name_ignored(at, list, resource, place, Misnamed::NoUse);
             for i in self.unnamed_of.remove(&resource).unwrap_or_default() {
                 if self.uses[i].named.is_empty() {
-                    self.perhaps_misnamed(i);
+                    self.perhaps_misnamed(i, at);
                 }
             }
+            // Perhaps the work of another list was changed. After that, it takes another
+            // name to be certain about it again.
+            let mut named = self.named_in.remove(&(resource, creation));
+            let same = named.as_mut().and_then(|named| named.remove(&slot));
+            for (other, lists) in named.into_iter().flatten() {
+                for list in lists {
+                    let last = self.last_named.get(&(list, resource, creation));
+                    if last.is_some_and(|(_, named)| *named == Some(other)) {
+                        let for_new = self.has_new(list, resource);
+                        self.perhaps_changed(at, list, resource, creation, for_new);
+                    }
+                }
+            }
+            if let Some(same) = same {
+                let named = BTreeMap::from([(slot, same)]);
+                self.named_in.insert((resource, creation), named);
+            }
             return;
+        }
+        if newest == current && meant.iter().any(|i| self.uses[*i].misnamed.is_some()) {
+            // Perhaps they had a name that got lost. Then this one is for a change, which
+            // can concern the others, too.
+            let (changed, perhaps) = self.named_last(list, resource, creation);
+            for i in changed.into_iter().chain(perhaps) {
+                self.uses[i].lost = true;
+                self.name_is_unknown(i, at);
+                self.can_mean(i, slot);
+            }
+        }
+        for i in self.lost_before_others(&meant) {
+            meant.retain(|other| *other != i);
+            self.name_is_unknown(i, self.uses[i].begin);
+            self.can_mean(i, slot);
         }
         for i in meant {
             if self.comes_too_late(i, slot) {
@@ -92,7 +126,54 @@ impl Notes {
         }
         self.last_named
             .insert((list, resource, creation), (at, Some(slot)));
+        let named_in = self.named_in.entry((resource, creation)).or_default();
+        named_in.entry(slot).or_default().insert(list);
         self.misnamed.remove(&(list, resource));
+    }
+
+    /// Those of the `meant` uses that perhaps had a name of their own, which got lost before
+    /// the last of them was recorded. The next name is for the later ones.
+    fn lost_before_others(&mut self, meant: &[usize]) -> Vec<usize> {
+        let newest = meant.iter().map(|i| self.uses[*i].begin).max();
+        let mut lost = Vec::new();
+        for &i in meant {
+            let open = &mut self.uses[i];
+            if open.misnamed.is_some_and(|at| Some(at) < newest) && open.named.is_empty() {
+                open.lost = true;
+                lost.push(i);
+            }
+        }
+        lost
+    }
+
+    /// A name that says nothing was perhaps for recorded work that was changed. If the list
+    /// has uses without a name, it is `for_new` ones. But if those were changed after a name
+    /// that got lost, it can be for the others, too.
+    fn perhaps_changed(
+        &mut self,
+        at: usize,
+        list: List,
+        resource: ResourceId,
+        creation: u64,
+        for_new: bool,
+    ) {
+        let (changed, perhaps) = self.named_last(list, resource, creation);
+        for &i in perhaps.iter().chain(changed.iter().filter(|_| for_new)) {
+            self.uses[i].lost = true;
+        }
+        for i in changed.into_iter().chain(perhaps) {
+            self.name_is_unknown(i, at);
+        }
+        self.last_named
+            .insert((list, resource, creation), (at, None));
+    }
+
+    /// Whether a list has uses of a resource without a name.
+    fn has_new(&self, list: List, resource: ResourceId) -> bool {
+        let current = self.lists.get(&list);
+        let unnamed = self.unnamed.get(&(list, resource)).into_iter().flatten();
+        let mut batches = unnamed.map(|i| self.uses[*i].batch);
+        batches.any(|batch| Some(&batch) == current)
     }
 
     /// The uses in the current list that have the last name for the resource. Those that
@@ -188,19 +269,12 @@ impl Notes {
             let older = meant.drain(..first);
             let unnamed = self.unnamed.entry((list, resource)).or_default();
             unnamed.extend(older);
-            if newest.is_none() || newest != current {
-                let (changed, perhaps) = self.named_last(list, resource, creation);
-                for &i in &perhaps {
-                    self.uses[i].lost = true;
-                }
-                meant.extend(changed);
-                meant.extend(perhaps);
-            }
+            let for_new = newest.is_some() && newest == current;
+            self.perhaps_changed(at, list, resource, creation, for_new);
+            self.lost_before_others(&meant);
             for i in meant {
                 self.name_is_unknown(i, at);
             }
-            let last = (at, None);
-            self.last_named.insert((list, resource, creation), last);
         }
     }
 
@@ -216,9 +290,9 @@ impl Notes {
     }
 
     /// The same, but if there is a name later, it counts from the beginning.
-    pub(super) fn perhaps_misnamed(&mut self, i: usize) {
+    pub(super) fn perhaps_misnamed(&mut self, i: usize, at: usize) {
         self.any_slot(i);
-        self.uses[i].misnamed = true;
+        self.uses[i].misnamed.get_or_insert(at);
     }
 
     fn can_mean(&mut self, i: usize, slot: PlacementId) {

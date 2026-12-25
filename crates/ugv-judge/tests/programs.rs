@@ -62,6 +62,7 @@ struct Slot {
 
 struct Resource {
     owner: Owner,
+    /// The one that new work uses. After a move, there can be older ones.
     slot: Option<SlotId>,
     covered: bool,
 }
@@ -83,6 +84,19 @@ struct Running {
     slots: BTreeSet<SlotId>,
 }
 
+/// What it writes as `delay_ns`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Delay {
+    /// The time up to the record, with a small error.
+    Measured,
+    /// Nothing that makes sense.
+    None,
+    /// In steps of 10 ms.
+    Rounded,
+    /// What the GPU took. The program learns of the end up to a frame later.
+    OfGpu,
+}
+
 struct Program {
     seed: u64,
     rng: Rng,
@@ -97,11 +111,19 @@ struct Program {
     pause: u64,
     /// The numbers of submissions begin again after this many.
     numbers: u64,
-    /// It records how long the work took.
-    measures: bool,
+    delay: Delay,
+    /// It takes the memory of resources that recorded work uses, and gives them other memory
+    /// before the submission, or leaves the use out. So it names the slots only then.
+    evicts: bool,
+    /// It often names a slot a while after the use.
+    names_late: bool,
+    /// It often says later that a resource ended, when another one can have its id.
+    tardy: bool,
+    /// Slots whose end is still to be told.
+    untold: Vec<SlotId>,
     /// It records a completion for each list, also if several have the same number.
     one_for_each: bool,
-    /// Sometimes the slot that it names is wrong: of another resource, or of none. This
+    /// Sometimes a `slot-used` is wrong: the slot, the resource, the list or the queue. This
     /// often it was.
     slips: bool,
     slipped: u64,
@@ -117,6 +139,8 @@ struct Program {
     next_list: [u64; QUEUES],
     submissions: [u64; QUEUES],
     running: VecDeque<Running>,
+    /// Which list of which queue ever used which id.
+    touched: BTreeSet<(usize, u64, u64)>,
     /// Names that are recorded later.
     unnamed: Vec<(usize, u64, Owner, SlotId)>,
     /// Slots whose memory somebody else got too early.
@@ -125,6 +149,9 @@ struct Program {
     mistakes: Vec<Mistake>,
     /// Dead slots that nothing used for too long.
     overdue: Vec<Mistake>,
+    /// For each queue: the last completion was the only one for several lists. While nothing
+    /// later is finished, it can mean only the first one.
+    unclear_last: [bool; QUEUES],
     /// It said that a resource ended while there was memory of an older one with its id.
     unclear_end: bool,
     /// Work was recorded for a resource without saying which memory it will use.
@@ -141,14 +168,24 @@ impl Program {
         let slips = tells == Tells::Everything && rng.percent(33);
         let pause = if rng.percent(50) { 20 } else { 200 } * 1_000_000;
         let numbers = [u64::MAX, u64::MAX, 3, 1][rng.below(4) as usize];
-        let measures = rng.percent(75);
+        let delays = [Delay::Rounded, Delay::OfGpu, Delay::None, Delay::None];
+        let delay = delays.get(rng.below(10) as usize).copied();
+        let delay = delay.unwrap_or(Delay::Measured);
+        let evicts = rng.percent(20);
+        let names_late = rng.percent(50);
+        let tardy = rng.percent(33);
         let mut program = Self {
             seed,
             rng,
             forgetful: careless,
             pause,
             numbers,
-            measures,
+            delay,
+            evicts,
+            names_late,
+            tardy,
+            untold: Vec::new(),
+            touched: BTreeSet::new(),
             late,
             one_for_each,
             slips,
@@ -170,6 +207,7 @@ impl Program {
             wrong: BTreeSet::new(),
             mistakes: Vec::new(),
             overdue: Vec::new(),
+            unclear_last: [false; QUEUES],
             unclear_end: false,
             waited: false,
             left_out: false,
@@ -262,6 +300,9 @@ impl Program {
             11 => self.move_one(),
             12 => self.give_up(),
             _ => self.complete(),
+        }
+        if !self.untold.is_empty() && self.one_in(4) {
+            self.tell_end();
         }
         self.maintain();
     }
@@ -358,6 +399,7 @@ impl Program {
             self.mistakes.push((place, in_use));
         }
         let new = self.slots.len();
+        self.forget_untold(owner);
         self.slots.push(Slot {
             owner,
             place,
@@ -384,7 +426,28 @@ impl Program {
     }
 
     fn free(&mut self, id: SlotId) {
+        if self.evicts && !self.late && self.tells == Tells::Everything {
+            // Too early for these lists. Later, nobody could name it any more.
+            let owner = self.slots[id].owner;
+            for q in 0..QUEUES {
+                for i in 0..self.lists[q].len() {
+                    let list = &mut self.lists[q][i];
+                    if list.submitted || !list.uses.contains(&(owner, Some(id))) {
+                        continue;
+                    }
+                    // The name is for all uses that have none so far.
+                    for (_, slot) in list.uses.iter_mut().filter(|(o, _)| *o == owner) {
+                        if slot.is_none_or(|slot| !self.slots[slot].freed) {
+                            *slot = Some(id);
+                        }
+                    }
+                    let number = list.number;
+                    self.name(q, number, owner, id);
+                }
+            }
+        }
         self.name_all(|name| name.3 == id);
+        self.untold.retain(|other| *other != id);
         let slot = &mut self.slots[id];
         slot.freed = true;
         let (owner, place) = (slot.owner, slot.place);
@@ -424,7 +487,7 @@ impl Program {
     fn name(&mut self, queue: usize, list: u64, owner: Owner, slot: SlotId) {
         if self.tells == Tells::Everything {
             self.unnamed.push((queue, list, owner, slot));
-            if !self.one_in(4) {
+            if !(self.names_late && self.one_in(2)) {
                 self.name_all(|_| true);
             }
         }
@@ -438,26 +501,36 @@ impl Program {
             }
             let (queue, list, owner, slot) = name;
             let place = self.slots[slot].place;
-            let (mut heap, mut offset) = (HeapId(place.0), place.1 * UNIT);
+            let mut place = (place.0, place.1 * UNIT);
+            let (mut queue, mut list, mut id) = (queue, list, owner.0);
             if self.slips && self.one_in(6) {
                 self.slipped += 1;
-                let other = |s: &&Slot| s.owner.0 != owner.0 && !s.freed;
-                let other = self.slots.iter().find(other).map(|s| s.place);
-                if let Some(place) = other.filter(|_| self.one_in(2)) {
-                    // Of another resource.
-                    (heap, offset) = (HeapId(place.0), place.1 * UNIT);
-                } else if self.one_in(2) {
-                    heap.0 += 100;
-                } else {
-                    offset += 256;
+                match self.below(6) {
+                    0 => place.0 += 100,
+                    1 => place.1 += 256,
+                    2 => id = 1 + (id + self.below(4)) % 5,
+                    // A list that has never used the resource, if there is one.
+                    3 => list = 1 + (list + self.below(3)) % 4,
+                    4 => queue = (queue + 1) % QUEUES,
+                    _ => {
+                        let other = |s: &&Slot| s.owner.0 != id && !s.freed;
+                        let other = self.slots.iter().find(other).map(|s| s.place);
+                        place = other.map_or((100, 0), |place| (place.0, place.1 * UNIT));
+                    }
+                }
+                if id == owner.0 && self.touched.contains(&(queue, list, id)) {
+                    let same = self.slots[slot].place;
+                    if place == (same.0, same.1 * UNIT) {
+                        list += 1_000;
+                    }
                 }
             }
             self.outcome(Outcome::SlotUsed {
-                resource: ResourceId(owner.0),
+                resource: ResourceId(id),
                 queue: QueueId(queue as u32),
                 list: self.list_id(list),
-                heap,
-                offset,
+                heap: HeapId(place.0),
+                offset: place.1,
             });
         }
     }
@@ -504,6 +577,7 @@ impl Program {
         let i = self.some_list(q);
         let number = self.lists[q][i].number;
         let owner = self.resources[&id].owner;
+        self.touched.insert((q, number, id));
         self.name_all(|name| (name.0, name.1, name.2) == (q, number, owner));
         let (queue, list) = (QueueId(q as u32), self.list_id(number));
         let overwritten = self.one_in(4);
@@ -527,7 +601,17 @@ impl Program {
             self.waited = true;
             return;
         }
-        let had = self.resources[&id].slot;
+        let mut had = self.resources[&id].slot;
+        let dead = had.is_some_and(|slot| self.slots[slot].dead.is_some());
+        if dead && self.one_in(3) {
+            // It goes back to the memory that it had before a move, and does not say so.
+            let older = |s: &Slot| s.owner == owner && !s.freed && s.dead.is_none();
+            let older = (0..self.slots.len()).rev().find(|i| older(&self.slots[*i]));
+            had = older.filter(|i| !self.untold.contains(i)).or(had);
+            if let Some(resource) = self.resources.get_mut(&id) {
+                resource.slot = had;
+            }
+        }
         let new = had.is_none() || overwritten && self.one_in(2);
         if new {
             if had.is_none() && self.one_in(4) {
@@ -545,6 +629,7 @@ impl Program {
             return;
         };
         self.slots[slot].overdue = false;
+        self.forget_untold(owner);
         if self.slots[slot].dead.take().is_some() {
             self.outcome(Outcome::ResourceRevived { resource });
         }
@@ -554,7 +639,9 @@ impl Program {
         for (_, wanted) in list.uses.iter_mut().filter(|(other, _)| *other == owner) {
             wanted.get_or_insert(slot);
         }
-        self.name(q, number, owner, slot);
+        if !self.evicts {
+            self.name(q, number, owner, slot);
+        }
     }
 
     fn submit(&mut self) {
@@ -584,6 +671,10 @@ impl Program {
         self.submissions[q] += u64::from(new_number);
         let submission = self.submissions[q];
         let number = self.lists[q][i].number;
+        let first = !self.lists[q][i].submitted;
+        if first && self.evicts && !self.late {
+            self.look_for_memory(q, i);
+        }
         self.input(Input::Submitted {
             queue: QueueId(q as u32),
             submission: self.number(submission),
@@ -624,6 +715,37 @@ impl Program {
                 running.slots.insert(slot);
             }
             self.slots[slot].used = self.now;
+        }
+    }
+
+    /// Before the submission, gives memory to uses that have lost theirs, or leaves them out.
+    /// Then it is clear which slots the list uses.
+    fn look_for_memory(&mut self, q: usize, i: usize) {
+        let number = self.lists[q][i].number;
+        let recorded = std::mem::take(&mut self.lists[q][i].uses);
+        let mut found: BTreeMap<Owner, Option<SlotId>> = BTreeMap::new();
+        for (owner, slot) in recorded {
+            if slot.is_some_and(|slot| self.slots[slot].freed) {
+                self.lists[q][i].uses.push((owner, slot));
+                continue;
+            }
+            let last = found.entry(owner).or_default();
+            *last = slot.or(*last);
+        }
+        for (owner, mut slot) in found {
+            let current = self.resources.get(&owner.0);
+            if slot.is_none() && current.is_some_and(|r| r.owner == owner) {
+                slot = current.and_then(|r| r.slot);
+                if slot.is_none() && self.allocate(owner.0) {
+                    slot = self.resources[&owner.0].slot;
+                }
+            }
+            if let Some(slot) = slot {
+                self.lists[q][i].uses.push((owner, Some(slot)));
+                self.name(q, number, owner, slot);
+            } else {
+                self.left_out = true;
+            }
         }
     }
 
@@ -675,7 +797,7 @@ impl Program {
                         changed = true;
                     }
                 }
-                if changed {
+                if changed && !self.evicts {
                     let number = self.lists[q][i].number;
                     self.name_all(|name| (name.0, name.1, name.2) == (q, number, owner));
                     self.name(q, number, owner, new);
@@ -690,7 +812,7 @@ impl Program {
         let Some(id) = self.some_resource() else {
             return;
         };
-        let Resource { owner, slot, .. } = self.resources[&id];
+        let owner = self.resources[&id].owner;
         // Work that still looks for memory needs the resource.
         let mut open = self.lists.iter().flatten().flat_map(|list| &list.uses);
         let wanted = open.any(|used| *used == (owner, None));
@@ -705,21 +827,45 @@ impl Program {
                 resource.covered = true;
             }
         }
-        if let Some(slot) = slot
-            && self.slots[slot].dead.is_none()
-        {
-            let older = |s: &Slot| s.owner.0 == id && s.owner != owner && !s.freed;
-            self.unclear_end |= self.slots.iter().any(|s| older(s) && s.dead.is_none());
-            self.slots[slot].dead = Some(self.now);
-            self.slots[slot].forgotten = self.forgetful && self.one_in(3);
-            let resource = ResourceId(id);
-            self.outcome(Outcome::ResourceEnded { resource });
+        // The newest one is the first that a report means.
+        for slot in (0..self.slots.len()).rev() {
+            let s = &self.slots[slot];
+            if s.owner == owner && !s.freed && s.dead.is_none() && !self.untold.contains(&slot) {
+                self.untold.push(slot);
+            }
         }
+        self.untold.sort_by_key(|slot| std::cmp::Reverse(*slot));
+        while !(self.untold.is_empty() || self.tardy && self.one_in(2)) {
+            self.tell_end();
+        }
+    }
+
+    /// A resource is used again or gets a new slot, so a report would mean that one.
+    fn forget_untold(&mut self, owner: Owner) {
+        let slots = &self.slots;
+        self.untold.retain(|slot| slots[*slot].owner != owner);
+    }
+
+    /// Says that a resource has ended, for the newest slot that is not dead.
+    fn tell_end(&mut self) {
+        let n = self.below(self.untold.len() as u64) as usize;
+        let owner = self.slots[self.untold[n]].owner;
+        let first = self
+            .untold
+            .iter()
+            .position(|slot| self.slots[*slot].owner == owner);
+        let slot = self.untold.remove(first.unwrap_or(n));
+        let other = |s: &Slot| s.owner.0 == owner.0 && s.owner != owner && !s.freed;
+        self.unclear_end |= self.slots.iter().any(|s| other(s) && s.dead.is_none());
+        self.slots[slot].dead = Some(self.now);
+        self.slots[slot].forgotten = self.forgetful && self.one_in(3);
+        let resource = ResourceId(owner.0);
+        self.outcome(Outcome::ResourceEnded { resource });
     }
 
     /// Every completion belongs to certain work.
     fn tells_completions(&self) -> bool {
-        self.numbers == u64::MAX || self.measures
+        self.numbers == u64::MAX || self.delay == Delay::Measured
     }
 
     fn number(&self, submission: u64) -> SubmissionId {
@@ -734,12 +880,18 @@ impl Program {
     }
 
     fn completed(&mut self, q: usize, submission: u64, since: u64) {
-        let late = self.below(500_000);
-        let measured = (self.now - since + late).saturating_sub(250_000);
+        let took = self.now - since;
+        let (error, late) = (self.below(500_000), self.below(16_000_000));
+        let delay_ns = match self.delay {
+            Delay::Measured => (took + error).saturating_sub(250_000),
+            Delay::None => 1,
+            Delay::Rounded => (took + 5_000_000) / 10_000_000 * 10_000_000,
+            Delay::OfGpu => took.saturating_sub(late),
+        };
         self.input(Input::FenceCompleted {
             queue: QueueId(q as u32),
             submission: self.number(submission),
-            delay_ns: if self.measures { measured } else { 1 },
+            delay_ns,
         });
     }
 
@@ -763,6 +915,7 @@ impl Program {
             }
             other
         });
+        self.unclear_last[q] = lists > 1 && !once_for_each;
         for _ in 0..if once_for_each { lists } else { 1 } {
             self.completed(q, submission, since);
         }
@@ -778,7 +931,32 @@ impl Program {
         self.is_running(slot) || recorded.any(|(_, other)| *other == Some(slot))
     }
 
+    /// Takes the memory of recorded work that no queue has got yet.
+    fn evict(&mut self) {
+        let id = self.below(self.slots.len().max(1) as u64) as usize;
+        let slot = self.slots.get(id).filter(|slot| !slot.freed);
+        if slot.is_none_or(|slot| slot.dead.is_some()) || self.is_running(id) {
+            return;
+        }
+        let owner = self.slots[id].owner;
+        // With an older slot, it would go back to that. Only a name tells.
+        let others = self.slots.iter().filter(|s| s.owner == owner && !s.freed);
+        let several = others.count() > 1 && self.tells != Tells::Everything;
+        if several || !self.resources.values().any(|r| r.slot == Some(id)) {
+            return;
+        }
+        for list in self.lists.iter_mut().flatten().filter(|l| !l.submitted) {
+            for (_, slot) in &mut list.uses {
+                slot.take_if(|slot| *slot == id);
+            }
+        }
+        self.free(id);
+    }
+
     fn maintain(&mut self) {
+        if self.evicts && !self.late && self.one_in(4) {
+            self.evict();
+        }
         for id in 0..self.slots.len() {
             let slot = &self.slots[id];
             if slot.freed {
@@ -817,7 +995,8 @@ impl Program {
     }
 
     fn text(&self) -> String {
-        let lines = self.records.iter().map(|r| format!("{:?}\n", r.what));
+        let line = |r: &Recorded<Record>| format!("{:.3} {:?}\n", r.at_ns as f64 / 1e6, r.what);
+        let lines = self.records.iter().map(line);
         lines.collect()
     }
 }
@@ -845,7 +1024,10 @@ fn compare(program: &Program, verdict: &Verdict, rule: Rule) -> Count {
         // can be the end of several lists.
         _ => {
             let unclear = program.unclear_end || program.waited || program.one_for_each;
-            (&program.overdue, !unclear)
+            let unclear = unclear || program.unclear_last.contains(&true);
+            // While no slot is named, the program can still want an older one.
+            let late = program.evicts || program.names_late;
+            (&program.overdue, !unclear && !late)
         }
     };
     let certain = certain && program.tells == Tells::Everything && program.tells_completions();

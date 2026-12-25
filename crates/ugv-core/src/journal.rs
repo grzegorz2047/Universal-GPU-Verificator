@@ -57,8 +57,8 @@ pub enum Unclear {
     /// The use was recorded without a list, and the slot was freed before the submission.
     /// The work could have been thrown away.
     NoList,
-    /// Several lists have the same submission number, and there are several completions with
-    /// it. The first one can mean the first list or all of them.
+    /// Several lists have the same submission number, and a completion can mean the first of
+    /// them or all.
     Completion,
 }
 
@@ -229,7 +229,7 @@ pub enum BackendOp {
         why: Misnamed,
     },
     /// Only from [`play_back`](crate::play_back): the completion just reported perhaps
-    /// means more work than [`FenceObserved`](Self::FenceObserved) says.
+    /// means more work than [`FenceReached`](Self::FenceReached) says.
     PerhapsFinished {
         /// The queue.
         queue: QueueId,

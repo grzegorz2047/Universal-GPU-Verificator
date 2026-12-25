@@ -34,44 +34,47 @@ impl Death {
     }
 }
 
+/// Why it is not certain that a slot is dead.
+pub(super) fn another_ended(resource: ResourceId) -> String {
+    format!(
+        "the report that {resource} ended can mean another resource with the same id; an id for \
+         each resource would settle it"
+    )
+}
+
 impl State {
     /// The newest slot that is not dead. If an earlier resource with the same id still has
     /// one, too, nobody knows which is meant, until there is a report for each slot.
     pub(super) fn ended(&mut self, resource: ResourceId, note: &Arc<Event>) {
         self.reports_deaths = true;
-        // Every slot that the reports can mean, and the newest one of each resource.
-        let mut possible: Vec<(HeapId, u64)> = Vec::new();
-        let mut newest: Vec<(HeapId, u64)> = Vec::new();
-        let mut creations: Vec<u64> = Vec::new();
-        let mut before = false;
+        // Every slot that is not dead for certain, the newest first, with its resource and
+        // whether an earlier report can mean it.
+        let mut alive: Vec<((HeapId, u64), u64, bool)> = Vec::new();
         for &(heap, start) in self.slots_of.get(&resource).into_iter().flatten().rev() {
             let slot = self.heaps.get(&heap).and_then(|h| h.slots.get(start));
-            let Some((_, slot)) = slot else {
-                continue;
-            };
-            let unclear = slot.dead.as_ref().map(|death| death.unclear);
-            if unclear == Some(false) {
-                continue;
-            }
-            before |= unclear.is_some();
-            possible.push((heap, start));
-            if !creations.contains(&slot.creation) {
-                creations.push(slot.creation);
-                newest.push((heap, start));
+            if let Some((_, slot)) = slot
+                && slot.dead.as_ref().is_none_or(|death| death.unclear)
+            {
+                alive.push(((heap, start), slot.creation, slot.dead.is_some()));
             }
         }
-        let reports = self.unclear_ends.remove(&resource).filter(|_| before);
-        let reports = reports.unwrap_or(0) + 1;
-        let (found, unclear) = if creations.len() < 2 {
-            (newest, false)
-        } else if reports >= possible.len() as u64 {
-            (possible, false)
-        } else {
+        let reports = self.unclear_ends.remove(&resource).unwrap_or(0) + 1;
+        let several = alive.windows(2).any(|pair| pair[0].1 != pair[1].1);
+        let each = reports >= alive.len() as u64;
+        if several && !each {
             self.unclear_ends.insert(resource, reports);
-            (newest, true)
-        };
-        for place in found {
-            self.slot_ended(place, unclear, note);
+        }
+        // Of each resource, it can mean the newest one, or the next one if an earlier report
+        // meant that.
+        let mut passed: Vec<u64> = Vec::new();
+        for (i, (place, creation, before)) in alive.into_iter().enumerate() {
+            let sure = each || i == 0 && !several;
+            if sure || !passed.contains(&creation) {
+                self.slot_ended(place, !sure, note);
+            }
+            if !before {
+                passed.push(creation);
+            }
         }
     }
 
@@ -105,11 +108,10 @@ impl State {
         }
     }
 
-    /// A resource has lost its last slot. If one of the reports that can mean several
-    /// resources can mean this one, then one of them did, most likely.
+    /// A slot is gone. If one of the reports that can mean several resources can mean this
+    /// slot, then one of them did, most likely.
     pub(super) fn report_explained(&mut self, slot: &Slot) {
-        let could_be_meant = slot.dead.as_ref().is_some_and(|death| death.unclear);
-        if could_be_meant && self.slots(slot.owner()).next().is_none() {
+        if slot.dead.as_ref().is_some_and(|death| death.unclear) {
             self.take_back_report(slot.resource);
         }
     }
@@ -200,12 +202,7 @@ impl State {
         // Now it is too late, unless what is not certain holds it.
         let mut again = later;
         let mut why = None;
-        let another = || {
-            format!(
-                "the report that {resource} ended can mean another resource with the same id; an \
-                 id for each resource would settle it"
-            )
-        };
+        let another = || another_ended(resource);
         let mut queues: Vec<_> = uses.iter().collect();
         if death.unclear {
             why = Some(another());

@@ -5,9 +5,12 @@
 //! later work, even while the earlier work still runs. What a completion means is told by
 //! the time that the work took, or else by the number of completions. If neither tells, the
 //! work after the first list is only perhaps finished.
+//!
+//! The times only count if they make sense as a whole: they have to name the submissions one
+//! after the other, without leaving any out, and none more often than it has lists.
 
 use crate::Nanos;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 use ugv_trace::{Input, QueueId, Record, Recorded, SubmissionId};
 
@@ -15,10 +18,14 @@ use ugv_trace::{Input, QueueId, Record, Recorded, SubmissionId};
 /// took. If no work took longer, nobody has measured it.
 const CLOSE: Nanos = 1_000_000;
 
-/// How far a queue is after a completion: for certain, and perhaps.
+/// How far a queue is after a completion.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) struct Reach {
+    /// The GPU is that far in any case.
     pub certain: u64,
+    /// The code may rely on this: as far as the recording says, nothing else has to end.
+    pub known: u64,
+    /// This is perhaps finished, too.
     pub perhaps: u64,
     /// There are as many completions as submissions.
     pub one_for_each: bool,
@@ -75,84 +82,97 @@ impl Number {
     /// Which group a completion is about, if the time tells.
     fn told(completion: &Completion, groups: &[Group]) -> Option<usize> {
         let since = completion.since;
-        let known = groups.partition_point(|g| g.lists.start < completion.before);
-        let groups = &groups[..known];
         let next = groups.partition_point(|g| g.to < since);
-        let off = |g: &Group| g.from.saturating_sub(since).max(since.saturating_sub(g.to));
-        let fits = |i: usize| {
-            let Some(group) = groups.get(i) else {
+        let fits = |i: &usize| {
+            let Some(group) = groups.get(*i) else {
                 return false;
             };
+            let off = group.from.saturating_sub(since);
+            let off = off.max(since.saturating_sub(group.to));
             let last = i.checked_sub(1).and_then(|i| groups.get(i));
             let last = last.map(|last| group.from.saturating_sub(last.to));
             let next = groups.get(i + 1);
             let next = next.map(|next| next.from.saturating_sub(group.to));
             let gap = last.into_iter().chain(next).min();
-            gap.is_none_or(|gap| off(group) <= gap / 4)
+            group.lists.start < completion.before && gap.is_none_or(|gap| off <= gap / 4)
         };
         let around = [next.checked_sub(1), Some(next)];
-        around.into_iter().flatten().find(|i| fits(*i))
+        around.into_iter().flatten().find(fits)
     }
 
-    /// Notes how far the completions reach, now that all are known.
-    fn close(&mut self, reaches: &mut BTreeMap<usize, Reach>) {
-        let known = &self.completions;
+    /// The groups, each with the number of its completions, which come one group after the
+    /// other. If the times do not tell them apart, everything is one group.
+    fn finished_groups(&self) -> Vec<(Range<usize>, usize)> {
         let groups = self.groups();
-        let measured = groups.len() > 1 && known.iter().any(|c| c.took >= CLOSE);
-        let told = |c| Self::told(c, &groups).filter(|_| measured);
-        let told: Vec<Option<usize>> = known.iter().map(told).collect();
-        let in_order = told.iter().all(Option::is_some) && told.is_sorted();
-        // Each group has its completions, so none of them can be about later work.
-        let mut meant: Vec<usize> = told.iter().copied().flatten().collect();
-        meant.dedup();
-        let whole = in_order && meant.len() > 1 && meant.iter().copied().eq(0..meant.len());
-        let one_for_each = known.len() == self.submissions.len()
-            || known
-                .windows(2)
-                .any(|pair| pair[0].before == pair[1].before);
-        // How many completions there were for the same group, and will be.
-        let mut now = 0;
-        for (i, completion) in known.iter().enumerate() {
-            let last = completion.before - 1;
-            now = if i > 0 && told[i] == told[i - 1] {
-                now + 1
-            } else {
-                0
-            };
-            let group = told[i].map(|group| &groups[group].lists);
-            let (certain, end) = match group {
-                Some(group) if in_order || !one_for_each => {
-                    let end = last.min(group.end - 1);
-                    let alone = now == 0 && told.get(i + 1) != Some(&told[i]);
-                    let own = end.min(group.start + now);
-                    (if alone { end } else { own }, end)
+        let mut found: Vec<(Range<usize>, usize)> = Vec::new();
+        let measured = self.completions.iter().any(|c| c.took >= CLOSE);
+        let fits = measured
+            && self.completions.iter().all(|completion| {
+                let group = Self::told(completion, &groups);
+                if group == Some(found.len()) {
+                    found.push((groups[found.len()].lists.clone(), 0));
                 }
-                _ if one_for_each => (i, last),
-                _ => (last, last),
-            };
-            let point = |i: usize| self.submissions[i].point;
-            let certain = point(certain);
-            let perhaps = point(if whole { end } else { last });
-            reaches.insert(
-                completion.record,
-                Reach {
-                    certain,
-                    perhaps,
-                    one_for_each: known.len() == self.submissions.len(),
-                },
-            );
+                match found.len().checked_sub(1) {
+                    Some(last) if group == Some(last) => {
+                        found[last].1 += 1;
+                        found[last].1 <= found[last].0.len()
+                    }
+                    _ => false,
+                }
+            });
+        if fits {
+            found
+        } else {
+            vec![(0..self.submissions.len(), self.completions.len())]
         }
-        self.submissions.clear();
-        self.completions.clear();
+    }
+
+    /// Notes how far the completions reach, now that all are known. If later work is
+    /// finished, it is `over`: there is no other completion that is still to come.
+    fn close(self, over: bool, reaches: &mut BTreeMap<usize, Reach>) {
+        let point = |i: usize| self.submissions[i].point;
+        let mut completions = self.completions.iter();
+        let mut groups = self.finished_groups().into_iter().peekable();
+        while let Some((lists, count)) = groups.next() {
+            let over = over || groups.peek().is_some();
+            for (n, completion) in completions.by_ref().take(count).enumerate() {
+                let end = point(lists.end.min(completion.before) - 1);
+                let first = point(lists.start + n);
+                let reach = Reach {
+                    // One for all, unless another one is missing.
+                    certain: if count == 1 && over { end } else { first },
+                    known: if count == 1 { end } else { first },
+                    perhaps: end,
+                    one_for_each: count == lists.len(),
+                };
+                reaches.insert(completion.record, reach);
+            }
+        }
+    }
+
+    /// Takes out what is before `point`, if there are completions and all are about that.
+    fn split(&mut self, point: u64) -> Option<Self> {
+        let before = self.completions.last()?.before;
+        if self.submissions[before - 1].point >= point {
+            return None;
+        }
+        let later = self.submissions.split_off(before);
+        Some(Self {
+            submissions: std::mem::replace(&mut self.submissions, later),
+            completions: std::mem::take(&mut self.completions),
+        })
     }
 }
 
-/// For every completion that finishes something, by its record.
-pub(super) fn reaches(records: &[Recorded<Record>]) -> BTreeMap<usize, Reach> {
+/// For every completion that finishes something, by its record. If the recording `lost`
+/// records, any completion can be missing.
+pub(super) fn reaches(records: &[Recorded<Record>], lost: bool) -> BTreeMap<usize, Reach> {
     let mut reaches = BTreeMap::new();
     // The number of submissions on each queue.
     let mut queues: BTreeMap<QueueId, u64> = BTreeMap::new();
     let mut numbers: BTreeMap<(QueueId, SubmissionId), Number> = BTreeMap::new();
+    // Those with fewer completions than submissions, but not without any.
+    let mut begun: BTreeSet<(QueueId, SubmissionId)> = BTreeSet::new();
     for (at, record) in records.iter().enumerate() {
         match record.what {
             Record::Input(Input::Submitted {
@@ -171,29 +191,48 @@ pub(super) fn reaches(records: &[Recorded<Record>]) -> BTreeMap<usize, Reach> {
                 submission,
                 delay_ns,
             }) => {
-                let Some(number) = numbers.get_mut(&(queue, submission)) else {
-                    continue;
-                };
-                let before = number.submissions.len();
-                if before == 0 {
+                let key = (queue, submission);
+                let Some(number) = numbers.get_mut(&key) else {
                     // It does no harm.
                     continue;
-                }
+                };
+                // At least this much is finished, in the order of the queue.
+                let point = number.submissions[number.completions.len()].point;
                 number.completions.push(Completion {
                     record: at,
                     since: record.at_ns.saturating_sub(delay_ns),
                     took: delay_ns,
-                    before,
+                    before: number.submissions.len(),
                 });
-                if number.completions.len() == before {
-                    number.close(&mut reaches);
+                begun.insert(key);
+                if number.completions.len() == number.submissions.len() {
+                    begun.remove(&key);
+                    if let Some(number) = numbers.remove(&key) {
+                        number.close(true, &mut reaches);
+                    }
+                }
+                let of_queue = (queue, SubmissionId(0))..=(queue, SubmissionId(u64::MAX));
+                let others: Vec<_> = begun.range(of_queue).copied().collect();
+                for other in others.into_iter().filter(|other| *other != key) {
+                    let number = numbers.get_mut(&other);
+                    let Some(over) = number.and_then(|number| number.split(point)) else {
+                        continue;
+                    };
+                    over.close(!lost, &mut reaches);
+                    begun.remove(&other);
+                    if numbers
+                        .get(&other)
+                        .is_some_and(|n| n.submissions.is_empty())
+                    {
+                        numbers.remove(&other);
+                    }
                 }
             }
             _ => {}
         }
     }
-    for number in numbers.values_mut() {
-        number.close(&mut reaches);
+    for number in numbers.into_values() {
+        number.close(false, &mut reaches);
     }
     reaches
 }

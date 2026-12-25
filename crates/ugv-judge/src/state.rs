@@ -150,8 +150,9 @@ struct Heap {
     flying: RangeMap<Flying>,
     /// The same if it is not certain that the work used them.
     doubts: RangeMap<Vec<Doubt>>,
-    /// The last zeroing copy of each range, while any may still run.
-    zeros: RangeMap<Work>,
+    /// The last zeroing copies of each range, while any may still run. There are several if
+    /// the later one does not wait for the one before.
+    zeros: RangeMap<Points>,
     /// The last zeroing copy on each queue.
     zeroed: Points,
     /// In a recording: for each range, the first submissions that certainly come after
@@ -715,9 +716,7 @@ impl State {
         let resource = h.resource_at(start, end);
         let mut earlier = Points::default();
         for (queue, q) in &self.queues {
-            if q.submitted > self.known.get(*queue) {
-                earlier.raise(*queue, q.submitted);
-            }
+            earlier.raise(*queue, q.submitted);
         }
         self.placements.insert(
             id,
@@ -760,7 +759,7 @@ impl State {
         };
         let certain = sure(&running);
         if certain.is_empty() {
-            self.reused_between_completions(id, (heap, start, end), &running, freed);
+            self.reused_between_completions(id, (heap, start, end), freed);
         } else {
             let running = certain;
             let freed = freed.into_iter();
@@ -903,11 +902,11 @@ impl State {
             return;
         }
         let mut running = Points::default();
-        for (_, _, &copy) in h.zeros.overlapping(start, end) {
-            let (other, at) = copy;
+        let copies = h.zeros.overlapping(start, end);
+        for (other, at) in copies.flat_map(|(_, _, copies)| copies.iter()) {
             if at > p.zeroed.get(other) {
                 p.zeroed.raise(other, at);
-                if !ordered(&self.known, queue, after, copy) {
+                if !ordered(&self.known, queue, after, (other, at)) {
                     running.raise(other, at);
                 }
             }
@@ -943,8 +942,19 @@ impl State {
         if h.zeroed.beyond(&self.known).is_empty() {
             h.zeros.clear();
         }
-        h.zeros.cut(start, end);
-        h.zeros.insert(start, end, (queue, point));
+        let mut copy = Points::default();
+        copy.raise(queue, point);
+        let before = h.zeros.cut(start, end);
+        h.zeros.insert(start, end, copy);
+        for (start, end, copies) in before {
+            for (other, at) in copies.iter() {
+                if !ordered(&self.known, queue, after, (other, at)) {
+                    let mut copy = Points::default();
+                    copy.raise(other, at);
+                    h.zeros.join(start, end, &copy, Points::join);
+                }
+            }
+        }
         h.zeroed.raise(queue, point);
         for slot in h.slots.overlapping_mut(start, end) {
             slot.uses.raise(queue, point);
@@ -1184,10 +1194,8 @@ impl State {
         let h = self.heaps.entry(heap).or_insert_with(Heap::implicit);
         h.region(start, end).push(note);
         let mut uses = Points::default();
-        for (_, _, (queue, point)) in h.zeros.overlapping(start, end) {
-            uses.raise(*queue, *point);
-        }
-        for (_, _, copies) in h.cleared.overlapping(start, end) {
+        let zeros = h.zeros.overlapping(start, end);
+        for (_, _, copies) in zeros.chain(h.cleared.overlapping(start, end)) {
             uses.join(copies);
         }
         let inside = h.placed.overlapping(start, end).map(|(_, _, id)| *id);

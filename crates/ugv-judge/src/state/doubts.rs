@@ -113,9 +113,9 @@ pub(super) fn reason(why: Unclear, queues: &[QueueId]) -> String {
                 .to_owned()
         }
         Unclear::Completion => {
-            "several lists were submitted with the same number, and there is more than one \
-             completion with it, so this one can mean the first list or all of them; a single \
-             `fence-completed` for all, or another number for later work, would settle it"
+            "several lists were submitted with the same number, so the completion can mean the \
+             first list or all of them; a single `fence-completed` for all, and then one with a \
+             later number, would settle it"
                 .to_owned()
         }
         Unclear::Slot => "the work can use another slot of the resource, or none; a record \
@@ -292,33 +292,30 @@ impl State {
     }
 
     /// Memory is given out again after a completion that perhaps means the work that used
-    /// it. Each slot in `freed` comes with its resource and that work.
+    /// it. Each slot in `freed` comes with its resource and that work, and is a mistake of
+    /// its own.
     pub(super) fn reused_between_completions(
         &mut self,
         new: PlacementId,
         (heap, start, end): (HeapId, u64, u64),
-        running: &[Work],
         freed: Vec<(PlacementId, Option<ResourceId>, Points)>,
     ) {
-        let freed = freed.into_iter().filter(|(slot, _, uses)| {
-            !uses.beyond(&self.known).is_empty() && !self.doubts.reported(*slot)
-        });
-        let freed: Vec<_> = freed.map(|(slot, resource, _)| (slot, resource)).collect();
-        let Some(&(first, resource)) = freed.first() else {
-            return;
-        };
-        let (rule, about) = (Rule::ReuseAfterFence, About::Range(heap, start, end));
-        let case = self.unsettled(rule, &about, running, resource, || {
-            format!(
-                "{new} was placed at {start:#x}..{end:#x} of {heap}, but the code can perhaps not \
-                 know that the work at {}, which uses this memory, is finished. Not certain: {}",
-                super::list(running),
-                reason(Unclear::Completion, &[])
-            )
-        });
-        self.doubts.open.insert(first, case);
-        for (slot, _) in &freed[1..] {
-            self.doubts.open.insert(*slot, None);
+        for (slot, resource, uses) in freed {
+            let running = uses.beyond(&self.known);
+            if running.is_empty() || self.doubts.reported(slot) {
+                continue;
+            }
+            let (rule, about) = (Rule::ReuseAfterFence, About::Range(heap, start, end));
+            let case = self.unsettled(rule, &about, &running, resource, || {
+                format!(
+                    "{new} was placed at {start:#x}..{end:#x} of {heap}, but the code can \
+                     perhaps not know that the work at {}, which uses this memory, is finished. \
+                     Not certain: {}",
+                    super::list(&running),
+                    reason(Unclear::Completion, &[])
+                )
+            });
+            self.doubts.open.insert(slot, case);
         }
     }
 

@@ -244,45 +244,74 @@ fn a_name_that_cannot_be_used_is_told_and_counts_for_nothing() {
     assert_eq!(used(script), ["1? 2?"]);
 }
 
+/// How far the queue is after each completion. `2` is certain, the code can know `(2)`, and
+/// `2?` is perhaps finished.
+fn how_far(ops: &[BackendOp]) -> String {
+    let mut reached = 0;
+    let told = ops.iter().filter_map(|op| match *op {
+        BackendOp::FenceReached { point, .. } => {
+            reached = point;
+            Some(format!("{point}"))
+        }
+        BackendOp::FenceObserved { value, .. } => (value != reached).then(|| format!("({value})")),
+        BackendOp::PerhapsFinished { point, .. } => Some(format!("{point}?")),
+        _ => None,
+    });
+    told.collect::<Vec<_>>().join(" ")
+}
+
 #[test]
 fn a_completion_that_is_not_the_only_one_finishes_one_list_for_certain() {
-    // How far the queue is after each completion. `S` is a submission and `F` a completion,
-    // all with the same number.
-    let reach = |script: &str| {
+    // `S` is a submission and `F` a completion, all with the same number. `s` and `f` have
+    // another number.
+    let reach_with = |script: &str, end: &str| {
         let records = script.chars().map(|c| match c {
             'S' => r#"{"type":"submitted","queue":0,"submission":1}"#,
+            's' => r#"{"type":"submitted","queue":0,"submission":2}"#,
+            'f' => r#"{"type":"fence-completed","queue":0,"submission":2,"delay_ns":1}"#,
             _ => r#"{"type":"fence-completed","queue":0,"submission":1,"delay_ns":1}"#,
         });
-        let watch = watch(&records.collect::<Vec<_>>().join("\n"), END);
+        let watch = watch(&records.collect::<Vec<_>>().join("\n"), end);
         let ops = watch.ops.lock().unwrap();
-        let told = ops.iter().filter_map(|op| match op {
-            BackendOp::FenceObserved { value, .. } => Some(format!("{value}")),
-            BackendOp::PerhapsFinished { point, .. } => Some(format!("{point}?")),
-            _ => None,
-        });
-        told.collect::<Vec<_>>().join(" ")
+        how_far(&ops)
     };
+    let reach = |script: &str| reach_with(script, END);
     for (script, expected) in [
         ("SF", "1"),
         ("SFF", "1"),
         ("SFSF", "1 2"),
-        // One for all, or one for each.
-        ("SSF", "2"),
+        // One for each.
         ("SSFF", "1 2? 2"),
         ("SSFFF", "1 2? 2"),
         ("SSSFFF", "1 3? 2 3? 3"),
         ("SSFSFF", "1 2? 2 3? 3"),
         // One is missing.
         ("SSSFF", "1 3? 2 3?"),
+        // One for all, if later work is finished before another one comes.
+        ("SSFsf", "2 3"),
+        ("SSsFf", "2 3"),
+        ("SSFs", "1 (2) 2?"),
+        ("SSF", "1 (2) 2?"),
         // The number is used again, always in the same way.
-        ("SSFSSFSSF", "2 4 6"),
+        ("SSFsfSSFsfSSFsf", "2 3 5 6 8 9"),
         ("SSFFSSFF", "1 2? 2 3 4? 4"),
-        ("SSFFSSF", "1 2? 2 4"),
+        ("SSFFSSF", "1 2? 2 3 (4) 4?"),
+        // Without anything in between, the second one can be about the second list.
+        ("SSFSSFSSF", "1 2? 2 4? 3 6?"),
+        // The later work came before the last completion.
+        ("SSSsFfS", "3 4"),
+        ("SSsSFf", "1 (4) 4? 3"),
+        // The earlier work never had one, so this one can be late.
+        ("SsfSF", "2 (3) 3?"),
+        ("SsfsfSF", "2 3 (4) 4?"),
         ("F", ""),
         ("FSF", "1"),
     ] {
         assert_eq!(reach(script), expected, "{script}");
     }
+    // If records are missing, the second one can be among them.
+    let lost = r#"{"type":"end","dropped":1}"#;
+    assert_eq!(reach_with("SSFsf", lost), "1 (2) 2? 3");
 }
 
 #[test]
@@ -306,12 +335,7 @@ fn the_time_tells_which_work_a_completion_is_about() {
         });
         let watch = watch(&records.collect::<Vec<_>>().join("\n"), END);
         let ops = watch.ops.lock().unwrap();
-        let told = ops.iter().filter_map(|op| match op {
-            BackendOp::FenceObserved { value, .. } => Some(format!("{value}")),
-            BackendOp::PerhapsFinished { point, .. } => Some(format!("{point}?")),
-            _ => None,
-        });
-        told.collect::<Vec<_>>().join(" ")
+        how_far(&ops)
     };
     for (script, expected) in [
         // The number is used again, also while the earlier work still runs.
@@ -323,24 +347,48 @@ fn the_time_tells_which_work_a_completion_is_about() {
         // Two lists each time, with one completion.
         (
             "S0 S0.1 S10 S10.1 F15-0.1 S20 S20.1 F25-10.1 F35-20.1",
-            "2 4 6",
+            "2 4 5 (6) 6?",
         ),
-        ("S0 S2 S10 S12 F15-2 S20 S22 F25-12 F35-22", "2 4? 4 6? 6"),
+        // They are too far apart, so the first completion can be about earlier work.
+        (
+            "S0 S2 S10 S12 F15-2 S20 S22 F25-12 F35-22",
+            "1 4? 2 6? 3 6?",
+        ),
         // And with one for each.
         (
             "S0 S0.1 S10 S10.1 F15-0 F15-0.1 F25-10 F35-10.1",
             "1 2? 2 3 4? 4",
         ),
+        // One is missing: of three lists, or of the last ones.
+        ("S0 S0.1 S0.2 S10 F15-0 F15-0.2 F25-10", "1 3? 2 3? 4"),
+        // Each list is close to the one before.
+        ("S0 S0.6 S1.2 S1.8 S10 F15-1.8 F25-10", "4 5"),
+        // Both ends of the last group are close to a completion.
+        ("S0 S0 S10 F10.2-0 F10.4-10 S10.6 F20-10", "2 3 4"),
         // It can be the only one for both, with the wrong time.
-        ("S0 S10 F15-0", "1 2?"),
-        ("S0 S10 F15-10", "2"),
+        ("S0 S10 F15-0", "1"),
+        ("S0 S10 F15-10", "1 (2) 2?"),
+        // The time is off by a quarter of the distance, or by more.
+        ("S0 S10 F15-2.5 F16-12.5", "1 2"),
+        ("S0 S10 F15-2.6 F16-10", "1 2? 2"),
+        ("S0 S10 F15-0 F16-12.6", "1 2? 2"),
+        ("S0 S10 S30 F35-0 F36-14.9 F37-30", "1 3? 2 3? 3"),
         // The time is wrong or does not tell enough.
         ("S0 S10 F15-5 F16-10", "1 2? 2"),
         ("S0 S0.5 F15-0 F16-0.5", "1 2? 2"),
         ("S0 S10 F15-10 F16-0", "1 2? 2"),
-        ("S0 S10 F15-5", "2"),
+        ("S0 S10 F15-5", "1 (2) 2?"),
+        // Two are about the first list, or about the last one, and so on.
+        ("S0 S10 F15-0 F16-0", "1 2? 2"),
+        ("S0 S10 F15-10 F16-10", "1 2? 2"),
+        ("S0 S6 S10 F20-0 F46-6 F46-6", "1 3? 2 3? 3"),
+        // The first one is about the second list, so it is late, or one was forgotten.
+        ("S0 S10 S20 F25-10 F35-20", "1 3? 2 3?"),
+        // Something that comes later cannot be meant.
+        ("S0 S0 S0 F3-0 F5-4.3 S5.5", "1 3? 2 3?"),
         // Nothing was measured.
         ("S0 S10 F11-11 S20 F21-21 F22-22", "1 2? 2 3? 3"),
+        ("S0 F2-2 S16 S16 F17-17 S32 F33-33", "1 2 3? 3 4?"),
     ] {
         assert_eq!(reach(script), expected, "{script}");
     }

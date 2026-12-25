@@ -439,6 +439,29 @@ fn a_write_that_waits_for_neither_the_zeroing_nor_the_first_write_is_reported_on
 }
 
 #[test]
+fn a_second_zeroing_does_not_hide_the_first_one() {
+    for (waits, waits_later) in [(false, false), (true, false), (false, true)] {
+        let g = OnTheGpu::new();
+        let other = g.place(1 << 17, 1 << 16);
+        g.zero(Q1, 0, 1 << 16);
+        if waits {
+            g.wait_for(Q0, Q1);
+        }
+        g.zero(Q0, 0, 1 << 16);
+        // Nothing to do with it, and still running when the memory is given out.
+        g.submit(Q1, other, AccessKind::WriteAll);
+        let p = g.place(0, 1 << 16);
+        if waits_later {
+            g.wait_for(Q0, Q1);
+        }
+        g.submit(Q0, p, AccessKind::WriteAll);
+        let found = g.found();
+        let races = usize::from(!waits && !waits_later);
+        assert_eq!(found.len(), races, "{found:#?}");
+    }
+}
+
+#[test]
 fn memory_that_is_taken_too_early_is_reported_once() {
     let g = OnTheGpu::new();
     let old = g.place(0, 1 << 16);

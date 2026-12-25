@@ -30,10 +30,17 @@ mod plan;
 ///   that all earlier work on the same queue is finished. It finishes what was
 ///   submitted with this number so far. But if there are several completions for several
 ///   lists with the same number, each finishes one list, in the order of the submissions,
-///   and only [perhaps](BackendOp::PerhapsFinished) the others, too. If later work has the
-///   same number while the earlier work still runs, `delay_ns` tells which work a completion
-///   is about: the submissions have to be at least 1 ms apart, and the time may be off by a
-///   quarter of the distance. If it does not tell, the completions are counted.
+///   and only [perhaps](BackendOp::PerhapsFinished) the others, too. A single one for
+///   several lists is known to the code as the end of all, but the others are only certain
+///   to be [finished](BackendOp::FenceReached) if work with another number is finished on
+///   the queue later and the recording lost no records. Else another completion can be
+///   missing.
+/// * If later work has the same number while the earlier work still runs, `delay_ns` tells
+///   which work a completion is about: the submissions have to be at least 1 ms apart, and
+///   the time may be off by a quarter of the distance. The times have to make sense
+///   together: they name the submissions one after the other without a gap, and none more
+///   often than it has lists. If they do not, or tell nothing, the completions are counted
+///   as if all lists had been submitted together.
 /// * Zeroing and waits between queues are not derived. So nothing is said about reads
 ///   of old contents or about writes that do not wait for earlier work.
 /// * [`Stage::Finish`] comes at the end if the recording contains
@@ -56,6 +63,9 @@ mod plan;
 ///   only one was dead, covered or released when the use was recorded and the code has not
 ///   revived it since. Then all these slots are possible. A resource that the application
 ///   covered or released is wanted again after the submission of a use that came later;
+/// * no slot is named, and the newest slot of the resource was reported dead before the
+///   use, but an older one was not. Then both are possible until the code revives the
+///   resource;
 /// * no slot is named, and the resource had none when the use was recorded, and before it
 ///   got one, memory was refused, something else was recorded about the resource, or any
 ///   work was submitted;
@@ -64,13 +74,17 @@ mod plan;
 /// * no slot is named, the slot was freed before the submission, and right after the
 ///   submission, the resource gets another one or memory is refused. Then the program
 ///   perhaps looks for memory only when it submits;
+/// * no slot is named, the slot was freed before the submission, and memory was refused
+///   between the use and the submission. Then the program perhaps left the use out;
 /// * the use has no list, and its slot is freed before the submission;
 /// * a [`SlotUsed`](Outcome::SlotUsed) that was perhaps meant for the use says nothing,
 ///   because the resource has no such slot. Then every slot that the resource has at that
 ///   time or gets later is possible, until there is another name. The same goes for a use
 ///   that comes after it in the same list. If the resource has the slot, but the list has
-///   no use of it, that concerns all uses of the resource without a name. Each such record
-///   is reported as [`NameIgnored`](BackendOp::NameIgnored);
+///   no use of it, that concerns all uses of the resource without a name, and in all lists
+///   those with the name of another slot, as they were perhaps changed. The same goes for
+///   the uses of the owner in this list if the slot belongs to another resource. Each such
+///   record is reported as [`NameIgnored`](BackendOp::NameIgnored);
 /// * the first name for a use comes after the submission, and the slot was allocated after
 ///   it, although the resource had one before or something else was submitted or recorded
 ///   about it in between. It names the slot for the next submission for certain.
@@ -105,8 +119,8 @@ pub fn play_back(
         next_placement: 1,
         slots: BTreeMap::new(),
         points: vec![0; queues],
-        finished: vec![0; queues],
-        reaches: completions::reaches(&records),
+        finished: vec![(0, 0); queues],
+        reaches: completions::reaches(&records, recording.inputs.dropped() > 0),
     };
     for (at, r) in records.iter().enumerate() {
         clock.sleep_until(r.at_ns);
@@ -143,7 +157,8 @@ struct Player<'a> {
     /// Slots that exist, by place.
     slots: BTreeMap<(HeapId, u64), PlacementId>,
     points: Vec<u64>,
-    finished: Vec<u64>,
+    /// How far each queue is for certain, and how far the code can know it to be.
+    finished: Vec<(u64, u64)>,
     /// What the completions finish, by record.
     reaches: BTreeMap<usize, Reach>,
 }
@@ -167,10 +182,10 @@ impl Player<'_> {
 
     fn submitted(&mut self, at: usize, queue: QueueId) {
         let index = queue.0 as usize;
+        let mut after = self.known();
         let Some(point) = self.points.get_mut(index) else {
             return;
         };
-        let mut after = self.finished.clone();
         after[index] = *point;
         *point += 1;
         let point = *point;
@@ -197,33 +212,40 @@ impl Player<'_> {
     }
 
     fn completed(&mut self, queue: QueueId, reach: Reach) {
-        let Some(finished) = self.finished.get_mut(queue.0 as usize) else {
+        let index = queue.0 as usize;
+        let Some(&(reached, known)) = self.finished.get(index) else {
             return;
         };
-        if reach.certain > *finished {
+        if reached < reach.certain {
+            self.finished[index].0 = reach.certain;
             let point = reach.certain;
-            *finished = point;
-            let value = point;
             self.op(BackendOp::FenceReached {
                 queue,
-                value,
+                value: point,
                 point,
                 at_ns: self.now,
             });
+        }
+        if known < reach.known {
+            self.finished[index].1 = reach.known;
             self.op(BackendOp::FenceObserved {
                 queue,
-                value,
-                finished: self.finished.clone(),
+                value: reach.known,
+                finished: self.known(),
             });
         }
-        let point = reach.perhaps;
-        if self.finished[queue.0 as usize] < point {
+        if reached.max(reach.certain) < reach.perhaps {
             self.op(BackendOp::PerhapsFinished {
                 queue,
-                point,
+                point: reach.perhaps,
                 one_for_each: reach.one_for_each,
             });
         }
+    }
+
+    /// What the code can know to be finished on each queue.
+    fn known(&self) -> Vec<u64> {
+        self.finished.iter().map(|(_, known)| *known).collect()
     }
 
     fn outcome(&mut self, outcome: &Outcome) {
