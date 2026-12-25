@@ -214,6 +214,31 @@ fn a_write_has_to_wait_for_writes_on_other_queues() {
         r.submit(A, p, write);
         assert_eq!(r.unordered().len(), 1);
     }
+    // Every one of these begins while the one before may still go on.
+    let r = rig(FaultPlan::default());
+    let p = r.place(0);
+    for queue in [A, B, A] {
+        r.submit(queue, p, AccessKind::WriteAll);
+    }
+    let early = [[(B, 1), (A, 1)], [(A, 2), (B, 1)]];
+    assert_eq!(r.unordered(), early.map(|both| (both, Earlier::Writes)));
+    // Something else was here before, and a partial write leaves some of it.
+    let r = rig(FaultPlan::default());
+    let old = r.place(0);
+    r.submit(A, old, AccessKind::WriteAll);
+    r.gpu.signal(A, 1).unwrap();
+    r.gpu.wait(A, 1).unwrap();
+    r.gpu.unplace(old).unwrap();
+    let p = r.place(0);
+    r.submit(A, p, AccessKind::WritePart);
+    r.submit(B, p, AccessKind::WriteAll);
+    assert_eq!(r.unordered(), [([(B, 1), (A, 2)], Earlier::Writes)]);
+    // The latest write of each queue counts.
+    let r = rig(FaultPlan::default());
+    r.gpu.copy_zeros(A, r.heap, 4096, 4096).unwrap();
+    r.gpu.copy_zeros(A, r.heap, 0, 4096).unwrap();
+    r.submit(B, r.place(0), AccessKind::WriteAll);
+    assert_eq!(r.unordered(), [([(B, 1), (A, 2)], Earlier::Writes)]);
     // Zeros are written, too.
     let r = rig(FaultPlan::default());
     r.gpu.copy_zeros(A, r.heap, 0, 8192).unwrap();

@@ -487,7 +487,8 @@ fn shared_queues_have_a_long_job_second_pins_and_overwrites() {
 }
 
 /// Command lists are recorded at the same time, stay open for seconds, are thrown away,
-/// go to the queue together or twice. What is submitted again is still in use.
+/// go to the queue together or twice. What is submitted again is still in use, and no list
+/// is left at the end.
 #[test]
 fn several_command_lists_are_open_for_a_queue() {
     use std::collections::{BTreeMap, BTreeSet};
@@ -499,17 +500,17 @@ fn several_command_lists_are_open_for_a_queue() {
         uploads: bool,
         since: u64,
         submitted: u32,
-        /// Something it uses went away after it was submitted.
-        stale: bool,
     }
     for scenario in Scenario::ALL {
         let mut found: BTreeMap<&str, u32> = BTreeMap::new();
-        for seed in 1..=3 {
+        for seed in 0..20 {
             let trace = scenario.quick(seed);
             let mut lists: BTreeMap<(QueueId, ListId), List> = BTreeMap::new();
             // Used by an open list and by one that was thrown away in the meantime.
             let mut both: BTreeSet<ResourceId> = BTreeSet::new();
             let mut gone: BTreeSet<ResourceId> = BTreeSet::new();
+            // Covered or released.
+            let mut away: BTreeSet<ResourceId> = BTreeSet::new();
             let mut last = None;
             let mut pinned = None;
             for r in trace.records() {
@@ -539,8 +540,10 @@ fn several_command_lists_are_open_for_a_queue() {
                         list,
                     } => {
                         let list = lists.entry((queue, list.unwrap())).or_default();
-                        assert!(!list.stale, "{scenario:?}, seed {seed}, {r:?}");
                         list.submitted += 1;
+                        let all_there = list.uses.iter().all(|id| !away.contains(id));
+                        let fine = list.submitted == 1 || all_there;
+                        assert!(fine, "{scenario:?}, seed {seed}, {r:?}");
                         count("submitted twice", list.submitted == 2);
                         count("together", last.replace(submission) == Some(submission));
                         let held = !list.uses.is_empty() && r.at_ns - list.since > 2_000_000_000;
@@ -562,9 +565,10 @@ fn several_command_lists_are_open_for_a_queue() {
                     }
                     Input::Covered { id, .. } | Input::Released { id } => {
                         gone.extend(both.take(&id));
-                        for list in lists.values_mut().filter(|l| l.submitted > 0) {
-                            list.stale |= list.uses.contains(&id);
-                        }
+                        away.insert(id);
+                    }
+                    Input::Uncovered { id, .. } => {
+                        away.remove(&id);
                     }
                     Input::Pinned { id } => {
                         count("pinned twice", pinned.replace(id) == Some(id));
@@ -572,6 +576,8 @@ fn several_command_lists_are_open_for_a_queue() {
                     _ => {}
                 }
             }
+            let open = lists.values().filter(|l| l.submitted == 0).count();
+            assert_eq!(open, 0, "{scenario:?}, seed {seed}");
         }
         let missing = |what: &&str| found.get(what).is_none_or(|n| *n == 0);
         let mut expected = vec![

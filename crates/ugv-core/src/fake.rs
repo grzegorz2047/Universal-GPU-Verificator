@@ -120,6 +120,8 @@ struct State {
     /// read. Without those that a later write has waited for: whoever waits for that
     /// write waits for them, too.
     reads: BTreeMap<PlacementId, QueuePlaces>,
+    /// The same for writes.
+    writes: BTreeMap<PlacementId, QueuePlaces>,
     next_heap: u64,
     next_placement: u64,
     /// Bytes of all heaps in each pool.
@@ -187,6 +189,7 @@ impl FakeBackend {
             heaps: BTreeMap::new(),
             placements: BTreeMap::new(),
             reads: BTreeMap::new(),
+            writes: BTreeMap::new(),
             next_heap: 1,
             next_placement: 1,
             used: vec![0; settings.pools.len()],
@@ -386,10 +389,9 @@ fn overwrite(units: &mut [Tag], new: Tag, after: &QueuePoints) {
     }
 }
 
-/// The queues whose last write to some of the units is not certain to be over, each with
-/// the position of the latest one.
-fn running_writes(units: &[Tag], after: &QueuePoints) -> QueuePlaces {
-    let mut found = QueuePlaces::new();
+/// Adds the queues whose last write to some of the units is not certain to be over, each
+/// with the position of the latest one.
+fn add_running_writes(found: &mut QueuePlaces, units: &[Tag], after: &QueuePoints) {
     for tag in units {
         if after[tag.queue as usize] < tag.point {
             let queue = QueueId(tag.queue);
@@ -399,7 +401,6 @@ fn running_writes(units: &[Tag], after: &QueuePoints) -> QueuePlaces {
             }
         }
     }
-    found
 }
 
 /// Checks a read, or a partial write, which leaves the rest of a unit as it was.
@@ -512,6 +513,7 @@ impl Backend for FakeBackend {
             let placed = s.placements.remove(&placement);
             let placed = placed.ok_or(invalid("unknown placement"))?;
             s.reads.remove(&placement);
+            s.writes.remove(&placement);
             if let Some(heap) = s.heaps.get_mut(&placed.heap) {
                 heap.placements -= 1;
             }
@@ -548,12 +550,20 @@ impl Backend for FakeBackend {
                         let mut early = s.reads.remove(&placement).unwrap_or_default();
                         early.retain(|(reader, at)| sees[reader.0 as usize] < *at);
                         let reads = early.iter().map(|early| (*early, Earlier::Reads));
-                        let writes = s.heaps.get(&placed.heap).map(|heap| {
-                            let units = &heap.units[placed.first..placed.end];
-                            running_writes(units, &sees)
-                        });
-                        let writes = writes.into_iter().flatten();
-                        let writes = writes.map(|early| (early, Earlier::Writes));
+                        let mut written = s.writes.remove(&placement).unwrap_or_default();
+                        written.retain(|(writer, at)| sees[writer.0 as usize] < *at);
+                        // Zeros and what was here before count, too.
+                        let mut writes = written.clone();
+                        if let Some(heap) = s.heaps.get(&placed.heap) {
+                            add_running_writes(
+                                &mut writes,
+                                &heap.units[placed.first..placed.end],
+                                &sees,
+                            );
+                        }
+                        written.push((queue, point));
+                        s.writes.insert(placement, written);
+                        let writes = writes.into_iter().map(|early| (early, Earlier::Writes));
                         for ((other, other_at), earlier) in reads.chain(writes) {
                             self.op(BackendOp::UnorderedWrite {
                                 queue,
