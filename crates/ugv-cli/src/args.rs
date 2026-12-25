@@ -28,7 +28,7 @@ enum Command {
         /// The file to write: text if it ends in `.jsonl`, otherwise binary.
         out: PathBuf,
         #[command(flatten)]
-        synth: Synth,
+        synth: Workload,
     },
     /// Rewrite a recording as text or as binary. Nothing is lost either way.
     Convert {
@@ -131,7 +131,7 @@ enum Size {
 }
 
 #[derive(Args)]
-struct Synth {
+struct Workload {
     /// Selects the workload.
     #[arg(long, default_value_t = 1)]
     seed: u64,
@@ -140,7 +140,7 @@ struct Synth {
     size: Size,
 }
 
-impl Synth {
+impl Workload {
     fn generate(&self) -> Recording {
         let settings = match self.size {
             Size::Quick => Streaming::quick(self.seed),
@@ -156,7 +156,7 @@ struct Source {
     #[arg(conflicts_with_all = ["seed", "size"])]
     recording: Option<PathBuf>,
     #[command(flatten)]
-    synth: Synth,
+    synth: Workload,
 }
 
 impl Source {
@@ -289,5 +289,16 @@ fn run(target: &dyn Target, command: Command) -> Result<bool, String> {
             rules: rules(file)?,
             json,
         }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::CommandFactory;
+
+    #[test]
+    fn the_command_line_is_consistent() {
+        Cli::command().debug_assert();
     }
 }

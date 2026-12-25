@@ -1,0 +1,164 @@
+//! The program from the outside.
+
+use serde_json::Value;
+use std::path::PathBuf;
+use std::process::{Command, Output};
+
+/// A directory for the files of one test.
+fn dir(name: &str) -> PathBuf {
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(name);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn ugv(args: &[&str]) -> Output {
+    let output = Command::new(env!("CARGO_BIN_EXE_ugv")).args(args).output();
+    output.unwrap()
+}
+
+fn text(output: &Output) -> String {
+    String::from_utf8(output.stdout.clone()).unwrap()
+}
+
+fn result(output: &Output) -> Value {
+    serde_json::from_slice::<Value>(&output.stdout).unwrap()["result"].clone()
+}
+
+fn status<'a>(result: &'a Value, rule: &str) -> &'a str {
+    let rules = result["verdict"]["rules"].as_array().unwrap();
+    let found = rules.iter().find(|r| r["name"] == rule).unwrap();
+    found["status"].as_str().unwrap()
+}
+
+const LAST_LIMIT: &str = "reaction to different memory behaviour is not simulated\n";
+
+#[test]
+fn a_replay_names_the_rule_and_the_exit_status_says_so() {
+    let good = ugv(&["replay", "--size", "quick"]);
+    assert_eq!(good.status.code(), Some(0), "{}", text(&good));
+    assert!(text(&good).ends_with(LAST_LIMIT));
+
+    let args = ["replay", "--size", "quick", "--json", "-"];
+    let bad = ugv(&[&args[..], &["--bug", "reuse-without-zeroing"]].concat());
+    assert_eq!(bad.status.code(), Some(1));
+    let result = result(&bad);
+    assert_eq!(status(&result, "clean-before-read"), "broken");
+    let violation = &result["verdict"]["violations"][0];
+    assert_eq!(violation["rule"], "clean-before-read");
+    assert!(violation["seq"].is_u64() && violation["resource"].is_u64());
+    assert!(!violation["recent"].as_array().unwrap().is_empty());
+}
+
+#[test]
+fn both_forms_of_a_recording_give_the_same_replay() {
+    let dir = dir("forms");
+    let path = |name: &str| dir.join(name).to_str().unwrap().to_owned();
+    let (first, text_form, second) = (path("a.ugv"), path("a.jsonl"), path("b.ugv"));
+    for args in [
+        ["synth", &first, "--size=quick"].as_slice(),
+        &["convert", &first, &text_form],
+        &["convert", &text_form, &second],
+    ] {
+        assert!(ugv(args).status.success(), "{args:?}");
+    }
+    assert_eq!(
+        std::fs::read(&first).unwrap(),
+        std::fs::read(&second).unwrap()
+    );
+    let replay = |file: &str| result(&ugv(&["replay", file, "--json", "-"]));
+    assert_eq!(replay(&first), replay(&text_form));
+}
+
+#[test]
+fn a_recording_without_code_is_judged_with_what_it_has() {
+    let example = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../docs/format-examples/minimal.jsonl"
+    );
+    let output = ugv(&["judge", example, "--json", "-"]);
+    assert_eq!(output.status.code(), Some(0));
+    let result = result(&output);
+    for (rule, expected) in [
+        ("reuse-after-fence", "passed"),
+        ("clean-before-read", "SKIPPED"),
+        ("reclaim-in-time", "SKIPPED"),
+        ("books-balance", "passed"),
+        ("bounded-work", "SKIPPED"),
+    ] {
+        assert_eq!(status(&result, rule), expected, "{rule}");
+    }
+
+    // The second slot comes 800 µs too early.
+    let early = std::fs::read_to_string(example)
+        .unwrap()
+        .replace("\"t\":900000", "\"t\":955000");
+    let mut lines: Vec<&str> = early.lines().collect();
+    lines.swap(4, 5);
+    let path = dir("judge").join("early.jsonl");
+    std::fs::write(&path, lines.join("\n")).unwrap();
+    let output = ugv(&["judge", path.to_str().unwrap()]);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(text(&output).contains("reuse-after-fence broken at sequence 3"));
+    assert!(text(&output).ends_with(LAST_LIMIT));
+}
+
+#[test]
+fn settings_switch_rules_off_and_change_limits() {
+    let path = dir("rules").join("rules.json");
+    let file = path.to_str().unwrap();
+    let replay = |bug: &str| {
+        let args = [
+            "replay", "--size", "quick", "--json", "-", "--rules", file, "--bug", bug,
+        ];
+        ugv(&args)
+    };
+    std::fs::write(
+        &path,
+        r#"{"rules":{"clean-before-read":{"enabled":false},"reclaim-in-time":{"within_ms":100000}}}"#,
+    )
+    .unwrap();
+    let output = replay("reuse-without-zeroing");
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(status(&result(&output), "clean-before-read"), "SKIPPED");
+    // The bug is only that something takes too long.
+    let output = replay("lost-revived-candidate");
+    assert_ne!(status(&result(&output), "reclaim-in-time"), "broken");
+
+    std::fs::write(&path, r#"{"rules":{"reclaim-on-time":{}}}"#).unwrap();
+    let output = replay("lost-revived-candidate");
+    assert_eq!(output.status.code(), Some(2));
+    let message = String::from_utf8(output.stderr).unwrap();
+    assert!(message.contains("`reclaim-on-time` is not a rule"));
+}
+
+#[test]
+fn a_recording_with_gaps_says_so_first() {
+    let path = dir("gaps").join("gaps.jsonl");
+    let example = include_str!("../../../docs/format-examples/minimal.jsonl");
+    std::fs::write(&path, example.replace("\"dropped\":0", "\"dropped\":7")).unwrap();
+    let output = ugv(&["judge", path.to_str().unwrap()]);
+    assert!(text(&output).starts_with("WARNING: the recorder dropped 7 records"));
+}
+
+#[test]
+fn damaged_files_are_refused_with_a_reason() {
+    let path = dir("damaged").join("damaged.ugv");
+    let mut bytes = include_bytes!("../../../docs/format-examples/minimal.ugv").to_vec();
+    bytes[300] ^= 1;
+    std::fs::write(&path, bytes).unwrap();
+    let output = ugv(&["judge", path.to_str().unwrap()]);
+    assert_eq!(output.status.code(), Some(2));
+    let message = String::from_utf8(output.stderr).unwrap();
+    assert!(message.contains("checksum"), "{message}");
+}
+
+#[test]
+fn a_comparison_writes_a_page_that_needs_nothing_else() {
+    let path = dir("compare").join("compare.html");
+    let args = ["compare", "--size", "quick", "--html"];
+    let output = ugv(&[&args[..], &[path.to_str().unwrap()]].concat());
+    assert_eq!(output.status.code(), Some(0));
+    let page = std::fs::read_to_string(&path).unwrap();
+    assert_eq!(page.matches("<svg").count(), 2);
+    assert!(page.contains("LIMITS") && !page.contains("http"));
+}
