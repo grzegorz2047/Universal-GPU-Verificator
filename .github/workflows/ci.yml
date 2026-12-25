@@ -54,6 +54,19 @@ jobs:
           grep "reuse-after-fence *broken" bad.txt
       - name: Compare two configurations
         run: ./target/release/ugv compare --a first-fit --b first-fit,grace-ms=1 --json compare.json --html compare.html
+      - name: Compare recorded runs of a program
+        run: |
+          for seed in 1 2 3; do
+            python3 examples/compare-runs/program.py $seed > log.txt
+            python3 examples/compare-runs/to_runs.py log.txt build=old > old$seed.jsonl
+            python3 examples/compare-runs/program.py 1$seed new > log.txt
+            python3 examples/compare-runs/to_runs.py log.txt build=new > new$seed.jsonl
+          done
+          compare="./target/release/ugv runs compare old1.jsonl new1.jsonl --same old2.jsonl old3.jsonl new2.jsonl new3.jsonl"
+          $compare --json runs.json --html runs.html | tee runs.txt
+          grep "free: from 5.* worse" runs.txt
+          if $compare --fail-if 'free worse by 5%' > failed.txt; then echo "the limit was not noticed"; exit 1; fi
+          grep "^FAILED: free" failed.txt
       - uses: actions/upload-artifact@v4
         with:
           name: reports-${{ matrix.os }}
@@ -61,6 +74,9 @@ jobs:
             calibrate.json
             compare.json
             compare.html
+            runs.json
+            runs.txt
+            runs.html
       - name: Keep the recordings of live runs if something failed
         if: failure()
         uses: actions/upload-artifact@v4
@@ -79,10 +95,14 @@ jobs:
       - uses: actions/download-artifact@v4
       - name: Compare the results byte by byte
         run: |
-          for report in calibrate compare; do
+          for report in calibrate compare runs; do
             for os in ubuntu-latest windows-latest; do
               jq .result "reports-$os/$report.json" > "$report-$os.json"
             done
             cmp "$report-ubuntu-latest.json" "$report-windows-latest.json"
             sha256sum "$report"-*.json
+          done
+          # What a reader sees has to be the same, too.
+          for file in runs.txt runs.html; do
+            cmp "reports-ubuntu-latest/$file" "reports-windows-latest/$file"
           done

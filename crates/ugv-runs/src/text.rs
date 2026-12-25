@@ -180,7 +180,7 @@ impl Gaps {
 
 impl RunReport {
     pub(crate) fn end(&self) -> &str {
-        self.end.as_deref().unwrap_or("none, the log was cut off")
+        self.end.as_deref().unwrap_or("not written, the log may be cut off")
     }
 }
 

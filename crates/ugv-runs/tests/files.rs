@@ -213,7 +213,7 @@ fn a_broken_line_is_a_warning_at_the_end_and_an_error_elsewhere() {
         text.contains("B: the last line is broken and was ignored"),
         "{text}"
     );
-    assert!(text.contains("none, the log was cut off"), "{text}");
+    assert!(text.contains("not written, the log may be cut off"), "{text}");
     assert_eq!(comparison.report.runs[1].progress, (0.0, 490.0));
     lines.swap(20, 51);
     let message = error(&lines.join("\n"));
@@ -469,7 +469,7 @@ fn the_end_of_each_run_is_shown_by_itself() {
     assert_eq!((high.value, high.progress), (700.0, Some(0.0)));
     let text = comparison.text();
     let part = text.split("5. HOW EACH RUN ENDED").nth(1).unwrap();
-    assert!(part.contains("This is not compared.\n  A: none, the log was cut off"));
+    assert!(part.contains("This is not compared.\n  A: not written, the log may be cut off"));
     assert!(
         part.contains("B: out of memory") && part.contains("after 990 MiB"),
         "{part}"

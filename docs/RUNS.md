@@ -42,7 +42,7 @@ are needed, and in the first line only `"ugv_run":1`.
 |---|---|
 | `values` | samples: names and numbers. A line can have one or many. `null` means that the value is not known from here to the next one |
 | `mark` | a named moment |
-| `end` | the end of the run, with the reason in free text. Without it, the report says that the log was cut off |
+| `end` | the end of the run, with the reason in free text. Without it, the report says that the log may be cut off |
 
 A key that is not in these tables is an error, so that a slip does not pass unnoticed.
 
@@ -98,42 +98,72 @@ longest pauses of each run, because they are often what matters.
 The part of the axis that both runs reached is divided into 100 steps, and each figure is
 averaged in every step. Two runs part at the first step from which their difference stays
 larger than the scatter, always on the same side, until the end of that part, for at least
-three steps. If that never happens, the report says "no difference that can be told from the
-scatter", and how large a difference it would have noticed.
+three steps. So the point is as exact as one step, a hundredth of the compared part. If that
+never happens, the report says "no difference that can be told from the scatter", and how
+large a difference it would have noticed.
 
-**With `--same`**, the scatter is measured between runs:
+A difference can also go away again, for example a peak that is over before the end. The
+report names the longest one for each figure, if it lasts for at least ten steps.
+
+**With further runs of each side**, the scatter is measured between runs:
 
 ```bash
-ugv runs compare a1.jsonl b1.jsonl --same a2.jsonl a3.jsonl b2.jsonl b3.jsonl
+ugv runs compare a1.jsonl b1.jsonl --same-a a2.jsonl a3.jsonl --same-b b2.jsonl b3.jsonl
 ```
 
-A further run belongs to the side with the same `settings`. The averages of all runs of A are
-then compared with those of all runs of B; the table and the curves still show the two runs
-themselves. The scatter is the standard deviation between runs of the same kind, in each step
-together with the five steps before and after it. The difference has to be larger than this
-deviation times a factor, which is so large that only one of a hundred pairs without a
-difference exceeds it (Student's t). With few runs it is large, because the scatter itself is
-not well known then:
+The averages of all runs of A are then compared with those of all runs of B; the table and
+the curves still show the two runs themselves. The scatter is the standard deviation between
+runs of the same kind, in each step together with the five steps before and after it. The
+difference has to be larger than this deviation times a factor, which is so large that only
+one of a hundred pairs without a difference exceeds it (Student's t). With few runs it is
+large, because the scatter itself is not well known then:
 
 | Runs of each side, with A and B | 2 | 3 | 4 | 5 |
 |---|---|---|---|---|
 | Factor | 9.9 | 3.8 | 2.6 | 2.1 |
 
-So three runs of each side are a good beginning. If A and B have the same settings, further
-runs with these settings only tell the scatter, and belong to neither side.
+So three runs of each side are a good beginning.
 
-**Without `--same`**, the report only knows how much a figure moves from sample to sample
-within one run. Two runs of the same program differ by more than that. So the point where
-they part then only says where to look: one run on each side proves little.
+If the settings of the two sides differ, `--same FILE...` is enough for all further runs:
+each belongs to the side with the same `settings`. If they fit both sides or none, `ugv`
+asks for `--same-a` and `--same-b`.
+
+**Without further runs**, the report only knows how much a figure moves from sample to sample
+within one run: the scatter is four times the mean distance of a sample from the straight
+line between its neighbours. Two runs of the same program differ by more than that. So the
+point where they part then only says where to look: one run on each side proves little.
+
+**Many figures.** One figure in a hundred looks different by chance alone, so 20 figures give
+a false difference in about one of five comparisons. The report says how many it checked, and
+how many differences chance alone would give.
+
+### How each run ended
+
+If one run got further, the rest of it is not compared. The report shows it for each run by
+itself: the last value of each figure, and the lowest and highest value of the whole run, with
+the progress where it was reached.
 
 ## Exit status
 
 0 if the comparison could be made, whatever it says, and 2 if not. For use in CI:
 
 ```bash
-ugv runs compare a1.jsonl b1.jsonl --same a2.jsonl a3.jsonl b2.jsonl b3.jsonl \
+ugv runs compare a1.jsonl b1.jsonl --same-a a2.jsonl a3.jsonl --same-b b2.jsonl b3.jsonl \
   --fail-if 'free worse by 5%'
 ```
 
 This gives 1 if the two part in the worse direction **and** the second run is worse by more
 than 5 % of the first one, on average from the point where they part.
+
+## Try it
+
+[`examples/compare-runs`](../examples/compare-runs) has a script that turns lines like
+`[12.5] free=300 loaded=1200` into this format, and a small program that writes such lines.
+
+```bash
+python3 examples/compare-runs/program.py 1 > log.txt
+```
+
+```bash
+python3 examples/compare-runs/to_runs.py log.txt build=old > old.jsonl
+```
