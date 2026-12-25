@@ -135,6 +135,9 @@ impl Target for ReferenceTarget {
             Bug::WriteIgnoresReads | Bug::WriteIgnoresWrites | Bug::WaitsInOrder => {
                 Scenario::Sharing
             }
+            // Here, resources go away while a list still uses them, or right after it was
+            // submitted again.
+            Bug::DiscardDropsOtherHolds | Bug::ResubmissionForgotten => Scenario::Sharing,
             _ => Scenario::Streaming,
         };
         let known = |bug: Bug| {

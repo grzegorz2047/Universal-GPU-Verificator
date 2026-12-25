@@ -69,6 +69,8 @@ struct World {
     covered: Vec<(Shared, ResourceId, bool)>,
     /// Pinned until the given frame. Contains those with two pins twice.
     pinned: Vec<Shared>,
+    /// Command lists that are submitted in the given frame.
+    held: Vec<(u64, QueueId, ListId)>,
     /// The queue with the long job, and when that is done.
     busy: Option<(QueueId, u64)>,
 }
@@ -95,7 +97,7 @@ enum Write {
 /// The work of a queue is sometimes split into two command lists. In some frames, all
 /// queues record their work at the same time and submit it afterwards. Some lists are
 /// submitted twice, where the second time can take longer, and some extra ones are thrown
-/// away.
+/// away. A few stay open for some frames, while what they use is released.
 ///
 /// Towards the end, one queue gets a job that takes several seconds, and no other
 /// work until it is done. The resources of that job die at once. The other queues
@@ -109,6 +111,7 @@ pub fn sharing(settings: Sharing) -> InputTrace {
         live: Vec::new(),
         covered: Vec::new(),
         pinned: Vec::new(),
+        held: Vec::new(),
         busy: None,
     };
     let queues = u64::from(settings.layout.queues.max(1));
@@ -186,6 +189,18 @@ impl World {
             let other = others[self.rng.below(count) as usize];
             self.write_twice(self.live[at].id, late, other);
         }
+        let held = std::mem::take(&mut self.held);
+        for (due, queue, list) in held {
+            // Nothing goes to a queue that has the long job.
+            if due <= frame && Some(queue) != busy {
+                self.submit(queue, &[list], false);
+            } else {
+                self.held.push((due, queue, list));
+            }
+        }
+        if self.rng.percent(10) {
+            self.hold(frame, late);
+        }
         let together = self.rng.percent(30);
         let mut recorded = Vec::new();
         for (at, uses) in uses.into_iter().enumerate() {
@@ -215,6 +230,26 @@ impl World {
             self.tape.event(500, upload);
             self.submit(queue, &[list], queue == late);
         }
+    }
+
+    /// Records a command list that is submitted a few frames later. Another one with the
+    /// same uses is thrown away at once.
+    fn hold(&mut self, frame: u64, queue: QueueId) {
+        let [kept, extra] = [(); 2].map(|()| self.tape.open());
+        for id in self.live.iter().rev().take(3).map(|r| r.id) {
+            for list in [kept, extra] {
+                let view = Input::FirstUse {
+                    id,
+                    queue,
+                    kind: UseKind::View,
+                    list: Some(list),
+                };
+                self.tape.event(500, view);
+            }
+        }
+        self.tape.discard(queue, extra);
+        let due = frame + self.rng.between(4, 20);
+        self.held.push((due, queue, kept));
     }
 
     /// Writes down what a queue does in a frame. Returns the command lists.
