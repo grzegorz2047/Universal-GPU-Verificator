@@ -5,7 +5,7 @@
 //! else in this crate reads the wall clock.
 #![allow(clippy::disallowed_methods)] // see above
 
-use crate::replay::{delays, refusals};
+use crate::replay::{Delays, delays, refusals};
 use crate::{
     BackendError, BackendOp, Call, Clock, Event, Factory, FakeBackend, FaultPlan, Harness,
     InputLog, Journal, Nanos, Observed, Observer, Subject, SyncPoints,
@@ -211,11 +211,6 @@ impl<W: Write + Send + 'static> Observer for Tap<W> {
                     let Some((_, submission, since)) = list.running.pop_front() else {
                         break;
                     };
-                    // Several lists that went there together are finished together.
-                    let next = list.running.front();
-                    if next.is_some_and(|(_, next, _)| *next == submission) {
-                        continue;
-                    }
                     let completed = Input::FenceCompleted {
                         queue,
                         submission,
@@ -400,7 +395,7 @@ struct Live<'a, W: Write + Send + 'static> {
     journal: &'a Journal,
     subject: &'a dyn Subject,
     tap: &'a Tap<W>,
-    delays: BTreeMap<(QueueId, SubmissionId), Nanos>,
+    delays: Delays,
     /// How far each thread has come in the script.
     progress: Vec<AtomicU64>,
     streamed_bytes: AtomicU64,
@@ -429,19 +424,20 @@ impl<W: Write + Send + 'static> Live<'_, W> {
                     thread::sleep(POLL);
                 }
             }
-            self.input(&task.input);
+            self.input(task.at_ns, &task.input);
             self.progress[thread].store(task.position + 1, Ordering::SeqCst);
         }
     }
 
-    fn input(&self, input: &Input) {
+    /// `at_ns` is its time in the script.
+    fn input(&self, at_ns: Nanos, input: &Input) {
         if let Input::ResourceCreated { desc, .. } = input {
             self.streamed_bytes.fetch_add(desc.bytes, Ordering::SeqCst);
         }
         if let Input::Submitted {
             queue, submission, ..
         } = *input
-            && let Some(&delay) = self.delays.get(&(queue, submission))
+            && let Some(&delay) = self.delays.get(&(queue, submission, at_ns))
         {
             self.backend.set_latency(queue, delay);
         }

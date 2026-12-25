@@ -109,6 +109,9 @@ enum Command {
         /// [default: 1].
         #[arg(long)]
         live_allow_mib: Option<u64>,
+        /// Write the recording of that run to this file.
+        #[arg(long)]
+        live_recording: Option<PathBuf>,
         /// Settings file for the rules.
         #[arg(long)]
         rules: Option<PathBuf>,
@@ -295,6 +298,7 @@ fn run(target: &dyn Target, command: Command) -> Result<bool, String> {
             clean_seeds,
             live_seconds,
             live_allow_mib,
+            live_recording,
             rules: file,
             json,
         } => calibrate::run(&calibrate::Request {
@@ -302,6 +306,7 @@ fn run(target: &dyn Target, command: Command) -> Result<bool, String> {
             bug_seeds,
             clean_seeds,
             live_seconds,
+            live_recording,
             live_allow_bytes: live_allow_mib.map(|mib| mib.saturating_mul(1 << 20)),
             rules: rules(file)?,
             json,

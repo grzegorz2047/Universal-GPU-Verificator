@@ -41,6 +41,6 @@ pub use journal::{
     StaleCause,
 };
 pub use playback::play_back;
-pub use replay::{ReplayConfig, ReplayError, ReplaySummary, replay};
+pub use replay::{HeapRequest, ReplayConfig, ReplayError, ReplaySummary, replay};
 pub use subject::{Factory, Harness, InputLog, MemoryReport, Subject};
 pub use sync::{SyncHook, SyncPoints};

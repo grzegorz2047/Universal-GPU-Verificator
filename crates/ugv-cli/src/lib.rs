@@ -17,7 +17,7 @@ mod run;
 mod target;
 
 pub use args::main_with;
-pub use live::{LiveComparison, LiveRun};
+pub use live::{FirstDifference, LiveComparison, LiveRun};
 pub use rules::RuleSettings;
 pub use run::{
     Checker, Deviation, Difference, Judged, Limits, Tolerance, judge_recording, largest_difference,

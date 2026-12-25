@@ -129,6 +129,8 @@ struct State {
     calls: BTreeMap<Call, u64>,
     failures: BTreeMap<(Call, u64), BackendError>,
     refusals: Vec<MemoryRefusal>,
+    /// The next requests for heaps and whether they are refused. Instead of `refusals`.
+    answers: Option<Vec<(PoolId, u64, bool)>>,
     faults: FaultPlan,
 }
 
@@ -192,6 +194,7 @@ impl FakeBackend {
             calls: BTreeMap::new(),
             failures: failures.map(|f| ((f.call, f.nth), f.error)).collect(),
             refusals: faults.refusals.clone(),
+            answers: None,
             faults,
         };
         Self {
@@ -216,6 +219,12 @@ impl FakeBackend {
     /// Adds periods without memory.
     pub fn refuse_memory(&self, periods: impl IntoIterator<Item = MemoryRefusal>) {
         self.lock().refusals.extend(periods);
+    }
+
+    /// Until the next call of this, requests for heaps are answered like the first one of
+    /// the same size in this list that is left. Others are granted if there is room.
+    pub(crate) fn answer_requests(&self, answers: Vec<(PoolId, u64, bool)>) {
+        self.lock().answers = Some(answers);
     }
 
     /// Lets the GPU work until `now`.
@@ -329,6 +338,16 @@ impl State {
         }
     }
 
+    fn refuses_heap(&mut self, now: Nanos, pool: PoolId, bytes: u64) -> bool {
+        let Some(answers) = &mut self.answers else {
+            return self.refuses(now, pool, bytes);
+        };
+        let same = answers
+            .iter()
+            .position(|(p, b, _)| (*p, *b) == (pool, bytes));
+        same.is_some_and(|i| answers.remove(i).2)
+    }
+
     fn refuses(&self, now: Nanos, pool: PoolId, bytes: u64) -> bool {
         self.refusals.iter().any(|r| {
             let here = r.pool.is_none_or(|p| p == pool);
@@ -411,7 +430,7 @@ impl Backend for FakeBackend {
                 return Err(invalid("empty heap"));
             }
             let left = self.left(s, pool)?;
-            if s.refuses(now, pool, bytes) || bytes > left {
+            if s.refuses_heap(now, pool, bytes) || bytes > left {
                 return Err(BackendError::OutOfMemory.into());
             }
             let heap = HeapId(s.next_heap);
