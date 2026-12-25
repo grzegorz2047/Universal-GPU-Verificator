@@ -8,7 +8,7 @@ mod watch;
 
 use attach_gpu_alloc::adapter::CacheTarget;
 use std::sync::{Arc, Mutex};
-use ugv_cli::{Checker, RuleSettings, Target};
+use ugv_cli::{Checker, LiveRun, RuleSettings, Target, judge_recording};
 use ugv_core::{
     BackendError, BackendOp, Call, Event, FailCall, FaultPlan, Observed, Observer, PlacementId,
     Profile, ReplayConfig, replay,
@@ -316,6 +316,24 @@ fn nonsense_does_no_harm() {
             found.pins_broken = 0;
             watch::assert_clean(&found, &format!("{config}, seed {seed}"));
             assert!(found.seen.placed > 10, "{config}, seed {seed}: {found:?}");
+        }
+    }
+}
+
+/// The cache says which memory each command list uses. So a recording of it leaves nothing
+/// open, although textures get new memory while older ones with the same name still exist.
+#[test]
+fn a_recording_leaves_nothing_open() {
+    let rules = RuleSettings::default();
+    for config in CacheTarget.configs() {
+        let checker = Checker::new(&CacheTarget, &config, None, &rules).unwrap();
+        let run = LiveRun::record(&checker, 1).unwrap();
+        let verdict = judge_recording(&run.recording, &CacheTarget, &rules).unwrap();
+        assert_eq!(verdict.violations, []);
+        assert_eq!(verdict.open_cases, []);
+        for rule in [Rule::ReuseAfterFence, Rule::ReclaimInTime] {
+            let status = verdict.status(rule);
+            assert!(matches!(status, Some(Status::Passed { .. })), "{status:?}");
         }
     }
 }

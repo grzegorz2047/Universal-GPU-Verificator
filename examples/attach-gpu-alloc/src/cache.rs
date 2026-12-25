@@ -19,7 +19,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use ugv_core::{
     Access, AccessKind, Backend, BackendError, Clock, OutcomeSink, Placement, PlacementId, Work,
 };
-use ugv_trace::{HeapId, Outcome, PoolId, QueueId, ResourceId, Settings};
+use ugv_trace::{HeapId, ListId, Outcome, PoolId, QueueId, ResourceId, Settings};
 
 /// The name of a texture in the cache.
 pub type Key = u64;
@@ -304,6 +304,13 @@ impl TextureCache {
         }
         if let Some(texture) = self.all.get_mut(&number) {
             texture.open += 1;
+            self.device.outcomes.report(Outcome::SlotUsed {
+                resource: ResourceId(key),
+                queue: QueueId(list.0 as u32),
+                list: ListId::new(list.1),
+                heap: texture.block.memory().heap,
+                offset: texture.block.offset(),
+            });
         }
         let recorded = self.lists.entry(list).or_default();
         if std::mem::take(&mut recorded.submitted) {
