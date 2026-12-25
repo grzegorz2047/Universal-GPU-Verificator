@@ -79,6 +79,8 @@ struct Tap<W: Write + Send + 'static> {
     recorder: Arc<Recorder<W>>,
     /// The application's submissions of each queue.
     queues: Vec<Mutex<Submissions>>,
+    /// When the last maintenance step began, as recorded.
+    last_step: AtomicU64,
 }
 
 #[derive(Default)]
@@ -95,6 +97,9 @@ impl<W: Write + Send + 'static> Tap<W> {
         self.recorder.input(now, input);
         if let Input::Submitted { queue, submission } = *input {
             self.submissions(queue).current = Some((submission, now));
+        }
+        if *input == Input::Maintenance {
+            self.last_step.store(now, Ordering::SeqCst);
         }
     }
 
@@ -223,6 +228,7 @@ pub fn run_and_record<W: Write + Send + 'static>(
     let tap = Arc::new(Tap {
         recorder: recorder.clone(),
         queues: (0..queues).map(|_| Mutex::default()).collect(),
+        last_step: AtomicU64::new(0),
     });
     let journal = Arc::new(Journal::new(clock.clone(), vec![tap.clone()]));
     let backend = Arc::new(FakeBackend::new(
@@ -338,8 +344,9 @@ impl<W: Write + Send + 'static> Live<'_, W> {
                 self.tap.record(self.clock.now(), &Input::Maintenance);
             }
             self.subject.maintain();
-            let now = self.clock.now();
-            if now >= snapshots * config.snapshot_ns {
+            // A replay decides by the recorded beginning of the step, too. The end
+            // can be past the mark in a step that began before it.
+            if self.tap.last_step.load(Ordering::SeqCst) >= snapshots * config.snapshot_ns {
                 snapshots += 1;
                 let memory = self.subject.memory();
                 self.journal
@@ -351,7 +358,7 @@ impl<W: Write + Send + 'static> Live<'_, W> {
                     })));
             }
             // A step that took too long is not made up for.
-            step = (step + 1).max(now / config.step_ns);
+            step = (step + 1).max(self.clock.now() / config.step_ns);
         }
     }
 }
