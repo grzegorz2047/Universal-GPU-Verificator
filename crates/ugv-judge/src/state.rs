@@ -50,8 +50,8 @@ struct Placed {
     stale: Option<StaleCause>,
     /// The last zeroing copy that ran into its writes, for the same reason.
     race: Option<Work>,
-    /// The resource whose recorded, unsubmitted use refers to it.
-    recorded_for: Option<Owner>,
+    /// The resources whose recorded uses refer to it. A buffer can hold several.
+    recorded_for: BTreeSet<Owner>,
     /// The last reads on every queue since the last write.
     reads: Points,
     /// The last reads that a write ran into, to report each once.
@@ -587,7 +587,7 @@ impl State {
                 resource,
                 stale: None,
                 race: None,
-                recorded_for: None,
+                recorded_for: BTreeSet::new(),
                 reads: Points::default(),
                 overwritten: Points::default(),
             },

@@ -57,7 +57,9 @@ impl Observer for Pen {
                 notes.current.pop();
             }
             Observed::Input(input) => {
-                if let Input::Submitted { queue, submission } = *input
+                if let Input::Submitted {
+                    queue, submission, ..
+                } = *input
                     && let Some(current) = notes.current.last_mut()
                 {
                     *current = Some((queue, submission));

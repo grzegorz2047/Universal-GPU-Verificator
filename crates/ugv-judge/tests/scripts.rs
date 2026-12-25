@@ -7,7 +7,7 @@ use ugv_core::{
 };
 use ugv_judge::{Judge, JudgeConfig, Rule, Status, Verdict};
 use ugv_trace::{
-    Content, HeapId, Input, Kind, Memory, Offset, Outcome, PoolId, QueueId, ResourceDesc,
+    Content, HeapId, Input, Kind, ListId, Memory, Offset, Outcome, PoolId, QueueId, ResourceDesc,
     ResourceId, Snapshot, SubmissionId, UseKind,
 };
 
@@ -1326,6 +1326,7 @@ fn viewed(id: u64) -> Input {
         id: ResourceId(id),
         queue: Q0,
         kind: UseKind::View,
+        list: None,
     }
 }
 
@@ -1334,6 +1335,7 @@ fn a_pin_after_the_release_counts_if_the_resource_is_used_again() {
     let uploaded = Input::WholeUpload {
         id: ResourceId(1),
         queue: Q0,
+        list: None,
     };
     for used in [viewed(1), uploaded] {
         for pin_first in [false, true] {
@@ -1450,9 +1452,18 @@ fn memory_figures_are_compared_only_with_what_is_listed() {
 
 // Rule 1, uses that are recorded but not submitted
 
+const THROWN_AWAY: Input = Input::Discarded {
+    queue: Q0,
+    list: None,
+};
+
 fn submitted(queue: QueueId) -> Input {
     let submission = SubmissionId(9);
-    Input::Submitted { queue, submission }
+    Input::Submitted {
+        queue,
+        submission,
+        list: None,
+    }
 }
 
 /// Resource 1 is in use, and more work with it has been recorded for queue 0.
@@ -1525,7 +1536,7 @@ fn a_submission_that_is_refused_because_of_the_free_counts() {
 #[test]
 fn a_recorded_use_is_over_without_a_submission() {
     let ends: [fn(&Script); 4] = [
-        |s| s.told(Input::Discarded { queue: Q0 }, |_| {}),
+        |s| s.told(THROWN_AWAY, |_| {}),
         // The submission failed, and the code gave up.
         |s| {
             s.told(submitted(Q0), |s| {
@@ -1653,7 +1664,7 @@ fn rule_3_waits_for_the_submission_of_recorded_work() {
         s.idle(500);
         s.clean();
         if discarded {
-            s.told(Input::Discarded { queue: Q0 }, |_| {});
+            s.told(THROWN_AWAY, |_| {});
         } else {
             s.told(submitted(Q0), |s| {
                 s.submit(Q0, 2, 1, AccessKind::Read, [0, 0]);
@@ -1731,7 +1742,7 @@ fn rule_3_waits_for_a_use_that_the_code_may_have_recorded() {
     for record in uses {
         let s = Script::new();
         record(&s);
-        kept_until(&s, |s| s.told(Input::Discarded { queue: Q0 }, |_| {}));
+        kept_until(&s, |s| s.told(THROWN_AWAY, |_| {}));
         let s = Script::new();
         record(&s);
         kept_until(&s, |s| s.told(submitted(Q0), submit_other));
@@ -1884,6 +1895,187 @@ fn code_may_submit_a_use_at_once() {
     s.stage(Stage::Maintain, free_one);
     s.told(submitted(Q0), submit_other);
     s.clean();
+}
+
+// Command lists
+
+fn in_list(number: u64, input: Input) -> Input {
+    let named = ListId::new(number);
+    let mut input = input;
+    match &mut input {
+        Input::FirstUse { list, .. }
+        | Input::WholeUpload { list, .. }
+        | Input::Submitted { list, .. }
+        | Input::Discarded { list, .. } => *list = named,
+        _ => {}
+    }
+    input
+}
+
+/// Resource 1 is in use, and a list that uses it is open. Another list of the queue ends.
+fn another_list_ends(end: Input) -> Script {
+    let s = one_in_use();
+    s.told(in_list(1, viewed(1)), |_| {});
+    s.told(in_list(2, viewed(2)), |s| {
+        s.slot(2, 8192, 4096);
+        s.place(2, 8192, 4096);
+    });
+    s.told(in_list(2, end), |s| {
+        if matches!(end, Input::Submitted { .. }) {
+            s.submit(Q0, 2, 2, AccessKind::Read, [0, 0]);
+            s.known(Q0, [2, 0]);
+        }
+    });
+    s
+}
+
+#[test]
+fn a_list_keeps_its_uses_when_another_one_ends() {
+    for end in [submitted(Q0), THROWN_AWAY] {
+        let s = another_list_ends(end);
+        s.told(released(1), |s| s.ended(1));
+        kept_until(&s, |s| s.told(in_list(1, THROWN_AWAY), |_| {}));
+
+        let s = another_list_ends(end);
+        s.stage(Stage::Maintain, free_one);
+        s.clean();
+        s.told(in_list(1, submitted(Q0)), submit_other);
+        assert_eq!(s.times(Rule::ReuseAfterFence), 1, "{end:?}");
+    }
+}
+
+#[test]
+fn a_submission_ends_only_the_uses_of_its_list() {
+    // Both lists use the resource, and the fence of the first one is over.
+    let s = one_recorded();
+    s.told(in_list(2, viewed(1)), |_| {});
+    s.told(in_list(2, submitted(Q0)), |s| {
+        s.submit(Q0, 2, 1, AccessKind::Read, [0, 0]);
+        s.known(Q0, [2, 0]);
+    });
+    s.stage(Stage::Maintain, free_one);
+    s.clean();
+    s.told(submitted(Q0), submit_other);
+    assert_eq!(s.times(Rule::ReuseAfterFence), 1);
+}
+
+#[test]
+fn memory_that_two_lists_lost_is_one_violation() {
+    let s = one_recorded();
+    s.told(in_list(2, viewed(1)), |_| {});
+    s.stage(Stage::Maintain, free_one);
+    s.told(submitted(Q0), submit_other);
+    s.told(in_list(2, submitted(Q0)), |s| {
+        s.submit(Q0, 3, 9, AccessKind::Read, [0, 0]);
+    });
+    assert_eq!(s.times(Rule::ReuseAfterFence), 1);
+}
+
+#[test]
+fn a_list_holds_nothing_after_its_submission() {
+    // It can be submitted again, but only if the application keeps its resources.
+    let submit = |point: u64| {
+        move |s: &Script| {
+            s.submit(Q0, point, 1, AccessKind::Read, [0, 0]);
+            s.reached(Q0, point);
+            s.known(Q0, [point, 0]);
+        }
+    };
+    let again = |s: &Script| {
+        s.told(in_list(1, viewed(1)), |_| {});
+        s.told(in_list(1, submitted(Q0)), submit(2));
+        s.told(in_list(1, submitted(Q0)), submit(3));
+    };
+    let s = one_in_use();
+    again(&s);
+    s.stage(Stage::Maintain, free_one);
+    // The work that runs is not touched by this.
+    s.told(in_list(1, THROWN_AWAY), |_| {});
+    s.clean();
+    let s = one_in_use();
+    again(&s);
+    s.told(released(1), |s| s.ended(1));
+    s.idle(120);
+    assert_eq!(s.times(Rule::ReclaimInTime), 1);
+}
+
+#[test]
+fn a_late_list_ends_with_the_next_submission_of_the_queue() {
+    // The code collects lists and submits them together with a later one.
+    let s = one_in_use();
+    s.told(in_list(1, viewed(1)), |_| {});
+    s.told(in_list(1, submitted(Q0)), |_| {});
+    s.told(released(1), |s| s.ended(1));
+    kept_until(&s, |s| {
+        s.told(in_list(2, submitted(Q0)), |s| {
+            s.submit(Q0, 2, 1, AccessKind::Read, [0, 0]);
+            s.reached(Q0, 2);
+        });
+    });
+}
+
+/// Resources 1 and 2 share a buffer over the whole heap, and recorded work uses both.
+fn two_in_a_buffer() -> Script {
+    let s = Script::new();
+    s.call(|s| {
+        s.place(1, 0, 1 << 20);
+        s.slot(1, 0, 4096);
+        s.slot(2, 4096, 4096);
+    });
+    s.told(viewed(1), |_| {});
+    s.told(viewed(2), |_| {});
+    s
+}
+
+/// Resources move to a buffer in another heap, and the old one goes.
+fn move_to_another_buffer(s: &Script, moved: &[u64]) {
+    let (heap, bytes) = (HeapId(2), 1 << 20);
+    let pool = PoolId(0);
+    s.stage(Stage::Maintain, |s| {
+        s.op(BackendOp::HeapCreated { pool, heap, bytes });
+        s.report(Outcome::HeapCreated { pool, heap, bytes });
+        s.op(BackendOp::Placed {
+            placement: PlacementId(2),
+            heap,
+            offset: 0,
+            bytes,
+        });
+        for &id in moved {
+            s.report(Outcome::SlotAllocated {
+                resource: ResourceId(id),
+                heap,
+                offset: id * 4096,
+                bytes: 4096,
+            });
+        }
+        s.free(1, 0, 4096);
+        s.free(2, 4096, 4096);
+        s.unplace(1);
+    });
+}
+
+#[test]
+fn resources_may_move_from_one_buffer_to_another() {
+    let s = two_in_a_buffer();
+    move_to_another_buffer(&s, &[1, 2]);
+    s.told(submitted(Q0), |s| {
+        s.submit(Q0, 1, 2, AccessKind::Read, [0, 0]);
+    });
+    s.clean();
+}
+
+#[test]
+fn each_resource_that_is_lost_with_a_buffer_counts() {
+    for (moved, lost) in [(2, 1), (1, 2)] {
+        let s = two_in_a_buffer();
+        move_to_another_buffer(&s, &[moved]);
+        s.told(submitted(Q0), |s| {
+            s.submit(Q0, 1, 2, AccessKind::Read, [0, 0]);
+        });
+        assert_eq!(s.times(Rule::ReuseAfterFence), 1);
+        let violation = &s.verdict().violations[0];
+        assert_eq!(violation.resource, Some(ResourceId(lost)));
+    }
 }
 
 // Rule 1, writes that do not wait for reads
