@@ -262,6 +262,7 @@ dependencies = [
  "ugv-core",
  "ugv-judge",
  "ugv-reference",
+ "ugv-runs",
  "ugv-trace",
 ]
 
@@ -285,6 +286,15 @@ name = "ugv-reference"
 version = "0.1.0"
 dependencies = [
  "ugv-core",
+ "ugv-trace",
+]
+
+[[package]]
+name = "ugv-runs"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
  "ugv-trace",
 ]
 

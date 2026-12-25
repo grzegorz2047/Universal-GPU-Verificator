@@ -4,7 +4,8 @@ use crate::compare::{Comparison, Side, rows};
 use crate::report::{LIMITS, SnapshotReport, dropped_warning, mib};
 use std::fmt::Write as _;
 
-const STYLE: &str = include_str!("page.css");
+/// The style sheet of all pages.
+pub(crate) const STYLE: &str = include_str!("page.css");
 const SCRIPT: &str = include_str!("page.js");
 
 const WIDTH: f64 = 860.0;

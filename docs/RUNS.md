@@ -64,7 +64,7 @@ more.
 ### What is refused, and what is only counted
 
 * **A total that falls**, a time that goes back by more than 5 s, a second first line, and
-  anything after the `end` mean that the program started again or that two logs were mixed.
+  anything more than 5 s after the `end` mean that the program started again or that two logs were mixed.
   The file is refused with the number of the line. If the program did start again, add the
   number of the part to the name: `log.jsonl#1`, `log.jsonl#2`.
 * Lines that are up to 5 s late are sorted, and counted.
@@ -107,15 +107,20 @@ scatter", and how large a difference it would have noticed.
 ugv runs compare a1.jsonl b1.jsonl --same a2.jsonl a3.jsonl b2.jsonl b3.jsonl
 ```
 
-A further run belongs to the side with the same `settings`. In each step, the report takes
-the standard deviation between runs of the same kind, together with the five steps before
-and after it, and multiplies it by a factor: so large that two runs without a difference
-exceed it in one of a hundred cases (Student's t). With few runs the factor is large, because
-the scatter itself is not well known then:
+A further run belongs to the side with the same `settings`. The averages of all runs of A are
+then compared with those of all runs of B; the table and the curves still show the two runs
+themselves. The scatter is the standard deviation between runs of the same kind, in each step
+together with the five steps before and after it. The difference has to be larger than this
+deviation times a factor, which is so large that only one of a hundred pairs without a
+difference exceeds it (Student's t). With few runs it is large, because the scatter itself is
+not well known then:
 
-| Further runs | 2 | 3 | 4 | 6 | 8 |
-|---|---|---|---|---|---|
-| Factor | 14.0 | 8.3 | 6.5 | 5.2 | 4.7 |
+| Runs of each side, with A and B | 2 | 3 | 4 | 5 |
+|---|---|---|---|---|
+| Factor | 9.9 | 3.8 | 2.6 | 2.1 |
+
+So three runs of each side are a good beginning. If A and B have the same settings, further
+runs with these settings only tell the scatter, and belong to neither side.
 
 **Without `--same`**, the report only knows how much a figure moves from sample to sample
 within one run. Two runs of the same program differ by more than that. So the point where
@@ -126,7 +131,8 @@ they part then only says where to look: one run on each side proves little.
 0 if the comparison could be made, whatever it says, and 2 if not. For use in CI:
 
 ```bash
-ugv runs compare a1.jsonl b1.jsonl --same a2.jsonl b2.jsonl --fail-if 'free worse by 5%'
+ugv runs compare a1.jsonl b1.jsonl --same a2.jsonl a3.jsonl b2.jsonl b3.jsonl \
+  --fail-if 'free worse by 5%'
 ```
 
 This gives 1 if the two part in the worse direction **and** the second run is worse by more

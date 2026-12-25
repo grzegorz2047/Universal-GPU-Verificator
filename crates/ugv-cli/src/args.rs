@@ -1,10 +1,11 @@
-use crate::{RuleSettings, Target, calibrate, compare, judge, replay};
+use crate::{RuleSettings, Target, calibrate, compare, judge, replay, runs};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use std::fs::File;
 use std::io::{BufReader, BufWriter, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use ugv_core::Profile;
+use ugv_runs::Bound;
 use ugv_trace::Recording;
 use ugv_trace::synth::Scenario;
 
@@ -75,6 +76,9 @@ enum Command {
         json: Option<PathBuf>,
     },
     /// Replay a workload in two configurations and compare their memory.
+    ///
+    /// This runs code: one recording, two configurations of the code under test. To
+    /// compare what a real program wrote down about itself in two runs, use `runs compare`.
     Compare {
         #[command(flatten)]
         source: Source,
@@ -93,6 +97,11 @@ enum Command {
         /// Write a page with charts to this file.
         #[arg(long)]
         html: Option<PathBuf>,
+    },
+    /// Work with what a real program wrote down about itself while it ran.
+    Runs {
+        #[command(subcommand)]
+        command: Runs,
     },
     /// Check the harness itself, and the code under test, over many seeds.
     Calibrate {
@@ -118,6 +127,41 @@ enum Command {
         /// Write JSON to this file, or to standard output for `-`.
         #[arg(long)]
         json: Option<PathBuf>,
+    },
+}
+
+#[derive(Subcommand)]
+enum Runs {
+    /// Compare two runs of a real program at equal progress.
+    ///
+    /// This runs no code and applies no rules: it reads two logs, for example from before
+    /// and after a change. docs/RUNS.md describes them. `ugv compare` is something else:
+    /// it replays one recording in two configurations.
+    ///
+    /// Exit status: 0 if the comparison could be made, whatever it says, 1 if a limit
+    /// of --fail-if was exceeded, 2 if the two could not be compared.
+    Compare {
+        /// The first run. `log.jsonl#2` is the second start of the program in one file.
+        a: PathBuf,
+        /// The second run.
+        b: PathBuf,
+        /// More runs, each with the same settings as the first or the second one. They
+        /// tell how much two runs differ without any change.
+        #[arg(long, num_args = 1..)]
+        same: Vec<PathBuf>,
+        /// The total that measures the progress, or `time` [default: what the files say].
+        #[arg(long)]
+        axis: Option<String>,
+        /// Exit with 1 if the second run is worse by more than this, and by more than the
+        /// scatter: 'NAME worse by 5%'.
+        #[arg(long)]
+        fail_if: Vec<Bound>,
+        /// Write JSON to this file, or to standard output for `-`.
+        #[arg(long)]
+        json: Option<PathBuf>,
+        /// Write a page with curves to this file.
+        #[arg(long)]
+        html: Option<PathBuf>,
     },
 }
 
@@ -290,6 +334,25 @@ fn run(target: &dyn Target, command: Command) -> Result<bool, String> {
             recording: source.load()?,
             configs: [config(a, 0)?, config(b, 1)?],
             rules: rules(file)?,
+            json,
+            html,
+        }),
+        Command::Runs {
+            command:
+                Runs::Compare {
+                    a,
+                    b,
+                    same,
+                    axis,
+                    fail_if,
+                    json,
+                    html,
+                },
+        } => runs::run(&runs::Request {
+            sides: [a, b],
+            same,
+            axis,
+            bounds: fail_if,
             json,
             html,
         }),

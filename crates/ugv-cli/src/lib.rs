@@ -14,6 +14,7 @@ mod replay;
 mod report;
 mod rules;
 mod run;
+mod runs;
 mod target;
 
 pub use args::main_with;
