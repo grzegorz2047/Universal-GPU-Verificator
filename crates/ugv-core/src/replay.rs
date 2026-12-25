@@ -1,6 +1,6 @@
 use crate::{
-    Event, Factory, FakeBackend, FakeConfig, FaultPlan, Harness, Journal, MemoryRefusal, Nanos,
-    Observed, Observer, OutcomeSink, Stage, Subject, Switch, SyncHook, SyncPoints, VirtualClock,
+    Event, Factory, FakeBackend, FaultPlan, Harness, Journal, MemoryRefusal, Nanos, Observed,
+    Observer, OutcomeSink, Stage, Subject, Switch, SyncHook, SyncPoints, VirtualClock,
 };
 use std::any::Any;
 use std::collections::BTreeMap;
@@ -12,12 +12,15 @@ use std::sync::mpsc::{RecvTimeoutError, channel};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
 use std::thread;
 use std::time::Duration;
-use ugv_trace::{Input, InputTrace, Outcome, QueueId, Snapshot, SubmissionId};
+use ugv_trace::{Content, Input, InputTrace, Outcome, QueueId, Snapshot, SubmissionId};
 
 const MS: Nanos = 1_000_000;
 
 /// The longest recording that is accepted: one day.
 const MAX_LENGTH: Nanos = 24 * 60 * 60 * 1000 * MS;
+
+/// Numbers of queues above this are taken for damage.
+const MAX_QUEUES: u32 = 1024;
 
 /// How to replay a recording.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -28,8 +31,8 @@ pub struct ReplayConfig {
     pub snapshot_ns: Nanos,
     /// How long maintenance goes on after the last input, before shutdown.
     pub settle_ns: Nanos,
-    /// The fake GPU.
-    pub fake: FakeConfig,
+    /// How long work takes if the recording does not say it.
+    pub latency_ns: Nanos,
     /// What goes wrong, in addition to what the recording contains.
     pub faults: FaultPlan,
 }
@@ -40,7 +43,7 @@ impl Default for ReplayConfig {
             step_ns: 10 * MS,
             snapshot_ns: 2000 * MS,
             settle_ns: 3000 * MS,
-            fake: FakeConfig::default(),
+            latency_ns: 4 * MS,
             faults: FaultPlan::default(),
         }
     }
@@ -68,8 +71,11 @@ pub struct ReplaySummary {
 pub enum ReplayError {
     /// The recording claims to be longer than one day.
     TooLong,
-    /// The recording uses a queue that the fake GPU does not have.
-    UnknownQueue(QueueId),
+    /// The recording uses a queue with an absurdly high number.
+    TooManyQueues,
+    /// The recording lacks something without which there is nothing to replay. It
+    /// can still be judged as it is.
+    Missing(Content),
     /// The code under test panicked.
     Panicked {
         /// The sequence number of the input that was handed over last.
@@ -83,7 +89,13 @@ impl fmt::Display for ReplayError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::TooLong => write!(f, "the recording is longer than one day"),
-            Self::UnknownQueue(q) => write!(f, "the recording uses {q}, which does not exist"),
+            Self::TooManyQueues => write!(f, "the recording has more than {MAX_QUEUES} queues"),
+            Self::Missing(content) => write!(
+                f,
+                "the recording contains no {}, so there is nothing to replay; \
+                 it can only be judged as it is",
+                content.name()
+            ),
             Self::Panicked { seq, message } => {
                 write!(
                     f,
@@ -114,7 +126,11 @@ pub(crate) fn delays(inputs: &InputTrace) -> BTreeMap<(QueueId, SubmissionId), N
 /// memory is taken to be short from just before it until 20 ms after.
 pub(crate) fn refusals(inputs: &InputTrace) -> Vec<MemoryRefusal> {
     let refusal = |at: Nanos, input: &Input| match *input {
-        Input::OutOfMemory { requested_bytes } => Some(MemoryRefusal {
+        Input::OutOfMemory {
+            pool,
+            requested_bytes,
+        } => Some(MemoryRefusal {
+            pool: Some(pool),
             from: at.saturating_sub(MS),
             until: at + 20 * MS,
             at_least: requested_bytes,
@@ -135,16 +151,30 @@ pub fn replay(
     factory: &Factory<'_>,
     observers: &[Arc<dyn Observer>],
 ) -> Result<ReplaySummary, ReplayError> {
-    for r in inputs.records() {
-        if r.at_ns > MAX_LENGTH {
-            return Err(ReplayError::TooLong);
-        }
-        if let Input::FirstUse { queue, .. }
-        | Input::WholeUpload { queue, .. }
-        | Input::Submitted { queue, .. } = r.what
-            && queue.0 >= config.fake.queues
-        {
-            return Err(ReplayError::UnknownQueue(queue));
+    if inputs.records().iter().any(|r| r.at_ns > MAX_LENGTH) {
+        return Err(ReplayError::TooLong);
+    }
+    let queues = inputs.queues();
+    if queues > MAX_QUEUES {
+        return Err(ReplayError::TooManyQueues);
+    }
+    let has = |f: fn(&Input) -> bool| inputs.records().iter().any(|r| f(&r.what));
+    for (content, found) in [
+        (
+            Content::Resources,
+            has(|i| matches!(i, Input::ResourceCreated { .. })),
+        ),
+        (
+            Content::Uses,
+            has(|i| matches!(i, Input::FirstUse { .. } | Input::WholeUpload { .. })),
+        ),
+        (
+            Content::Submissions,
+            has(|i| matches!(i, Input::Submitted { .. })),
+        ),
+    ] {
+        if !found {
+            return Err(ReplayError::Missing(content));
         }
     }
     let clock = Arc::new(VirtualClock::new());
@@ -155,7 +185,9 @@ pub fn replay(
     let backend = Arc::new(FakeBackend::new(
         clock.clone(),
         journal.clone(),
-        config.fake,
+        inputs.settings().clone(),
+        queues,
+        config.latency_ns,
         config.faults.clone(),
     ));
     backend.refuse_memory(refusals(inputs));
@@ -175,6 +207,8 @@ pub fn replay(
             SyncPoints::new(switcher.clone())
         };
         let subject: Arc<dyn Subject> = Arc::from(factory(Harness {
+            settings: inputs.settings().clone(),
+            queues,
             clock: clock.clone(),
             backend: backend.clone(),
             outcomes: journal.clone(),

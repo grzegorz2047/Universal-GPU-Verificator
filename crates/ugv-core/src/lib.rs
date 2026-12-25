@@ -10,6 +10,9 @@
 //! [`Subject`] is the adapter through which the harness drives such code, and
 //! [`replay`] does it.
 //!
+//! A recording that already contains decisions, made by code in any language, can
+//! also be shown to the observers as it is: [`play_back`].
+//!
 //! Replay takes inputs only. Outcomes are a different type and do not fit:
 //!
 //! ```compile_fail,E0308
@@ -24,17 +27,19 @@ mod fake;
 mod faults;
 mod journal;
 pub mod live;
+mod playback;
 mod replay;
 mod subject;
 mod sync;
 
 pub use backend::{Access, AccessKind, Backend, BackendError, Placement, PlacementId, Work};
 pub use clock::{Clock, Nanos, VirtualClock};
-pub use fake::{FakeBackend, FakeConfig, MAX_QUEUES};
+pub use fake::FakeBackend;
 pub use faults::{Call, FailCall, FaultPlan, LateFence, MemoryRefusal, Profile, Switch};
 pub use journal::{
     BackendOp, Event, Journal, Observed, Observer, OutcomeSink, QueuePoints, Stage, StaleCause,
 };
+pub use playback::play_back;
 pub use replay::{ReplayConfig, ReplayError, ReplaySummary, replay};
 pub use subject::{Factory, Harness, MemoryReport, Subject};
 pub use sync::{SyncHook, SyncPoints};

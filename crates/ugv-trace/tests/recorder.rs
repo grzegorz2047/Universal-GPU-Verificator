@@ -4,11 +4,12 @@ use std::io::{self, Write};
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, channel};
 use std::thread;
-use ugv_trace::{DEFAULT_MEMORY_BYTES, Input, Recorder, Recording, ResourceId};
+use ugv_trace::{DEFAULT_MEMORY_BYTES, Input, Recorder, Recording, ResourceId, Settings};
 
 #[test]
 fn many_threads_lose_nothing_that_is_not_counted() {
-    let recorder = Arc::new(Recorder::new(Vec::new(), DEFAULT_MEMORY_BYTES).unwrap());
+    let recorder =
+        Arc::new(Recorder::new(Vec::new(), &Settings::default(), DEFAULT_MEMORY_BYTES).unwrap());
     let threads: Vec<_> = (0..8u64)
         .map(|t| {
             let recorder = Arc::clone(&recorder);
@@ -57,7 +58,11 @@ impl Write for Stuck {
 #[test]
 fn a_stuck_disk_drops_records_and_does_not_block() {
     let (release, wait) = channel();
-    let recorder = Recorder::new(Stuck(wait, Vec::new()), 64 << 10).unwrap();
+    // The header is written before the threads start.
+    for _ in 0..8 {
+        release.send(()).unwrap();
+    }
+    let recorder = Recorder::new(Stuck(wait, Vec::new()), &Settings::default(), 64 << 10).unwrap();
     for i in 0..10_000 {
         recorder.input(i, &Input::Pinned { id: ResourceId(i) });
     }

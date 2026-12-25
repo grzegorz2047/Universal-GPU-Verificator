@@ -1,9 +1,13 @@
+use serde::{Deserialize, Serialize};
 use std::fmt;
 
 macro_rules! id {
     ($(#[$doc:meta])* $name:ident, $inner:ty, $prefix:literal) => {
         $(#[$doc])*
-        #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+        #[derive(
+            Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+        )]
+        #[serde(transparent)]
         pub struct $name(pub $inner);
 
         impl fmt::Display for $name {
@@ -19,8 +23,12 @@ id!(
     ResourceId, u64, "r"
 );
 id!(
-    /// A hardware queue.
+    /// A queue. Queues are numbered from 0.
     QueueId, u32, "q"
+);
+id!(
+    /// A memory pool: its position in the list of pools in the settings.
+    PoolId, u32, "pool"
 );
 id!(
     /// A piece of work the application submitted, unique within a recording.
@@ -35,7 +43,8 @@ id!(
 ///
 /// Recordings never contain absolute addresses. Code that has one converts it
 /// with [`Offset::from_base`] and only the difference is stored.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
 pub struct Offset(u64);
 
 impl Offset {

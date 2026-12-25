@@ -3,7 +3,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
-use ugv_core::live::{LiveConfig, run_and_record};
+use ugv_core::live::{LiveConfig, run_and_record, settings};
 use ugv_core::*;
 use ugv_trace::synth::{Streaming, streaming};
 use ugv_trace::*;
@@ -17,7 +17,7 @@ struct Naive {
 
 #[derive(Default)]
 struct State {
-    sizes: BTreeMap<ResourceId, u64>,
+    sizes: BTreeMap<ResourceId, (PoolId, u64)>,
     slots: BTreeMap<ResourceId, (HeapId, PlacementId, u64)>,
     work: BTreeMap<QueueId, Vec<Access>>,
     signaled: BTreeMap<QueueId, u64>,
@@ -48,8 +48,8 @@ impl Naive {
         if let Some((_, placement, _)) = state.slots.get(&id) {
             return Some(*placement);
         }
-        let bytes = *state.sizes.get(&id)?;
-        let heap = self.harness.backend.create_heap(bytes).ok()?;
+        let (pool, bytes) = *state.sizes.get(&id)?;
+        let heap = self.harness.backend.create_heap(pool, bytes).ok()?;
         let placement = Placement {
             heap,
             offset: 0,
@@ -67,7 +67,7 @@ impl Subject for Naive {
         let state = &mut *self.state.lock().unwrap();
         let (id, queue, kind) = match *input {
             Input::ResourceCreated { id, desc } => {
-                state.sizes.insert(id, desc.bytes);
+                state.sizes.insert(id, (desc.pool, desc.bytes));
                 return;
             }
             Input::Covered { id, .. } | Input::Released { id } => return self.free(state, id),
@@ -139,7 +139,7 @@ fn a_replay_repeats_itself() {
     let trace = streaming(Streaming::quick(5));
     let run = |profile| {
         let config = ReplayConfig {
-            faults: FaultPlan::seeded(profile, 5, 6_000_000_000),
+            faults: FaultPlan::seeded(profile, 5, 1, 6_000_000_000),
             ..ReplayConfig::default()
         };
         replay(&trace, &config, &Naive::build, &[]).unwrap()
@@ -214,13 +214,15 @@ fn a_forced_switch_runs_maintenance_on_another_thread() {
         let (points, seen) = (h.points, seen.clone());
         Box::new(Pointed { points, seen })
     };
-    let id = ResourceId(1);
-    let input = |seq| Recorded {
-        seq,
-        at_ns: 0,
-        what: Input::Pinned { id },
-    };
-    let trace = InputTrace::new((0..10).map(input).collect(), 0);
+    // The least that can be replayed, and enough hits.
+    let file = r#"{"ugv":1}
+        {"type":"resource-created","id":1,"desc":{"bytes":4096}}
+        {"type":"first-use","id":1,"queue":0,"kind":"view"}
+        {"type":"submitted","queue":0,"submission":1}"#;
+    let pinned = "\n{\"type\":\"pinned\",\"id\":1}".repeat(7);
+    let trace = Recording::read(format!("{file}{pinned}").as_bytes())
+        .unwrap()
+        .inputs;
     let config = ReplayConfig {
         settle_ns: 0,
         faults: FaultPlan {
@@ -242,12 +244,14 @@ fn a_forced_switch_runs_maintenance_on_another_thread() {
 
 #[test]
 fn a_live_run_can_be_recorded_and_replayed() {
-    let mut settings = Streaming::quick(2);
-    settings.duration_ms = 600;
-    settings.small = 200;
-    settings.large = 1;
-    let script = streaming(settings);
-    let recorder = Arc::new(Recorder::new(Vec::new(), DEFAULT_MEMORY_BYTES).unwrap());
+    let script = streaming(Streaming {
+        duration_ms: 600,
+        small: 200,
+        large: 1,
+        ..Streaming::quick(2)
+    });
+    let recorder =
+        Arc::new(Recorder::new(Vec::new(), &settings(&script), DEFAULT_MEMORY_BYTES).unwrap());
     let config = LiveConfig {
         snapshot_ns: 200_000_000,
         ..LiveConfig::default()
@@ -271,4 +275,60 @@ fn a_live_run_can_be_recorded_and_replayed() {
         &[],
     )
     .unwrap();
+}
+
+#[test]
+fn a_recording_without_uses_cannot_be_replayed() {
+    let file = include_bytes!("../../../docs/format-examples/minimal.jsonl");
+    let inputs = Recording::read(&file[..]).unwrap().inputs;
+    let error = replay(&inputs, &ReplayConfig::default(), &Naive::build, &[]).unwrap_err();
+    assert_eq!(error, ReplayError::Missing(Content::Resources));
+}
+
+#[test]
+fn a_recording_can_be_shown_as_it_is() {
+    #[derive(Default)]
+    struct Ops(Mutex<Vec<BackendOp>>);
+    impl Observer for Ops {
+        fn observe(&self, event: &Event) {
+            if let Observed::Op(op) = &event.what {
+                self.0.lock().unwrap().push(op.clone());
+            }
+        }
+    }
+    let file = include_bytes!("../../../docs/format-examples/minimal.jsonl");
+    let recording = Recording::read(&file[..]).unwrap();
+    let ops = Arc::new(Ops::default());
+    let watch: [Arc<dyn Observer>; 1] = [ops.clone()];
+    play_back(&recording, &watch);
+    let (queue, point) = (QueueId(0), 1);
+    let first = PlacementId(1);
+    let ops = ops.0.lock().unwrap();
+    assert!(matches!(ops[0], BackendOp::Placed { placement, .. } if placement == first));
+    // Without uses, the submission is taken to use all there is.
+    let accesses = vec![Access {
+        placement: first,
+        kind: AccessKind::Touch,
+    }];
+    let after = vec![0];
+    assert_eq!(
+        ops[1],
+        BackendOp::Submitted {
+            queue,
+            point,
+            accesses,
+            after
+        }
+    );
+    assert_eq!(ops[3], BackendOp::Unplaced { placement: first });
+    let finished = vec![1];
+    let value = 1;
+    assert_eq!(
+        ops[5],
+        BackendOp::FenceObserved {
+            queue,
+            value,
+            finished
+        }
+    );
 }

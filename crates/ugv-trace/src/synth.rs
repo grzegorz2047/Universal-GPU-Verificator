@@ -4,40 +4,123 @@
 //! texture streaming does to an allocator, and copy no particular application.
 
 use crate::{
-    Class, Input, InputTrace, Offset, QueueId, Recorded, ResourceDesc, ResourceId, Rng,
-    SubmissionId, UseKind,
+    Input, InputTrace, Kind, Memory, Offset, Pool, PoolAccess, PoolId, QueueId, Recorded,
+    ResourceDesc, ResourceId, Rng, Settings, SubmissionId, UseKind,
 };
 use std::collections::{BTreeMap, VecDeque};
 
 /// The queue that draws. It can do everything.
-pub const DIRECT: QueueId = QueueId(0);
-/// The queue that only copies.
-pub const COPY: QueueId = QueueId(1);
+pub const MAIN: QueueId = QueueId(0);
 
 const MS: u64 = 1_000_000;
 const PAGE: u64 = 4096;
 
+/// The kind of a resource that is drawn to, which is project-defined.
+const TARGET: Kind = Kind::Other(1);
+
+/// The system that a workload runs on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Layout {
+    /// The name shown in reports.
+    pub name: &'static str,
+    /// The allocation unit, which is also the least alignment.
+    pub unit_bytes: u64,
+    /// Number of queues: one for everything, a second one for copies, all others
+    /// for compute.
+    pub queues: u32,
+    /// Factor for the size of everything, compared to the first layout.
+    pub scale: u64,
+}
+
+impl Layout {
+    /// The layouts that are tested.
+    pub const ALL: [Self; 3] = [
+        Self {
+            name: "4 KiB units, 2 queues, 2 pools",
+            unit_bytes: 4 << 10,
+            queues: 2,
+            scale: 1,
+        },
+        Self {
+            name: "64 KiB units, 3 queues, 2 pools",
+            unit_bytes: 64 << 10,
+            queues: 3,
+            scale: 4,
+        },
+        Self {
+            name: "2 MiB units, 1 queue, 1 shared pool",
+            unit_bytes: 2 << 20,
+            queues: 1,
+            scale: 64,
+        },
+    ];
+
+    /// One of [`Layout::ALL`], in turn.
+    pub fn of_seed(seed: u64) -> Self {
+        Self::ALL[(seed % 3) as usize]
+    }
+
+    fn copy_queue(self) -> QueueId {
+        QueueId(self.queues.min(2) - 1)
+    }
+
+    fn settings(self) -> Settings {
+        let pool = |name: &str, access| Pool {
+            name: name.to_owned(),
+            bytes: (4 << 30) * self.scale,
+            access,
+        };
+        let pools = if self.queues == 1 {
+            vec![pool("shared", PoolAccess::Shared)]
+        } else {
+            let upload = pool("upload", PoolAccess::CpuVisible);
+            vec![pool("device", PoolAccess::DeviceOnly), upload]
+        };
+        let queue = |i| match i {
+            0 => "main".to_owned(),
+            1 => "copy".to_owned(),
+            _ => format!("compute-{}", i - 1),
+        };
+        let contains = ["resources", "uses", "submissions", "fences"];
+        Settings {
+            producer: concat!("ugv synth ", env!("CARGO_PKG_VERSION")).to_owned(),
+            unit_bytes: self.unit_bytes,
+            alignment: self.unit_bytes,
+            heap_bytes: (16 << 20) * self.scale,
+            pools,
+            queues: (0..self.queues).map(queue).collect(),
+            contains: Some(contains.map(str::to_owned).into()),
+            kinds: BTreeMap::from([(1, "synth.target".to_owned())]),
+            ..Settings::default()
+        }
+    }
+}
+
 /// Settings of [`streaming`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Streaming {
+    /// The system.
+    pub layout: Layout,
     /// Selects the workload.
     pub seed: u64,
     /// Length in milliseconds.
     pub duration_ms: u64,
-    /// Number of small textures, up to 256 KiB each.
+    /// Number of small textures, up to 256 KiB each before scaling.
     pub small: u64,
-    /// Number of large resources, 1 to 16 MiB each.
+    /// Number of large resources, 1 to 16 MiB each before scaling.
     pub large: u64,
-    /// How much the application keeps in use before it releases the oldest.
+    /// How much the application keeps in use before it releases the oldest,
+    /// before scaling.
     pub live_bytes: u64,
-    /// Size of the address space the resources share.
+    /// Size of the address space the resources share, before scaling.
     pub address_space: u64,
 }
 
 impl Streaming {
-    /// Half a minute with 30,000 small textures.
+    /// Half a minute with 30,000 small textures, in the first layout.
     pub fn full(seed: u64) -> Self {
         Self {
+            layout: Layout::ALL[0],
             seed,
             duration_ms: 30_000,
             small: 30_000,
@@ -47,9 +130,11 @@ impl Streaming {
         }
     }
 
-    /// A few seconds with 1,500 small textures, for running many seeds.
+    /// A few seconds with 1,500 small textures, for running many seeds. The seed
+    /// also selects the layout.
     pub fn quick(seed: u64) -> Self {
         Self {
+            layout: Layout::of_seed(seed),
             seed,
             duration_ms: 6_000,
             small: 1_500,
@@ -126,9 +211,9 @@ impl Tape {
         list.push_back((done, completed));
     }
 
-    fn finish(mut self) -> InputTrace {
+    fn finish(mut self, layout: Layout) -> InputTrace {
         self.advance(u64::MAX);
-        InputTrace::new(self.records, 0)
+        InputTrace::new(layout.settings(), self.records, 0)
     }
 }
 
@@ -161,7 +246,7 @@ struct World {
 
 /// Texture streaming: bursts of small textures over a steady trickle, a few
 /// large resources, ranges that overlap, resources that come back, periods in
-/// which the system has no memory, one direct and one copy queue.
+/// which the system has no memory.
 pub fn streaming(settings: Streaming) -> InputTrace {
     let mut rng = Rng::new(settings.seed);
     let frame_ns = 16_666_667;
@@ -185,14 +270,16 @@ pub fn streaming(settings: Streaming) -> InputTrace {
     for (frame, (small, large)) in plan.into_iter().enumerate() {
         world.tape.advance(frame as u64 * frame_ns);
         while refusals.next_if(|at| *at <= world.tape.now).is_some() {
-            let requested_bytes = 1 << 20;
-            world
-                .tape
-                .event(1_000, Input::OutOfMemory { requested_bytes });
+            let requested_bytes = (1 << 20) * settings.layout.scale;
+            let refused = Input::OutOfMemory {
+                pool: PoolId(0),
+                requested_bytes,
+            };
+            world.tape.event(1_000, refused);
         }
         world.frame(small, large);
     }
-    world.tape.finish()
+    world.tape.finish(settings.layout)
 }
 
 /// How many small and large resources each frame creates.
@@ -231,6 +318,15 @@ fn plan_pressure(rng: &mut Rng, duration_ms: u64) -> Vec<u64> {
 }
 
 impl World {
+    fn copy(&self) -> QueueId {
+        self.settings.layout.copy_queue()
+    }
+
+    /// The smallest texture.
+    fn page(&self) -> u64 {
+        PAGE * self.settings.layout.scale
+    }
+
     fn frame(&mut self, small: u64, large: u64) {
         self.release_oldest();
         let mut copies = false;
@@ -243,9 +339,9 @@ impl World {
             let bytes = if i < small {
                 self.small_size()
             } else {
-                self.rng.between(1, 16) << 20
+                (self.rng.between(1, 16) << 20) * self.settings.layout.scale
             };
-            copies |= self.create(bytes);
+            copies |= self.create(bytes, i >= small);
         }
         for _ in 0..self.rng.below(4) {
             copies |= self.come_back();
@@ -263,7 +359,7 @@ impl World {
                 500,
                 Input::FirstUse {
                     id,
-                    queue: COPY,
+                    queue: self.copy(),
                     kind,
                 },
             );
@@ -272,7 +368,7 @@ impl World {
         self.pins();
         if copies {
             let delay = self.rng.between(500_000, 4 * MS);
-            self.tape.submit(COPY, delay);
+            self.tape.submit(self.copy(), delay);
         }
         for part in 0..self.rng.between(1, 2) {
             if part > 0
@@ -281,7 +377,17 @@ impl World {
                 self.view(id);
             }
             let delay = self.rng.between(2 * MS, 14 * MS);
-            self.tape.submit(DIRECT, delay);
+            self.tape.submit(MAIN, delay);
+        }
+        for queue in (2..self.settings.layout.queues).map(QueueId) {
+            if self.rng.percent(50)
+                && let Some(id) = self.any_in_use()
+            {
+                let kind = UseKind::View;
+                self.tape.event(500, Input::FirstUse { id, queue, kind });
+                let delay = self.rng.between(MS, 20 * MS);
+                self.tape.submit(queue, delay);
+            }
         }
     }
 
@@ -289,7 +395,7 @@ impl World {
         // 4 KiB to 256 KiB in powers of two, mostly at the lower end, some with
         // a tail of small mips.
         let power = self.rng.below(7).min(self.rng.below(7));
-        let base = PAGE << power;
+        let base = self.page() << power;
         let tail = if self.rng.percent(30) { base / 4 } else { 0 };
         base + tail
     }
@@ -317,7 +423,7 @@ impl World {
             500,
             Input::FirstUse {
                 id,
-                queue: DIRECT,
+                queue: MAIN,
                 kind,
             },
         );
@@ -325,17 +431,18 @@ impl World {
 
     /// Creates a resource, gives it a range and uses it for the first time.
     /// Returns true if the copy queue has work now.
-    fn create(&mut self, bytes: u64) -> bool {
+    fn create(&mut self, bytes: u64, large: bool) -> bool {
         let id = ResourceId(self.next_id);
         self.next_id += 1;
-        let desc = self.describe(bytes);
+        let desc = self.describe(bytes, large);
         self.tape.event(2_000, Input::ResourceCreated { id, desc });
 
-        let space = self.settings.address_space;
-        let pages = bytes.next_multiple_of(PAGE);
+        let page = self.page();
+        let space = self.settings.address_space * self.settings.layout.scale;
+        let pages = bytes.next_multiple_of(page);
         // Mostly the next free range, sometimes one that was used before.
         if self.rng.percent(30) {
-            self.cursor = self.rng.below(space / PAGE) * PAGE;
+            self.cursor = self.rng.below(space / page) * page;
         }
         if self.cursor + pages > space {
             self.cursor = 0;
@@ -358,30 +465,41 @@ impl World {
         self.live_bytes += pages;
         self.in_use.push_back(id);
         self.take_range(id, start, start + pages);
-        self.first_use(id, desc.class)
+        self.first_use(id, desc.kind)
     }
 
-    fn describe(&mut self, bytes: u64) -> ResourceDesc {
-        let class = match self.rng.below(100) {
-            0..80 => Class::Texture,
-            80..88 => Class::RenderTarget,
-            88..92 => Class::DepthStencil,
-            _ => Class::Buffer,
+    fn describe(&mut self, bytes: u64, large: bool) -> ResourceDesc {
+        let layout = self.settings.layout;
+        let kind = match self.rng.below(100) {
+            0..80 => Kind::Texture,
+            80..92 => TARGET,
+            _ => Kind::Buffer,
         };
-        let width = if class == Class::Buffer {
-            bytes as u32
+        let memory = match self.rng.below(100) {
+            0..50 if large => Memory::Dedicated,
+            50..55 if large => Memory::PageMapped,
+            _ => Memory::Placed,
+        };
+        let width = 1 << (bytes.ilog2() / 2);
+        let (width, height) = if kind == Kind::Buffer {
+            (0, 0)
         } else {
-            1 << (bytes.ilog2() / 2)
+            (width, (bytes / u64::from(width)) as u32)
         };
-        let height = (bytes / u64::from(width)).max(1) as u32;
         ResourceDesc {
             bytes,
-            alignment: if bytes > 256 << 10 { 64 << 10 } else { PAGE },
-            class,
+            alignment: if large {
+                layout.unit_bytes.max(64 << 10)
+            } else {
+                layout.unit_bytes
+            },
+            kind,
+            memory,
+            pool: PoolId(u32::from(kind == Kind::Buffer && layout.queues > 1)),
             width,
             height,
-            depth: 1,
-            mips: if class == Class::Texture {
+            depth: u32::from(kind != Kind::Buffer),
+            mips: if kind == Kind::Texture {
                 width.ilog2() as u8 + 1
             } else {
                 1
@@ -413,17 +531,22 @@ impl World {
         self.owners.insert(start, (end, id));
     }
 
-    fn first_use(&mut self, id: ResourceId, class: Class) -> bool {
-        let streamed = matches!(class, Class::Texture | Class::Buffer);
+    fn first_use(&mut self, id: ResourceId, kind: Kind) -> bool {
+        let streamed = kind != TARGET;
         if streamed && self.rng.percent(75) {
-            self.tape
-                .event(3_000, Input::WholeUpload { id, queue: COPY });
+            self.tape.event(
+                3_000,
+                Input::WholeUpload {
+                    id,
+                    queue: self.copy(),
+                },
+            );
             self.to_view.push(id);
             return true;
         }
         if streamed && self.rng.percent(40) {
             self.tape
-                .event(3_000, Input::WholeUpload { id, queue: DIRECT });
+                .event(3_000, Input::WholeUpload { id, queue: MAIN });
             return false;
         }
         let kind = match self.rng.below(10) {
@@ -435,7 +558,7 @@ impl World {
             500,
             Input::FirstUse {
                 id,
-                queue: DIRECT,
+                queue: MAIN,
                 kind,
             },
         );
@@ -472,8 +595,13 @@ impl World {
         self.tape.event(500, Input::Uncovered { id, by });
         self.take_range(id, start, start + bytes);
         if self.rng.percent(40) {
-            self.tape
-                .event(3_000, Input::WholeUpload { id, queue: COPY });
+            self.tape.event(
+                3_000,
+                Input::WholeUpload {
+                    id,
+                    queue: self.copy(),
+                },
+            );
             self.to_view.push(id);
             return true;
         }
@@ -512,7 +640,7 @@ impl World {
 
     /// Releases the oldest resources until the application's limit is met.
     fn release_oldest(&mut self) {
-        while self.live_bytes > self.settings.live_bytes {
+        while self.live_bytes > self.settings.live_bytes * self.settings.layout.scale {
             let Some(id) = self.in_use.pop_front() else {
                 return;
             };
@@ -546,13 +674,14 @@ impl World {
 }
 
 /// `waiting` resources that all died but are held back by one submission on the
-/// direct queue that does not finish, while the copy queue goes on with a steady
+/// main queue that does not finish, while the copy queue goes on with a steady
 /// trickle: every 10 ms, two resources are created and the previous two released.
 ///
 /// Used to measure how the work of a maintenance step depends on the number of
 /// waiting resources.
 pub fn waiting_plateau(seed: u64, waiting: u64, steps: u64) -> InputTrace {
     const STEP: u64 = 10 * MS;
+    let layout = Layout::ALL[0];
     let mut rng = Rng::new(seed);
     let mut tape = Tape::new();
     let mut next_id = 1;
@@ -564,7 +693,9 @@ pub fn waiting_plateau(seed: u64, waiting: u64, steps: u64) -> InputTrace {
         let desc = ResourceDesc {
             bytes,
             alignment: PAGE,
-            class: Class::Texture,
+            kind: Kind::Texture,
+            memory: Memory::Placed,
+            pool: PoolId(0),
             width: 64,
             height: (bytes / 64) as u32,
             depth: 1,
@@ -577,11 +708,11 @@ pub fn waiting_plateau(seed: u64, waiting: u64, steps: u64) -> InputTrace {
     };
     let held: Vec<ResourceId> = (0..waiting).map(|_| create(&mut tape, &mut rng)).collect();
     for &id in &held {
-        tape.event(100, Input::WholeUpload { id, queue: DIRECT });
+        tape.event(100, Input::WholeUpload { id, queue: MAIN });
     }
     // Long enough for everything below, whatever the seed.
     let plateau = waiting * 200 + steps * STEP + 20 * MS;
-    tape.submit(DIRECT, plateau);
+    tape.submit(MAIN, plateau);
     // They die in random order, so that sorting them is real work.
     let mut order = held;
     for i in (1..order.len()).rev() {
@@ -599,13 +730,19 @@ pub fn waiting_plateau(seed: u64, waiting: u64, steps: u64) -> InputTrace {
         }
         for _ in 0..2 {
             let id = create(&mut tape, &mut rng);
-            tape.event(500, Input::WholeUpload { id, queue: COPY });
+            tape.event(
+                500,
+                Input::WholeUpload {
+                    id,
+                    queue: layout.copy_queue(),
+                },
+            );
             previous.push(id);
         }
-        tape.submit(COPY, MS);
+        tape.submit(layout.copy_queue(), MS);
     }
     for id in previous {
         tape.event(500, Input::Released { id });
     }
-    tape.finish()
+    tape.finish(layout)
 }
