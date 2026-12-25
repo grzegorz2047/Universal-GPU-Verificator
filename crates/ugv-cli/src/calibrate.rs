@@ -14,7 +14,7 @@ use std::sync::Arc;
 use ugv_core::live::{self, LiveConfig, SystemClock, run_and_record};
 use ugv_core::{Clock, Factory, FaultPlan, Profile, ReplayConfig, replay};
 use ugv_judge::{Rule, Status, Verdict};
-use ugv_trace::synth::{Layout, Streaming, streaming};
+use ugv_trace::synth::{Layout, Scenario, Streaming, streaming};
 use ugv_trace::{DEFAULT_MEMORY_BYTES, InputTrace, Recorder, Recording, Snapshot};
 
 pub(crate) struct Request<'a> {
@@ -32,6 +32,9 @@ const REQUIRED_PERCENT: u64 = 80;
 
 /// A replay may differ this much from the live run it was recorded from.
 const LIVE_TOLERANCE_PERCENT: f64 = 3.0;
+
+/// The name of the workload of rule 5.
+const WORK: &str = "waiting";
 
 const PASSED: &str = "passed";
 const FAILED: &str = "FAILED";
@@ -70,6 +73,7 @@ struct BugReport {
     name: &'static str,
     /// Added after the judge was finished, by somebody else.
     blind: bool,
+    workload: &'static str,
     faults: &'static str,
     expected_rule: &'static str,
     seeds: u64,
@@ -86,6 +90,7 @@ struct BugReport {
 #[derive(Serialize)]
 struct CleanReport {
     seeds: u64,
+    workloads: Vec<&'static str>,
     faults: Vec<&'static str>,
     /// Replays that were checked.
     runs: u64,
@@ -109,6 +114,7 @@ struct Coverage {
 struct Example {
     seed: u64,
     config: String,
+    workload: &'static str,
     faults: &'static str,
     error: Option<String>,
     verdict: VerdictReport,
@@ -137,18 +143,14 @@ fn broken_rules(verdict: &Verdict) -> impl Iterator<Item = Rule> {
 }
 
 /// Replays the quick workload of `seed` with the faults of `profile`.
-fn run_quick(seed: u64, profile: Profile, checker: &Checker<'_>) -> Judged {
-    let settings = Streaming::quick(seed);
+fn run_quick(seed: u64, scenario: Scenario, profile: Profile, checker: &Checker<'_>) -> Judged {
+    let inputs = scenario.quick(seed);
+    let duration = scenario.quick_duration_ns();
     let config = ReplayConfig {
-        faults: FaultPlan::seeded(
-            profile,
-            seed,
-            settings.layout.queues,
-            settings.duration_ms * 1_000_000,
-        ),
+        faults: FaultPlan::seeded(profile, seed, inputs.queues(), duration),
         ..ReplayConfig::default()
     };
-    checker.replay(&streaming(settings), &config)
+    checker.replay(&inputs, &config)
 }
 
 pub(crate) fn run(request: &Request<'_>) -> Result<bool, String> {
@@ -273,13 +275,18 @@ fn try_bug(bug: &KnownBug, checkers: &[Checker<'_>], seeds: u64) -> BugReport {
         if bug.rule == Rule::BoundedWork {
             return checker.work(seed).ok().map(|v| broken_rules(&v).collect());
         }
-        let judged = run_quick(seed, bug.profile, checker);
+        let judged = run_quick(seed, bug.scenario, bug.profile, checker);
         let rules: Vec<Rule> = broken_rules(&judged.verdict).collect();
         judged.summary.ok().map(|_| rules)
     });
     let mut report = BugReport {
         name: bug.name,
         blind: bug.blind,
+        workload: if bug.rule == Rule::BoundedWork {
+            WORK
+        } else {
+            bug.scenario.name()
+        },
         faults: bug.profile.name(),
         expected_rule: bug.rule.name(),
         seeds,
@@ -311,17 +318,19 @@ fn check_clean(
     let mut jobs = Vec::new();
     for seed in 1..=seeds {
         for config in 0..checkers.len() {
-            jobs.extend(Profile::ALL.map(|profile| (seed, config, Some(profile))));
+            for scenario in Scenario::ALL {
+                jobs.extend(Profile::ALL.map(|p| (seed, config, Some((scenario, p)))));
+            }
             // Rule 5 has workloads of its own.
             jobs.push((seed, config, None));
         }
     }
     let results = parallel(jobs.len(), |index| {
-        let (seed, config, profile) = jobs[index];
+        let (seed, config, run) = jobs[index];
         let checker = &checkers[config];
-        match profile {
-            Some(profile) => {
-                let judged = run_quick(seed, profile, checker);
+        match run {
+            Some((scenario, profile)) => {
+                let judged = run_quick(seed, scenario, profile, checker);
                 let error = judged.summary.err();
                 (Some(judged.verdict), error)
             }
@@ -335,15 +344,16 @@ fn check_clean(
     let mut alarms = 0;
     let mut work_alarms = 0;
     let mut example = None;
-    for ((seed, config, profile), (verdict, error)) in jobs.iter().zip(results) {
+    for ((seed, config, run), (verdict, error)) in jobs.iter().zip(results) {
         let broken = verdict.iter().flat_map(broken_rules).count() > 0;
         if broken || error.is_some() {
             alarms += 1;
-            work_alarms += u64::from(profile.is_none());
+            work_alarms += u64::from(run.is_none());
             example.get_or_insert_with(|| Example {
                 seed: *seed,
                 config: configs[*config].clone(),
-                faults: profile.map_or("none, workload of rule 5", Profile::name),
+                workload: run.map_or(WORK, |(scenario, _)| scenario.name()),
+                faults: run.map_or(Profile::None, |(_, p)| p).name(),
                 error: error.map(|e| e.to_string()),
                 verdict: VerdictReport::new(verdict.as_ref().unwrap_or(&Verdict {
                     rules: Vec::new(),
@@ -363,6 +373,7 @@ fn check_clean(
     let runs = jobs.len() as u64;
     let report = CleanReport {
         seeds,
+        workloads: Scenario::ALL.iter().map(|s| s.name()).collect(),
         faults: Profile::ALL.iter().map(|p| p.name()).collect(),
         runs,
         alarms,
@@ -388,11 +399,12 @@ fn check_clean(
         .map(|(r, _)| r.name())
         .partition(|name| rules.enabled(name));
     let mut detail = format!(
-        "{} alarms in {} runs: {seeds} seeds, {} configurations, {} kinds of faults, \
-         {} memory layouts",
+        "{} alarms in {} runs: {seeds} seeds, {} configurations, {} workloads, \
+         {} kinds of faults, {} memory layouts",
         alarms - work_alarms,
         runs - seeds * checkers.len() as u64,
         checkers.len(),
+        Scenario::ALL.len(),
         Profile::ALL.len(),
         Layout::ALL.len()
     );
@@ -422,7 +434,8 @@ fn check_repeatable(checkers: &[Checker<'_>]) -> Check {
     const SEEDS: usize = 20;
     let same = parallel(SEEDS, |index| {
         let checker = turn(checkers, index);
-        let run = || run_quick(index as u64 + 1, Profile::Everything, checker);
+        let scenario = Scenario::ALL[index % Scenario::ALL.len()];
+        let run = || run_quick(index as u64 + 1, scenario, Profile::Everything, checker);
         run() == run()
     });
     let count = same.iter().filter(|s| **s).count();
@@ -530,16 +543,17 @@ fn text(report: &Report<Calibration, Timing>) -> String {
     if !r.bugs.is_empty() {
         let _ = writeln!(
             text,
-            "\n{:<36} {:<14} {:<18} caught  rules named",
-            "bug", "faults", "expected rule"
+            "\n{:<34} {:<14} {:<14} {:<18} caught  rules named",
+            "bug", "workload", "faults", "expected rule"
         );
     }
     for b in &r.bugs {
         let rules: Vec<String> = b.rules.iter().map(|(r, n)| format!("{r}: {n}")).collect();
         let _ = writeln!(
             text,
-            "{:<36} {:<14} {:<18} {:>2}/{:<3}  {}{}{}",
+            "{:<34} {:<14} {:<14} {:<18} {:>2}/{:<3}  {}{}{}",
             b.name,
+            b.workload,
             b.faults,
             b.expected_rule,
             b.caught,
@@ -577,10 +591,10 @@ fn text(report: &Report<Calibration, Timing>) -> String {
         );
     }
     if let Some(e) = &r.clean.example {
-        let (seed, config, faults) = (e.seed, &e.config, e.faults);
+        let (seed, config, workload, faults) = (e.seed, &e.config, e.workload, e.faults);
         let _ = writeln!(
             text,
-            "\nFirst alarm: seed {seed}, {config}, faults: {faults}"
+            "\nFirst alarm: seed {seed}, {config}, workload: {workload}, faults: {faults}"
         );
         if let Some(error) = &e.error {
             let _ = writeln!(text, "ERROR: {error}");

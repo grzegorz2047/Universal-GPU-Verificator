@@ -63,11 +63,14 @@ pub enum Bug {
     /// A slot counts as overwritten as soon as an upload is recorded, although the
     /// submission can still fail or another queue can come first.
     UploadTrustedTooEarly,
+    /// A queue clears a reused slot, but the slot does not remember that. Other
+    /// queues do not wait for the zeros.
+    ClearNotAnnounced,
 }
 
 impl Bug {
     /// All bugs.
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 9] = [
         Self::LostRevivedCandidate,
         Self::EarlyReturnAfterSignalFailure,
         Self::FencePublishedBeforeSignal,
@@ -76,6 +79,7 @@ impl Bug {
         Self::LastQueueOnly,
         Self::LeakAfterFailedPlacement,
         Self::UploadTrustedTooEarly,
+        Self::ClearNotAnnounced,
     ];
 
     /// Those that were added after the judge was finished, by somebody who had not
@@ -97,6 +101,7 @@ impl Bug {
             Self::LastQueueOnly => "last-queue-only",
             Self::LeakAfterFailedPlacement => "leak-after-failed-placement",
             Self::UploadTrustedTooEarly => "upload-trusted-too-early",
+            Self::ClearNotAnnounced => "clear-not-announced",
         }
     }
 }

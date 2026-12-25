@@ -3,6 +3,7 @@ use std::sync::Arc;
 use ugv_core::{Factory, Profile};
 use ugv_judge::{CustomRule, Rule};
 use ugv_reference::{Bug, Config, Strategy};
+use ugv_trace::synth::Scenario;
 
 /// A mistake that a target can make on purpose, to calibrate the judge.
 #[derive(Clone, Copy, Debug)]
@@ -11,6 +12,8 @@ pub struct KnownBug {
     pub name: &'static str,
     /// The rule that has to be named.
     pub rule: Rule,
+    /// The workload in which the mistake matters. Rule 5 has its own.
+    pub scenario: Scenario,
     /// The faults under which the mistake matters.
     pub profile: Profile,
     /// The configurations in which it matters. Empty means all of the target.
@@ -105,12 +108,19 @@ impl Target for ReferenceTarget {
             Bug::LastQueueOnly => (Rule::ReuseAfterFence, Profile::LateFence, NO_GRACE),
             Bug::LeakAfterFailedPlacement => (Rule::BooksBalance, Profile::FlakyCalls, ALL),
             Bug::UploadTrustedTooEarly => (Rule::CleanBeforeRead, Profile::FlakyCalls, ALL),
+            Bug::ClearNotAnnounced => (Rule::CleanBeforeRead, Profile::None, ALL),
+        };
+        let scenario = |bug| match bug {
+            // These need several queues that use the same memory.
+            Bug::LastQueueOnly | Bug::ClearNotAnnounced => Scenario::Sharing,
+            _ => Scenario::Streaming,
         };
         let known = |bug: Bug| {
             let (rule, profile, configs) = expected(bug);
             KnownBug {
                 name: bug.name(),
                 rule,
+                scenario: scenario(bug),
                 profile,
                 configs,
                 blind: Bug::BLIND.contains(&bug),

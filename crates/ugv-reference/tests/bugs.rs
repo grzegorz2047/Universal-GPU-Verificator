@@ -5,7 +5,7 @@ mod common;
 use common::{Findings, MS, faults, run};
 use ugv_core::{FaultPlan, Nanos, Profile};
 use ugv_reference::{Bug, Config};
-use ugv_trace::synth::{Streaming, streaming, waiting_plateau};
+use ugv_trace::synth::{Scenario, Streaming, streaming, waiting_plateau};
 
 /// Work of the generated workloads never runs for as long as the default grace
 /// period, which therefore hides slots that are freed too early.
@@ -65,6 +65,31 @@ fn without_zeroing_old_contents_are_read() {
 fn a_forgotten_queue_leads_to_early_reuse() {
     let reused = |f: &Findings| f.early_reuse > 0;
     assert!(share(Bug::LastQueueOnly, Profile::LateFence, SHORT, reused) > 0);
+}
+
+/// With resources that several queues share, both mistakes about other queues do
+/// harm for every seed.
+#[test]
+fn mistakes_about_other_queues_show_when_queues_share() {
+    for (bug, grace_ns) in [
+        (Bug::LastQueueOnly, SHORT),
+        (Bug::ClearNotAnnounced, DEFAULT),
+    ] {
+        let config = Config {
+            bug: Some(bug),
+            grace_ns,
+            ..Config::default()
+        };
+        for seed in 0..12 {
+            let trace = Scenario::Sharing.quick(seed);
+            let (found, _) = run(&trace, config, FaultPlan::default());
+            let harm = match bug {
+                Bug::LastQueueOnly => found.early_unplace,
+                _ => found.stale_reads,
+            };
+            assert!(harm > 0, "{}, seed {seed}: {found:?}", bug.name());
+        }
+    }
 }
 
 #[test]

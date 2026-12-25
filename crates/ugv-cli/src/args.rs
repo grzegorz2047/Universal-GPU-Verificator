@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use ugv_core::Profile;
 use ugv_trace::Recording;
-use ugv_trace::synth::{Streaming, streaming};
+use ugv_trace::synth::Scenario;
 
 /// Replays GPU memory workloads against allocator and resource-lifetime code and
 /// reports broken rules.
@@ -122,16 +122,28 @@ fn parse_profile(name: &str) -> Result<Profile, String> {
     })
 }
 
+fn parse_scenario(name: &str) -> Result<Scenario, String> {
+    let found = Scenario::ALL.into_iter().find(|s| s.name() == name);
+    found.ok_or_else(|| {
+        let names: Vec<_> = Scenario::ALL.iter().map(|s| s.name()).collect();
+        format!("use one of: {}", names.join(", "))
+    })
+}
+
 #[derive(Clone, Copy, ValueEnum)]
 enum Size {
-    /// 6 s with 1,500 small textures.
+    /// A few seconds, in a memory layout that the seed selects.
     Quick,
-    /// 30 s with 30,000 small textures.
+    /// 30 s, always in the same memory layout.
     Full,
 }
 
 #[derive(Args)]
 struct Workload {
+    /// The kind of workload: `streaming` for many textures, or `shared-queues` for
+    /// resources that several queues use at the same time while one is late.
+    #[arg(long, value_parser = parse_scenario, default_value = "streaming")]
+    workload: Scenario,
     /// Selects the workload.
     #[arg(long, default_value_t = 1)]
     seed: u64,
@@ -142,18 +154,17 @@ struct Workload {
 
 impl Workload {
     fn generate(&self) -> Recording {
-        let settings = match self.size {
-            Size::Quick => Streaming::quick(self.seed),
-            Size::Full => Streaming::full(self.seed),
-        };
-        Recording::of_inputs(streaming(settings))
+        Recording::of_inputs(match self.size {
+            Size::Quick => self.workload.quick(self.seed),
+            Size::Full => self.workload.full(self.seed),
+        })
     }
 }
 
 #[derive(Args)]
 struct Source {
     /// The recording to replay. Without it, a workload is generated.
-    #[arg(conflicts_with_all = ["seed", "size"])]
+    #[arg(conflicts_with_all = ["seed", "size", "workload"])]
     recording: Option<PathBuf>,
     #[command(flatten)]
     synth: Workload,

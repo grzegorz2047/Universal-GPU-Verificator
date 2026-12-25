@@ -9,6 +9,10 @@ use crate::{
 };
 use std::collections::{BTreeMap, VecDeque};
 
+mod sharing;
+
+pub use sharing::{Sharing, sharing};
+
 /// The queue that draws. It can do everything.
 pub const MAIN: QueueId = QueueId(0);
 
@@ -142,6 +146,60 @@ impl Streaming {
             large: 12,
             live_bytes: 48 << 20,
             address_space: 96 << 20,
+        }
+    }
+}
+
+/// The kinds of workload that code is tested with.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Scenario {
+    /// [`streaming`].
+    Streaming,
+    /// [`sharing`].
+    Sharing,
+}
+
+impl Scenario {
+    /// All of them.
+    pub const ALL: [Self; 2] = [Self::Streaming, Self::Sharing];
+
+    /// The name used on the command line and in reports.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Streaming => "streaming",
+            Self::Sharing => "shared-queues",
+        }
+    }
+
+    /// A few seconds, for running many seeds. The seed also selects the layout.
+    pub fn quick(self, seed: u64) -> InputTrace {
+        match self {
+            Self::Streaming => streaming(Streaming::quick(seed)),
+            Self::Sharing => sharing(Sharing::quick(seed)),
+        }
+    }
+
+    /// Half a minute.
+    pub fn full(self, seed: u64) -> InputTrace {
+        match self {
+            Self::Streaming => streaming(Streaming::full(seed)),
+            Self::Sharing => sharing(Sharing::full(seed)),
+        }
+    }
+
+    /// The length of [`quick`](Self::quick) in nanoseconds.
+    pub fn quick_duration_ns(self) -> u64 {
+        MS * match self {
+            Self::Streaming => Streaming::quick(0).duration_ms,
+            Self::Sharing => Sharing::quick(0).duration_ms,
+        }
+    }
+
+    /// The layouts that the seeds of [`quick`](Self::quick) take turns with.
+    pub const fn layouts(self) -> [Layout; 3] {
+        match self {
+            Self::Streaming => Layout::ALL,
+            Self::Sharing => Sharing::LAYOUTS,
         }
     }
 }

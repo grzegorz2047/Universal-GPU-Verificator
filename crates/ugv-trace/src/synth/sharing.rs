@@ -1,0 +1,247 @@
+//! A workload in which queues share resources.
+
+use super::{Layout, PAGE, Tape};
+use crate::{
+    Input, InputTrace, Kind, Memory, Offset, PoolId, QueueId, ResourceDesc, ResourceId, Rng,
+    UseKind,
+};
+
+const MS: u64 = 1_000_000;
+const FRAME: u64 = 16_666_667;
+
+/// Settings of [`sharing`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Sharing {
+    /// The system. It needs at least two queues.
+    pub layout: Layout,
+    /// Selects the workload.
+    pub seed: u64,
+    /// Length in milliseconds.
+    pub duration_ms: u64,
+}
+
+impl Sharing {
+    /// The layouts for this workload: those of [`Layout::ALL`], but with at least
+    /// two queues.
+    pub const LAYOUTS: [Layout; 3] = [
+        Layout::ALL[0],
+        Layout::ALL[1],
+        Layout {
+            name: "2 MiB units, 3 queues, 2 pools",
+            queues: 3,
+            ..Layout::ALL[2]
+        },
+    ];
+
+    /// Three seconds, for running many seeds. The seed also selects the layout.
+    pub fn quick(seed: u64) -> Self {
+        Self {
+            layout: Self::LAYOUTS[(seed % 3) as usize],
+            seed,
+            duration_ms: 3_000,
+        }
+    }
+
+    /// Half a minute in the second layout, which has three queues.
+    pub fn full(seed: u64) -> Self {
+        Self {
+            layout: Self::LAYOUTS[1],
+            seed,
+            duration_ms: 30_000,
+        }
+    }
+}
+
+struct Shared {
+    id: ResourceId,
+    /// The frame in which the application lets go of it.
+    until: u64,
+}
+
+struct World {
+    rng: Rng,
+    tape: Tape,
+    layout: Layout,
+    next_id: u64,
+    /// In use by the application.
+    live: Vec<Shared>,
+    /// Covered by another one. Comes back in the given frame, or is released then.
+    covered: Vec<(Shared, ResourceId, bool)>,
+    /// Pinned until the given frame.
+    pinned: Vec<Shared>,
+}
+
+/// Short-lived resources of which most are used on two or three queues at the same
+/// time, while one of the queues is late. The late queue changes a few times a
+/// second.
+///
+/// A resource often dies while the late queue still uses it and the others are done
+/// with it. Half of the resources are read without being written first, on one queue
+/// right after the other. Some come back shortly after they went away, and some are
+/// pinned and stay so after the application has let go of them.
+pub fn sharing(settings: Sharing) -> InputTrace {
+    let mut world = World {
+        rng: Rng::new(settings.seed ^ 0x5ba2_ed00),
+        tape: Tape::new(),
+        layout: settings.layout,
+        next_id: 1,
+        live: Vec::new(),
+        covered: Vec::new(),
+        pinned: Vec::new(),
+    };
+    let queues = u64::from(settings.layout.queues.max(1));
+    let mut late = 0;
+    for frame in 0..(settings.duration_ms * MS / FRAME).max(1) {
+        world.tape.advance(frame * FRAME);
+        if frame % 16 == 0 {
+            late = world.rng.below(queues) as u32;
+        }
+        world.frame(frame, QueueId(late));
+    }
+    world.tape.finish(settings.layout)
+}
+
+impl World {
+    fn frame(&mut self, frame: u64, late: QueueId) {
+        // Mostly, a fast queue fills the memory, the late one uses it, and a fast one
+        // is the last to use it but the first to be done. If the late queue comes
+        // first, all others have to wait for it.
+        let others = (0..self.layout.queues).map(QueueId).filter(|q| *q != late);
+        let others: Vec<QueueId> = others.collect();
+        let count = others.len() as u64;
+        let mut queues = vec![late];
+        if count > 0 {
+            let [first, last] = [(); 2].map(|()| others[self.rng.below(count) as usize]);
+            queues.push(last);
+            if self.rng.percent(80) {
+                queues.insert(0, first);
+            }
+        }
+        // What each queue uses in this frame.
+        let mut uses: Vec<Vec<Input>> = vec![Vec::new(); queues.len()];
+
+        self.unpin(frame);
+        self.let_go(frame);
+        for id in self.come_back(frame) {
+            self.share(id, &queues, &mut uses, false);
+        }
+        for _ in 0..self.rng.between(2, 6) {
+            let id = self.create(frame);
+            let written = self.rng.percent(50);
+            self.share(id, &queues, &mut uses, written);
+        }
+        for _ in 0..self.rng.below(3) {
+            if !self.live.is_empty() {
+                let at = self.rng.below(self.live.len() as u64) as usize;
+                self.share(self.live[at].id, &queues, &mut uses, false);
+            }
+        }
+        for (queue, uses) in queues.into_iter().zip(uses) {
+            for input in uses {
+                self.tape.event(500, input);
+            }
+            let delay = if queue == late {
+                self.rng.between(30 * MS, 90 * MS)
+            } else {
+                self.rng.between(MS, 6 * MS)
+            };
+            self.tape.submit(queue, delay);
+        }
+    }
+
+    fn create(&mut self, frame: u64) -> ResourceId {
+        let id = ResourceId(self.next_id);
+        self.next_id += 1;
+        let page = PAGE * self.layout.scale;
+        let bytes = page << self.rng.below(5).min(self.rng.below(5));
+        let width = 1 << (bytes.ilog2() / 2);
+        let desc = ResourceDesc {
+            bytes,
+            alignment: self.layout.unit_bytes,
+            kind: Kind::Texture,
+            memory: Memory::Placed,
+            pool: PoolId(0),
+            width,
+            height: (bytes / u64::from(width)) as u32,
+            depth: 1,
+            mips: 1,
+            format: self.rng.between(1, 40) as u32,
+        };
+        self.tape.event(2_000, Input::ResourceCreated { id, desc });
+        let start = Offset::new(id.0 % 4096 * (page << 4));
+        self.tape
+            .event(500, Input::RangeAssigned { id, start, bytes });
+        let until = frame + self.rng.between(1, 6);
+        self.live.push(Shared { id, until });
+        if self.rng.percent(4) {
+            // Long after the application has let go of it.
+            let until = until + self.rng.between(40, 80);
+            self.pinned.push(Shared { id, until });
+            self.tape.event(500, Input::Pinned { id });
+        }
+        id
+    }
+
+    /// Uses a resource on most queues in this frame.
+    fn share(&mut self, id: ResourceId, queues: &[QueueId], uses: &mut [Vec<Input>], new: bool) {
+        let mut first = new;
+        for (at, &queue) in queues.iter().enumerate() {
+            if !self.rng.percent(if at < 2 { 90 } else { 70 }) {
+                continue;
+            }
+            uses[at].push(if std::mem::take(&mut first) {
+                Input::WholeUpload { id, queue }
+            } else {
+                let kind = UseKind::View;
+                Input::FirstUse { id, queue, kind }
+            });
+        }
+    }
+
+    /// Releases or covers what the application has no use for any more.
+    fn let_go(&mut self, frame: u64) {
+        let live = std::mem::take(&mut self.live);
+        let (old, live): (Vec<_>, Vec<_>) = live.into_iter().partition(|r| r.until <= frame);
+        self.live = live;
+        for mut r in old {
+            let by = self.live.last().map(|by| by.id);
+            if let Some(by) = by.filter(|_| self.rng.percent(50)) {
+                self.tape.event(500, Input::Covered { id: r.id, by });
+                let returns = self.rng.percent(70);
+                r.until = frame + self.rng.between(1, if returns { 8 } else { 20 });
+                self.covered.push((r, by, returns));
+            } else {
+                self.tape.event(500, Input::Released { id: r.id });
+            }
+        }
+    }
+
+    fn come_back(&mut self, frame: u64) -> Vec<ResourceId> {
+        let covered = std::mem::take(&mut self.covered);
+        let (due, covered): (Vec<_>, Vec<_>) =
+            covered.into_iter().partition(|(r, ..)| r.until <= frame);
+        self.covered = covered;
+        let mut back = Vec::new();
+        for (mut r, by, returns) in due {
+            let id = r.id;
+            if returns {
+                self.tape.event(500, Input::Uncovered { id, by });
+                r.until = frame + self.rng.between(1, 6);
+                self.live.push(r);
+                back.push(id);
+            } else {
+                self.tape.event(500, Input::Released { id });
+            }
+        }
+        back
+    }
+
+    fn unpin(&mut self, frame: u64) {
+        let pinned = std::mem::take(&mut self.pinned);
+        let (due, pinned): (Vec<_>, Vec<_>) = pinned.into_iter().partition(|r| r.until <= frame);
+        self.pinned = pinned;
+        for r in due {
+            self.tape.event(500, Input::Unpinned { id: r.id });
+        }
+    }
+}

@@ -668,13 +668,16 @@ impl Books {
         let (heap, offset, bytes) = (slot.room.id, slot.room.offset, slot.old_bytes);
         let gpu = &self.harness.backend;
         let queue_id = QueueId(queue as u32);
+        let announce = self.config.bug != Some(Bug::ClearNotAnnounced);
         try_often(|| gpu.copy_zeros(queue_id, heap, offset, bytes))?;
         // From now on the queue uses the slot, whatever becomes of the batch.
         let q = &mut self.queues[queue];
         q.owe_signal();
         slot.old_bytes = 0;
         slot.note_use(queue, q.next_value(), self.config.bug);
-        slot.written = Some((queue, q.next_value()));
+        if announce {
+            slot.written = Some((queue, q.next_value()));
+        }
         self.report(Outcome::ZeroingIssued {
             queue: queue_id,
             heap,

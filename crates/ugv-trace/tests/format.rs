@@ -317,3 +317,54 @@ fn the_generator_covers_every_kind_of_input_in_every_layout() {
         assert!(times.is_sorted());
     }
 }
+
+/// What the workload for shared resources promises.
+#[test]
+fn most_resources_are_shared_while_a_queue_is_late() {
+    use std::collections::{BTreeMap, BTreeSet};
+    use ugv_trace::synth::{Scenario, Sharing};
+    for seed in 0..9 {
+        let trace = Scenario::Sharing.quick(seed);
+        assert_eq!(trace, Scenario::Sharing.quick(seed));
+        assert_eq!(trace.queues(), Sharing::quick(seed).layout.queues);
+        // On which queues work that uses a resource is running.
+        let mut open: BTreeMap<QueueId, Vec<ResourceId>> = BTreeMap::new();
+        let mut running: BTreeMap<(QueueId, SubmissionId), Vec<ResourceId>> = BTreeMap::new();
+        let (mut created, mut shared, mut late) = (0, BTreeSet::<ResourceId>::new(), 0);
+        for r in trace.records() {
+            match r.what {
+                Input::ResourceCreated { .. } => created += 1,
+                Input::FirstUse { id, queue, .. } | Input::WholeUpload { id, queue } => {
+                    open.entry(queue).or_default().push(id);
+                }
+                Input::Submitted { queue, submission } => {
+                    let ids = open.remove(&queue).unwrap_or_default();
+                    for ((other, _), used) in &running {
+                        if *other != queue {
+                            shared.extend(ids.iter().filter(|id| used.contains(id)));
+                        }
+                    }
+                    running.insert((queue, submission), ids);
+                }
+                Input::FenceCompleted {
+                    queue,
+                    submission,
+                    delay_ns,
+                } => {
+                    late += usize::from(delay_ns > 25_000_000);
+                    running.remove(&(queue, submission));
+                }
+                _ => {}
+            }
+        }
+        assert!(
+            created > 500 && late > 100,
+            "seed {seed}: {created}, {late}"
+        );
+        assert!(
+            shared.len() * 10 > created * 7,
+            "seed {seed}: {} of {created}",
+            shared.len()
+        );
+    }
+}
