@@ -108,6 +108,27 @@ pub(crate) struct VerdictReport {
     /// The first open cases of each rule. Nobody is blamed for them.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub open_cases: Vec<ViolationReport>,
+    /// Records `slot-used` that name no slot which the list can use, if there are any. The
+    /// judge ignores them.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ignored_names: Option<IgnoredNames>,
+    /// Those that name a slot that the resource had and lost before.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lost_slots_named: Option<IgnoredNames>,
+}
+
+#[derive(Serialize)]
+pub(crate) struct IgnoredNames {
+    pub count: u64,
+    pub first: Vec<IgnoredName>,
+}
+
+#[derive(Serialize)]
+pub(crate) struct IgnoredName {
+    pub seq: u64,
+    pub at_ns: u64,
+    pub resource: u64,
+    pub message: String,
 }
 
 /// What a finding looks like in a report.
@@ -119,6 +140,22 @@ fn finding(v: &Violation) -> ViolationReport {
         resource: v.resource.map(|r| r.0),
         message: v.message.clone(),
         recent: v.recent.iter().map(describe).collect(),
+    }
+}
+
+fn ignored_names(count: u64, first: &[ugv_judge::IgnoredName]) -> Option<IgnoredNames> {
+    (count > 0).then(|| IgnoredNames {
+        count,
+        first: first.iter().map(ignored).collect(),
+    })
+}
+
+fn ignored(name: &ugv_judge::IgnoredName) -> IgnoredName {
+    IgnoredName {
+        seq: name.seq,
+        at_ns: name.at_ns,
+        resource: name.resource.0,
+        message: name.to_string(),
     }
 }
 
@@ -145,6 +182,11 @@ impl VerdictReport {
             rules: rules.collect(),
             violations: verdict.violations.iter().map(finding).collect(),
             open_cases: verdict.open_cases.iter().map(finding).collect(),
+            ignored_names: ignored_names(verdict.ignored_names, &verdict.first_ignored_names),
+            lost_slots_named: ignored_names(
+                verdict.lost_slots_named,
+                &verdict.first_lost_slots_named,
+            ),
         }
     }
 
@@ -168,6 +210,34 @@ impl VerdictReport {
                 r.name,
                 r.status
             );
+        }
+        let some = |names: &IgnoredNames| match names.count {
+            1 => "1 record `slot-used` names".to_owned(),
+            n => format!("{n} records `slot-used` name"),
+        };
+        let lost = self.lost_slots_named.iter().map(|names| {
+            let what = "a slot that the resource has lost. Either the work uses memory that was \
+                        given up, for example with a handle that is out of date, or the record is \
+                        wrong. The judge cannot tell which.";
+            (names, format!("{} {what}", some(names)))
+        });
+        let ignored = self.ignored_names.iter().map(|names| {
+            let what = "a slot that does not fit what was recorded before. The judge ignores \
+                        this, and cases that depend on it are open. Mostly the record is wrong \
+                        or in the wrong place. But if it is right that the work uses a slot of \
+                        another resource, the mistake is in the work.";
+            (names, format!("{} {what}", some(names)))
+        });
+        for (names, warning) in lost.chain(ignored) {
+            let _ = writeln!(text, "\nWARNING: {warning}");
+            for name in &names.first {
+                let at = name.at_ns as f64 / 1e9;
+                let _ = writeln!(text, "  sequence {}, {at:.6} s: {}", name.seq, name.message);
+            }
+            let more = names.count - names.first.len() as u64;
+            if more > 0 {
+                let _ = writeln!(text, "  … and {more} more");
+            }
         }
         let broken = self.violations.iter().map(|v| ("broken", v));
         let open = self.open_cases.iter().map(|v| ("open", v));

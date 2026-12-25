@@ -1,6 +1,8 @@
 //! The attached cache keeps all rules, and `ugv` notices if it does not.
 
 // The same as for the reference implementation.
+#[path = "../../../crates/ugv-reference/tests/common/again.rs"]
+mod again;
 #[path = "../../../crates/ugv-reference/tests/common/nonsense.rs"]
 mod nonsense;
 #[path = "../../../crates/ugv-reference/tests/common/watch.rs"]
@@ -335,5 +337,15 @@ fn a_recording_leaves_nothing_open() {
             let status = verdict.status(rule);
             assert!(matches!(status, Some(Status::Passed { .. })), "{status:?}");
         }
+    }
+}
+
+/// A list that is recorded anew does not repeat what it did before, also if there is no
+/// memory for the new work.
+#[test]
+fn old_work_is_not_sent_again() {
+    for config in CacheTarget.configs() {
+        let factory = CacheTarget.factory(&config, None).unwrap();
+        again::assert_old_work_is_gone(&*factory, &config);
     }
 }

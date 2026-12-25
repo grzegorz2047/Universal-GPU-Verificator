@@ -1,0 +1,10 @@
+{"ugv":1,"contains":["allocations","uses","submissions","fences"]}
+{"t":1000,"type":"slot-allocated","resource":1,"heap":0,"offset":0,"bytes":65536}
+{"t":2000,"type":"slot-allocated","resource":1,"heap":0,"offset":65536,"bytes":65536}
+{"t":3000,"type":"first-use","id":1,"queue":0,"kind":"view","list":1}
+{"t":4000,"type":"slot-freed","resource":1,"heap":0,"offset":0,"bytes":65536}
+{"t":5000,"type":"slot-allocated","resource":3,"heap":0,"offset":0,"bytes":65536}
+{"t":6000,"type":"submitted","queue":0,"submission":1,"list":1}
+{"t":7000,"type":"slot-used","resource":1,"queue":0,"list":1,"heap":0,"offset":0}
+{"t":8000,"type":"fence-completed","queue":0,"submission":1,"delay_ns":2000}
+{"type":"end","records":8,"dropped":0}

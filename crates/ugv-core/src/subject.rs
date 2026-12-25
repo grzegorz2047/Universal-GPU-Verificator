@@ -103,6 +103,10 @@ pub trait Subject: Send + Sync {
     /// threads come within microseconds, the recording can then have them in another
     /// order than the lock of the code. A replay of code that depends on the order
     /// differs from the live run after that.
+    ///
+    /// A replay shows the recorded time, and in a maintenance step the time of the last fence
+    /// that the step saw. Code that reads the clock after it has recorded an input saw a
+    /// slightly different one in the live run, so what it decides by the time can differ.
     fn records_inputs(&self) -> bool {
         false
     }
@@ -111,6 +115,9 @@ pub trait Subject: Send + Sync {
     fn memory(&self) -> MemoryReport;
 
     /// The application is gone: wait for the GPU and give everything back.
+    ///
+    /// [`Backend::wait`] waits. Asking for [`Backend::completed`] in a loop does, too, but
+    /// in a replay only here: in the other methods, the virtual time stands still meanwhile.
     fn finish(&self);
 }
 

@@ -4,11 +4,11 @@ use crate::points::{self, Points};
 use crate::ranges::{RangeMap, end_of};
 use crate::trail::{self, Trail};
 use crate::verdict::Findings;
-use crate::{JudgeConfig, Rule, Status, Verdict, Violation};
+use crate::{IgnoredName, JudgeConfig, Rule, Status, Verdict, Violation};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use ugv_core::{
-    Access, AccessKind, BackendError, BackendOp, Call, Earlier, Event, Nanos, Observed,
+    Access, AccessKind, BackendError, BackendOp, Call, Earlier, Event, Misnamed, Nanos, Observed,
     PlacementId, Stage, StaleCause,
 };
 use ugv_trace::{Content, HeapId, Outcome, QueueId, ResourceId, Snapshot};
@@ -54,14 +54,20 @@ struct Placed {
     resource: Option<ResourceId>,
     /// The last wrong read, to report each mistake once.
     stale: Option<StaleCause>,
-    /// The last zeroing copy that ran into its writes, for the same reason.
-    race: Option<Work>,
     /// The resources whose recorded uses refer to it. A buffer can hold several.
     recorded_for: BTreeSet<Owner>,
     /// The last reads on every queue since the last write.
     reads: Points,
-    /// The last reads and the last writes that a write ran into, to report each once.
-    overwritten: [Points; 2],
+    /// The last write.
+    written: Option<Work>,
+    /// The last zeroing of its memory before one of its writes. Later writes have to wait
+    /// for that write.
+    zeroed: Points,
+    /// The last reads that a write ran into, to report each once.
+    overwritten_reads: Points,
+    /// The same for writes. Also what was submitted before it was placed and may still
+    /// run: that is reported when the memory changes hands, or as zeroing.
+    overwritten_writes: Points,
 }
 
 /// Memory of a resource, as the code reported it.
@@ -105,24 +111,24 @@ struct Region {
 #[derive(Clone)]
 struct Flying {
     uses: Points,
-    /// The same for each slot or placement that was freed.
-    freed: Vec<(PlacementId, Points)>,
+    /// The same for each slot or placement that was freed, with its resource.
+    freed: Vec<(PlacementId, Option<ResourceId>, Points)>,
 }
 
 impl Flying {
-    fn new(id: PlacementId, uses: Points) -> Self {
+    fn new(id: PlacementId, resource: Option<ResourceId>, uses: Points) -> Self {
         Self {
             uses: uses.clone(),
-            freed: vec![(id, uses)],
+            freed: vec![(id, resource, uses)],
         }
     }
 
     fn join(&mut self, other: &Self) {
         self.uses.join(&other.uses);
-        for (id, uses) in &other.freed {
-            match self.freed.iter_mut().find(|(other, _)| other == id) {
-                Some((_, mine)) => mine.join(uses),
-                None => self.freed.push((*id, uses.clone())),
+        for freed in &other.freed {
+            match self.freed.iter_mut().find(|(id, ..)| *id == freed.0) {
+                Some((.., mine)) => mine.join(&freed.2),
+                None => self.freed.push(freed.clone()),
             }
         }
     }
@@ -143,9 +149,10 @@ struct Heap {
     /// Resources that are gone while work still used them, if that is allowed.
     flying: RangeMap<Flying>,
     /// The same if it is not certain that the work used them.
-    doubts: RangeMap<Doubt>,
-    /// The last zeroing copy of each range, while any may still run.
-    zeros: RangeMap<Work>,
+    doubts: RangeMap<Vec<Doubt>>,
+    /// The last zeroing copy of each range on every queue, while any may still run. A later
+    /// one on another queue does not have to wait for the one before.
+    zeros: RangeMap<Points>,
     /// The last zeroing copy on each queue.
     zeroed: Points,
     /// In a recording: for each range, the first submissions that certainly come after
@@ -190,13 +197,21 @@ struct Queue {
     submitted: u64,
     /// When fences reached which position.
     reached: Vec<(u64, Nanos)>,
+    /// In a recording: when completions reached which position that also have another
+    /// meaning, unless there is one for each submission.
+    perhaps_reached: Vec<(u64, Nanos)>,
 }
 
 impl Queue {
-    /// When a fence first told that `point` is finished.
-    fn finished_at(&self, point: u64) -> Option<Nanos> {
-        let i = self.reached.partition_point(|(p, _)| *p < point);
-        self.reached.get(i).map(|(_, at)| *at)
+    /// When a fence first told that `point` is finished, for certain or perhaps.
+    fn finished_at(&self, point: u64, perhaps: bool) -> Option<Nanos> {
+        let first = |reached: &[(u64, Nanos)]| {
+            let i = reached.partition_point(|(p, _)| *p < point);
+            reached.get(i).map(|(_, at)| *at)
+        };
+        let certain = first(&self.reached);
+        let sooner = first(&self.perhaps_reached).filter(|_| perhaps);
+        certain.into_iter().chain(sooner).min()
     }
 }
 
@@ -243,6 +258,8 @@ pub(crate) struct State {
     queues: BTreeMap<QueueId, Queue>,
     /// All work that the code can know to be finished.
     known: Points,
+    /// In a recording: work that is perhaps finished, too.
+    perhaps_known: Points,
     heaps: BTreeMap<HeapId, Heap>,
     placements: BTreeMap<PlacementId, Placed>,
     /// The creations that were seen: how many others had the id before.
@@ -259,6 +276,12 @@ pub(crate) struct State {
     doubts: Doubts,
     /// Reports of a death that can mean one of several resources with the same id.
     unclear_ends: BTreeMap<ResourceId, u64>,
+    /// In a recording: names of slots that say nothing, and the first of them.
+    ignored_names: u64,
+    first_ignored_names: Vec<IgnoredName>,
+    /// The same for slots that the resource had before.
+    lost_slots_named: u64,
+    first_lost_slots_named: Vec<IgnoredName>,
     /// The code is told to give everything back.
     finishing: bool,
     /// Slots and heaps that were part of a mistake. Their end is no further one.
@@ -281,7 +304,7 @@ fn list(work: &[Work]) -> String {
     work.join(" and ")
 }
 
-fn ms(ns: Nanos) -> String {
+pub(crate) fn ms(ns: Nanos) -> String {
     format!("{}.{:03} ms", ns / 1_000_000, ns / 1_000 % 1_000)
 }
 
@@ -380,6 +403,10 @@ impl State {
             violations: findings.listed().to_vec(),
             open,
             open_cases,
+            ignored_names: self.ignored_names,
+            first_ignored_names: self.first_ignored_names.clone(),
+            lost_slots_named: self.lost_slots_named,
+            first_lost_slots_named: self.first_lost_slots_named.clone(),
         }
     }
 
@@ -565,6 +592,47 @@ impl State {
                 };
                 self.uses_slot(used, note);
             }
+            BackendOp::NameIgnored {
+                resource,
+                queue,
+                list,
+                heap,
+                offset,
+                why,
+            } => {
+                let (count, first) = match why {
+                    Misnamed::Lost { .. } => {
+                        (&mut self.lost_slots_named, &mut self.first_lost_slots_named)
+                    }
+                    _ => (&mut self.ignored_names, &mut self.first_ignored_names),
+                };
+                *count += 1;
+                if first.len() < self.config.list_at_most {
+                    first.push(IgnoredName {
+                        seq: self.seq,
+                        at_ns: self.at,
+                        resource,
+                        queue,
+                        list,
+                        heap,
+                        offset,
+                        why,
+                    });
+                }
+            }
+            BackendOp::PerhapsFinished {
+                queue,
+                point,
+                one_for_each,
+            } => {
+                let q = self.queues.entry(queue).or_default();
+                q.trail.push(note);
+                let last = q.perhaps_reached.last().map_or(0, |(last, _)| *last);
+                if !one_for_each && last < point {
+                    q.perhaps_reached.push((point, self.now));
+                }
+                self.perhaps_known.raise(queue, point);
+            }
             BackendOp::Signaled { queue, .. } | BackendOp::QueueWaited { queue, .. } => {
                 self.queues.entry(queue).or_default().trail.push(note);
             }
@@ -657,6 +725,10 @@ impl State {
         }
         h.placed.insert(start, end, id);
         let resource = h.resource_at(start, end);
+        let mut earlier = Points::default();
+        for (queue, q) in &self.queues {
+            earlier.raise(*queue, q.submitted);
+        }
         self.placements.insert(
             id,
             Placed {
@@ -671,10 +743,12 @@ impl State {
                 slot: None,
                 resource,
                 stale: None,
-                race: None,
                 recorded_for: BTreeSet::new(),
                 reads: Points::default(),
-                overwritten: [Points::default(), Points::default()],
+                written: None,
+                zeroed: Points::default(),
+                overwritten_reads: Points::default(),
+                overwritten_writes: earlier,
             },
         );
         self.changed.placements.insert(id);
@@ -690,11 +764,19 @@ impl State {
             " (the recording does not say what work uses, so all memory allocated at that time is \
              assumed)"
         };
-        if !running.is_empty() {
-            let freed = freed.into_iter();
-            let freed = freed.filter(|(_, uses)| !uses.beyond(&self.known).is_empty());
-            let freed: Vec<_> = freed.map(|(id, _)| id).collect();
-            self.blame_slots(freed);
+        let sure = |running: &[Work]| -> Vec<Work> {
+            let perhaps = |(queue, point): &Work| self.perhaps_known.get(*queue) >= *point;
+            running.iter().filter(|w| !perhaps(w)).copied().collect()
+        };
+        let certain = sure(&running);
+        if certain.is_empty() {
+            self.reused_between_completions(id, (heap, start, end), freed);
+        } else {
+            let running = certain;
+            let (blamed, others): (Vec<_>, Vec<_>) = freed
+                .into_iter()
+                .partition(|(.., uses)| !sure(&uses.beyond(&self.known)).is_empty());
+            self.blame_slots(blamed.into_iter().map(|(id, ..)| id));
             self.broken(
                 Rule::ReuseAfterFence,
                 About::Range(heap, start, end),
@@ -708,9 +790,10 @@ impl State {
                     )
                 },
             );
-            return;
+            // The new one can cover other slots, too.
+            self.reused_between_completions(id, (heap, start, end), others);
         }
-        if reused {
+        if reused && running.is_empty() {
             self.check(Rule::ReuseAfterFence);
         }
         self.reused_in_doubt(id, (heap, start, end), doubts);
@@ -755,7 +838,7 @@ impl State {
             }
         }
         if let Some(doubt) = &p.doubt {
-            h.doubts.join(start, end, doubt, Doubt::join);
+            h.add_doubt(start, end, doubt);
             for slot in h.slots.overlapping_mut(start, end) {
                 add_doubt(&mut slot.doubt, doubt);
             }
@@ -765,7 +848,7 @@ impl State {
             return;
         }
         if self.config.may_free_in_flight {
-            let flying = Flying::new(id, p.uses);
+            let flying = Flying::new(id, p.resource, p.uses);
             h.flying.join(start, end, &flying, Flying::join);
             return;
         }
@@ -817,7 +900,8 @@ impl State {
             }
             AccessKind::WritePart | AccessKind::WriteAll => {
                 let reads = std::mem::take(&mut p.reads);
-                if !self.config.recorded && reads.iter().any(|(reader, _)| reader != queue) {
+                let mut earlier = reads.iter().chain(p.written.replace((queue, point)));
+                if !self.config.recorded && earlier.any(|(other, _)| other != queue) {
                     self.findings.check(Rule::ReuseAfterFence);
                 }
             }
@@ -829,24 +913,31 @@ impl State {
             h.zeros.clear();
             return;
         }
-        let running = {
-            let mut zeros = h.zeros.overlapping(start, end).map(|(_, _, work)| *work);
-            zeros.find(|w| !ordered(&self.known, queue, after, *w))
-        };
-        let Some(copy) = running else {
-            return;
-        };
-        if p.race.replace(copy) == Some(copy) {
+        let mut running = Points::default();
+        let copies = h.zeros.overlapping(start, end);
+        for (other, at) in copies.flat_map(|(_, _, copies)| copies.iter()) {
+            if at > p.zeroed.get(other) {
+                p.zeroed.raise(other, at);
+                if !ordered(&self.known, queue, after, (other, at)) {
+                    running.raise(other, at);
+                }
+            }
+        }
+        if running.is_empty() {
             return;
         }
+        // The fake GPU tells it, too.
+        p.overwritten_writes.join(&running);
         let resource = h.resource_at(start, end).or(p.resource);
         let about = About::Range(heap, start, end);
-        let queues = [copy, (queue, point)];
+        let copies: Vec<Work> = running.iter().collect();
+        let mut queues = copies.clone();
+        queues.push((queue, point));
         self.broken(Rule::ReuseAfterFence, about, &queues, resource, || {
             format!(
                 "{queue} #{point} writes {id} while the zeroing of its memory at {} may still \
                  run and erase the new contents",
-                list(&[copy])
+                list(&copies)
             )
         });
     }
@@ -863,8 +954,9 @@ impl State {
         if h.zeroed.beyond(&self.known).is_empty() {
             h.zeros.clear();
         }
-        h.zeros.cut(start, end);
-        h.zeros.insert(start, end, (queue, point));
+        let mut copy = Points::default();
+        copy.raise(queue, point);
+        h.zeros.join(start, end, &copy, Points::join);
         h.zeroed.raise(queue, point);
         for slot in h.slots.overlapping_mut(start, end) {
             slot.uses.raise(queue, point);
@@ -929,7 +1021,10 @@ impl State {
         let Some(p) = self.placements.get_mut(&id) else {
             return;
         };
-        let known = &mut p.overwritten[usize::from(earlier == Earlier::Writes)];
+        let known = match earlier {
+            Earlier::Reads => &mut p.overwritten_reads,
+            Earlier::Writes => &mut p.overwritten_writes,
+        };
         if known.get(other.0) >= other.1 {
             return;
         }
@@ -1101,10 +1196,8 @@ impl State {
         let h = self.heaps.entry(heap).or_insert_with(Heap::implicit);
         h.region(start, end).push(note);
         let mut uses = Points::default();
-        for (_, _, (queue, point)) in h.zeros.overlapping(start, end) {
-            uses.raise(*queue, *point);
-        }
-        for (_, _, copies) in h.cleared.overlapping(start, end) {
+        let zeros = h.zeros.overlapping(start, end);
+        for (_, _, copies) in zeros.chain(h.cleared.overlapping(start, end)) {
             uses.join(copies);
         }
         let inside = h.placed.overlapping(start, end).map(|(_, _, id)| *id);
@@ -1128,7 +1221,7 @@ impl State {
         let heap_bytes = h.real.or(h.reported);
         for (s, _, old) in &below {
             self.forgiven_slots.insert((heap, *s, old.resource));
-            self.forget(old.resource, heap, *s);
+            self.forget(old, heap, *s);
         }
         self.pins.has_moved(resource);
         if !self.any_slot(resource, |_, _, _| true) {
@@ -1193,7 +1286,7 @@ impl State {
             });
             return;
         };
-        self.forget(slot.resource, heap, start);
+        self.forget(&slot, heap, start);
         self.slot_freed_while_pinned((heap, start, end), &slot);
         self.changed.freed.push((heap, start, end, slot.number));
         if slot.dead.is_some_and(|death| death.settled()) {
@@ -1244,13 +1337,15 @@ impl State {
     }
 
     /// Removes a slot from the index by resource.
-    fn forget(&mut self, resource: ResourceId, heap: HeapId, start: u64) {
+    fn forget(&mut self, slot: &Slot, heap: HeapId, start: u64) {
+        let resource = slot.resource;
         if let Some(places) = self.slots_of.get_mut(&resource) {
             places.retain(|place| *place != (heap, start));
             if places.is_empty() {
                 self.slots_of.remove(&resource);
             }
         }
+        self.report_explained(slot);
     }
 
     /// Notes an event at every slot of an id.
@@ -1393,7 +1488,7 @@ impl State {
         if let Some(h) = self.heaps.remove(&heap) {
             for (start, _, slot) in h.slots.iter() {
                 self.forgiven_slots.insert((heap, start, slot.resource));
-                self.forget(slot.resource, heap, start);
+                self.forget(slot, heap, start);
             }
             for (_, _, id) in h.placed.iter() {
                 self.placements.remove(id);

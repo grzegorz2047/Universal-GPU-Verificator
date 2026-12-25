@@ -114,3 +114,11 @@ fn with_real_threads() {
     let (found, _) = run(&recording.inputs, config, FaultPlan::default());
     assert_clean(&found, "recorded");
 }
+
+/// A list that is recorded anew does not repeat what it did before, also if there is no
+/// memory for the new work.
+#[test]
+fn old_work_is_not_sent_again() {
+    let make = |h: Harness| build(Config::default(), h);
+    common::again::assert_old_work_is_gone(&make, "reference");
+}

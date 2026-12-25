@@ -131,8 +131,10 @@ memory through its trait `MemoryDevice`; implementing that with `create_heap` an
 
 Call `OutcomeSink::report` where a decision takes effect: slot allocated and freed, heap
 created and destroyed, resource ended and revived, slot used by a command list, zeroing
-issued, step done. The judge compares these reports with what the GPU saw. Kinds of report that never come are not
-compared, and rules that need them are skipped, so you can start with none.
+issued, step done. The judge compares these reports with what the GPU saw. Kinds of report
+that never come are not compared, and rules that need them are skipped, so you can start
+with none. "Slot used by a command list" is only needed to judge recordings, since a replay
+sees the use itself. `calibrate` fails if such a report names no slot of the resource.
 
 ### 4. Write the adapter
 
@@ -156,7 +158,11 @@ Three things are easily overlooked:
   `WholeUpload`, `Submitted` and `Discarded` say which one is meant (`list`, or `None` in
   recordings of programs that have only one). Keep the uses of each list apart, and submit
   only those of the list that is named. A list can be submitted again: the same uses, in
-  the same slots. The generated workloads do all of this.
+  the same slots. The first use that comes after a submission begins the list anew. Empty
+  it at that moment, before you ask for memory: if there is none, the next submission would
+  otherwise repeat the old work, such as an old upload over newer contents. The generated
+  workloads do all of this but one: they never record into a list that was submitted, so
+  test that yourself. [`again.rs`](crates/ugv-reference/tests/common/again.rs) shows how.
 * **`Discarded` means that a list was reset.** If it was not submitted, the GPU never sees
   its work. So let go of every slot that your code keeps for this list, but not of those
   that other lists use as well, and do not take an upload in it for done. A resource whose
@@ -185,8 +191,9 @@ Then the replay has to make every decision of the run in the same order, and the
 may not differ at all. For that, call
 `Harness::inputs.record(input)` right after taking the lock, the same with
 `Input::Maintenance` in `maintain`, and return true from `Subject::records_inputs`. The
-region example does this ([`adapter.rs`](examples/attach-regions/src/adapter.rs)); the
-measurements are in [`docs/CALIBRATION.md`](docs/CALIBRATION.md).
+region example does this ([`adapter.rs`](examples/attach-regions/src/adapter.rs)). If your
+code reads the clock after that, it sees another time than in the replay, so a decision by
+the time can differ. The measurements are in [`docs/CALIBRATION.md`](docs/CALIBRATION.md).
 
 ### 6. Mark the dangerous moments (optional)
 

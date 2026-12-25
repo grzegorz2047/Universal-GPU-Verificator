@@ -34,6 +34,14 @@ pub(super) fn add_doubt(to: &mut Option<Doubt>, more: &Doubt) {
     }
 }
 
+/// Adds a doubt about memory. Each slot that was there is a mistake of its own.
+fn add_slot(to: &mut Vec<Doubt>, more: &Doubt) {
+    match to.iter_mut().find(|doubt| doubt.slot == more.slot) {
+        Some(doubt) => doubt.join(more),
+        None => to.push(more.clone()),
+    }
+}
+
 /// Work that is recorded and not submitted and needs a slot.
 #[derive(Default)]
 pub(super) struct Needs {
@@ -98,6 +106,30 @@ pub(super) fn reason(why: Unclear, queues: &[QueueId]) -> String {
             "what was recorded for {queue} was discarded before the submission, but perhaps not \
              all of it; `list` in the records would settle it"
         ),
+        Unclear::WrongName => {
+            "a record `slot-used` for the use names a slot that the resource does \
+                               not have, or no use, or it comes too late; one with the right \
+                               slot, after the use and before the `submitted`, would settle it"
+                .to_owned()
+        }
+        Unclear::LostSlot => {
+            "a record `slot-used` for the use names a slot that the resource had lost before; \
+             either the work uses memory that was given up, as with a handle that is out of date, \
+             or the record is wrong"
+                .to_owned()
+        }
+        Unclear::NoSlotLeft => {
+            "the resource had lost its memory before the use was recorded and got none for it; \
+             either the work uses memory that was given up, as with a handle that is out of date, \
+             or the use was left out, or a `slot-allocated` is missing"
+                .to_owned()
+        }
+        Unclear::Completion => {
+            "several lists were submitted with the same number, so the completion can mean the \
+             first list or all of them; a single `fence-completed` for all, and then one with a \
+             later number, would settle it"
+                .to_owned()
+        }
         Unclear::Slot => "the work can use another slot of the resource, or none; a record \
                           `slot-used` would settle it"
             .to_owned(),
@@ -179,7 +211,7 @@ impl State {
         // As if it had been freed right after the submission. The resource may have got
         // the same memory again.
         if let Some(doubt) = doubt {
-            h.doubts.join(start, end, &doubt, Doubt::join);
+            h.add_doubt(start, end, &doubt);
             for slot in h.slots.overlapping_mut(start, end) {
                 add_doubt(&mut slot.doubt, &doubt);
             }
@@ -188,7 +220,7 @@ impl State {
             for slot in h.slots.overlapping_mut(start, end) {
                 slot.uses.join(&uses);
             }
-            let flying = Flying::new(used.slot, uses);
+            let flying = Flying::new(used.slot, Some(used.resource), uses);
             h.flying.join(start, end, &flying, Flying::join);
         }
     }
@@ -248,12 +280,11 @@ impl State {
         &mut self,
         new: PlacementId,
         (heap, start, end): (HeapId, u64, u64),
-        doubts: Vec<(u64, u64, Doubt)>,
+        doubts: Vec<(u64, u64, Vec<Doubt>)>,
     ) {
-        for (_, _, doubt) in doubts {
+        for doubt in doubts.into_iter().flat_map(|(_, _, doubts)| doubts) {
             let running = doubt.uses.beyond(&self.known);
-            let slot = doubt.slot;
-            if running.is_empty() || self.doubts.reported(slot) {
+            if running.is_empty() || self.doubts.reported(doubt.slot) {
                 continue;
             }
             let (rule, about) = (Rule::ReuseAfterFence, About::Range(heap, start, end));
@@ -266,6 +297,34 @@ impl State {
                      {resource}. Not certain: {}",
                     super::list(&running),
                     reason(doubt.why, &queues)
+                )
+            });
+            self.doubts.open.insert(doubt.slot, case);
+        }
+    }
+
+    /// Memory is given out again after a completion that perhaps means the work that used
+    /// it. Each slot in `freed` comes with its resource and that work, and is a mistake of
+    /// its own.
+    pub(super) fn reused_between_completions(
+        &mut self,
+        new: PlacementId,
+        (heap, start, end): (HeapId, u64, u64),
+        freed: Vec<(PlacementId, Option<ResourceId>, Points)>,
+    ) {
+        for (slot, resource, uses) in freed {
+            let running = uses.beyond(&self.known);
+            if running.is_empty() || self.doubts.reported(slot) {
+                continue;
+            }
+            let (rule, about) = (Rule::ReuseAfterFence, About::Range(heap, start, end));
+            let case = self.unsettled(rule, &about, &running, resource, || {
+                format!(
+                    "{new} was placed at {start:#x}..{end:#x} of {heap}, but the code can \
+                     perhaps not know that the work at {}, which uses this memory, is finished. \
+                     Not certain: {}",
+                    super::list(&running),
+                    reason(Unclear::Completion, &[])
                 )
             });
             self.doubts.open.insert(slot, case);
@@ -312,10 +371,19 @@ pub(super) fn not_certain(mut case: Violation, why: &str) -> Violation {
 
 impl Heap {
     /// Takes the work that perhaps uses a range out of the books.
-    pub(super) fn take_doubts(&mut self, start: u64, end: u64) -> Vec<(u64, u64, Doubt)> {
+    pub(super) fn take_doubts(&mut self, start: u64, end: u64) -> Vec<(u64, u64, Vec<Doubt>)> {
         if self.doubts.is_empty() {
             return Vec::new();
         }
         self.doubts.cut(start, end)
+    }
+
+    pub(super) fn add_doubt(&mut self, start: u64, end: u64, doubt: &Doubt) {
+        let doubt = vec![doubt.clone()];
+        self.doubts.join(start, end, &doubt, |to, more| {
+            for doubt in more {
+                add_slot(to, doubt);
+            }
+        });
     }
 }

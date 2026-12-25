@@ -500,10 +500,22 @@ fn check_live(
     let passed = verdict.rules.iter();
     let passed = passed.filter(|(_, s)| matches!(s, Status::Passed { .. }));
     let passed: Vec<&str> = passed.map(|(r, _)| r.name()).collect();
-    let direct = match verdict.violations.first() {
-        Some(v) => direct(FAILED, format!("{}: {}", v.rule, v.message)),
-        None if passed.is_empty() => direct(SKIPPED, "no rule could be applied".to_owned()),
-        None => direct(PASSED, format!("checked: {}", passed.join(", "))),
+    // Whoever attaches code should not have to find out later, from recordings that leave
+    // everything open.
+    let lost = verdict.first_lost_slots_named.first();
+    let wrong = lost.or(verdict.first_ignored_names.first());
+    let wrong = wrong.filter(|_| live.recording.inputs.dropped() == 0);
+    let direct = match (verdict.violations.first(), wrong) {
+        (Some(v), _) => direct(FAILED, format!("{}: {}", v.rule, v.message)),
+        (None, Some(name)) => direct(
+            FAILED,
+            format!(
+                "{} reports `slot-used` name slots that do not fit. For example, {name}",
+                verdict.lost_slots_named + verdict.ignored_names
+            ),
+        ),
+        (None, None) if passed.is_empty() => direct(SKIPPED, "no rule could be applied".to_owned()),
+        (None, None) => direct(PASSED, format!("checked: {}", passed.join(", "))),
     };
     let compared = match live.compare(checker, dead_limit(request)) {
         Ok(compared) => compared,
@@ -605,6 +617,9 @@ mod tests {
     use super::*;
     use crate::ReferenceTarget;
     use crate::live::tests::off;
+    use std::sync::Arc;
+    use ugv_core::{Factory, Harness, OutcomeSink};
+    use ugv_trace::Outcome;
 
     #[test]
     fn a_bad_live_run_fails_the_check() {
@@ -628,6 +643,90 @@ mod tests {
             ..off(true, 0, 0)
         };
         assert_eq!(live_status(&none), SKIPPED);
+    }
+
+    #[derive(Clone, Copy)]
+    enum Slip {
+        /// Reports the place of the data for the place of the slot.
+        DataPlace,
+        /// Reports a use of each slot after it was freed.
+        OldPlace,
+    }
+
+    struct WrongPlaces(Slip, Arc<dyn OutcomeSink>);
+
+    impl OutcomeSink for WrongPlaces {
+        fn report(&self, mut outcome: Outcome) {
+            if let (Outcome::SlotUsed { offset, .. }, Slip::DataPlace) = (&mut outcome, self.0) {
+                *offset += 256;
+            }
+            self.1.report(outcome);
+            if let (
+                Outcome::SlotFreed {
+                    resource,
+                    heap,
+                    offset,
+                    ..
+                },
+                Slip::OldPlace,
+            ) = (outcome, self.0)
+            {
+                self.1.report(Outcome::SlotUsed {
+                    resource,
+                    queue: ugv_trace::QueueId(0),
+                    list: None,
+                    heap,
+                    offset,
+                });
+            }
+        }
+    }
+
+    impl Target for Slip {
+        fn name(&self) -> &str {
+            "wrong names"
+        }
+        fn configs(&self) -> Vec<String> {
+            ReferenceTarget.configs()
+        }
+        fn factory(
+            &self,
+            config: &str,
+            bug: Option<&str>,
+        ) -> Result<Box<Factory<'static>>, String> {
+            let reference = ReferenceTarget.factory(config, bug)?;
+            let slip = *self;
+            Ok(Box::new(move |mut harness: Harness| {
+                harness.outcomes = Arc::new(WrongPlaces(slip, harness.outcomes));
+                reference(harness)
+            }))
+        }
+    }
+
+    /// No rule is broken then, but recordings of this code would leave a lot open.
+    #[test]
+    fn wrong_names_of_slots_fail_the_check() {
+        for (target, wrong) in [
+            (&Slip::DataPlace as &dyn Target, true),
+            (&Slip::OldPlace, true),
+            (&ReferenceTarget, false),
+        ] {
+            let request = Request {
+                target,
+                bug_seeds: 0,
+                clean_seeds: 0,
+                live_seconds: 1,
+                live_allow_bytes: None,
+                live_recording: None,
+                rules: RuleSettings::default(),
+                json: None,
+            };
+            let config = &target.configs()[0];
+            let checker = Checker::new(target, config, None, &request.rules).unwrap();
+            let (_, direct) = check_live(&request, &checker, &mut Timing::default()).unwrap();
+            assert_eq!(direct.status == FAILED, wrong, "{}", direct.detail);
+            assert_eq!(direct.detail.contains("`slot-used` name slots"), wrong);
+        }
     }
 
     /// Most mistakes in waiting only show without a grace period, so correct code has to

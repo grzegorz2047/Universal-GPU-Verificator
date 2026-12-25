@@ -30,6 +30,9 @@ pub struct LiveSummary {
     /// The code under test recorded its inputs itself, so their order is the one in
     /// which it handled them.
     pub records_inputs: bool,
+    /// The sequence number with which the shutdown began. The application did nothing any
+    /// more, and the last maintenance step was over.
+    pub shutdown_seq: u64,
 }
 
 /// The time since this clock was made.
@@ -385,13 +388,18 @@ pub fn run_and_record<W: Write + Send + 'static>(
         }
     });
     let end = clock.now();
+    let shutdown_seq = recorder.next_seq();
     let (announced, logged) = (subject.records_inputs(), tap.logged.get());
     let handed = live.handed.get();
     subject.finish();
+    // Code that does not wait for everything must not leave the replay to guess how long the
+    // rest took.
+    backend.run_until(Nanos::MAX);
     if logged == if announced { handed } else { (0, 0) } {
         Ok(LiveSummary {
             duration_ns: end,
             records_inputs: announced,
+            shutdown_seq,
         })
     } else {
         Err(WrongInputLog {

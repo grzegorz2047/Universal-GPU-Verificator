@@ -91,14 +91,32 @@ same submission, which looks like a move.
 A recording is judged without running any code, so what it says about command lists and
 slots matters. The author of the judge wrote random programs that know themselves what they
 did wrong. They have up to three open lists for a queue, submit lists again, throw some
-away, move resources, and get memory late or not at all. A test runs 2,000 of them, and
-200,000 correct and 200,000 careless ones were run once for each row:
+away, move resources, have several slots for one resource, and get memory late or not at
+all. Half of them last longer than 2 s, so that rule 3 has something to check. Some use the
+`id` of a resource or a submission number again, learn of the newest completion first, write
+one `fence-completed` for each list, round `delay_ns`, measure it from the first of several
+lists or not at all, name a wrong slot, list or queue, or use memory that a resource has
+lost. A test runs 2,000 of them, and 200,000 correct and 200,000 careless ones were run once
+for each recording:
 
-| Recorded | Correct programs blamed | Wrong programs | Named with certainty | The rest |
-|---|---|---|---|---|
-| `list` and `slot-used` | 0 | 92,539 | 92,539 | |
-| `list` | 0 | 92,458 | 53,221 | open cases |
-| neither | 0 | 61,123 | 24,825 | open cases |
+| Recorded | Rule | Correct programs blamed | With open cases | Careless programs that broke the rule | Named with certainty | Open cases only |
+|---|---|---|---|---|---|---|
+| `list` and `slot-used` | 1 | 0 | 18,685 | 66,371 | 55,241 | 11,130 |
+| | 3 | 0 | 3,026 | 11,367 | 9,544 | 1,823 |
+| `list` | 1 | 0 | 82,797 | 59,316 | 28,557 | 30,759 |
+| | 3 | 0 | 17,190 | 11,356 | 7,672 | 3,684 |
+| `slot-used` | 1 | 0 | 61,992 | 45,284 | 21,542 | 23,742 |
+| | 3 | 0 | 2,670 | 15,326 | 10,755 | 4,571 |
+| neither | 1 | 0 | 105,175 | 36,148 | 13,893 | 22,255 |
+| | 3 | 0 | 12,830 | 15,288 | 9,154 | 6,134 |
+
+With both fields, the open cases come from programs that name wrong slots or slots that they
+have lost, leave uses out, do not measure how long work took, write one `fence-completed`
+for each list of a submission, use an `id` again, or choose slots late. No mistake was
+passed over without a word.
+
+A list that is submitted again and again costs memory only once. A recording of 1,000 uses in
+one list and 10,000 submissions needs 13 MiB. Before, it was 318 MiB.
 
 A second generator, by the author of the reference implementation, agrees: with both
 fields, none of 1,200 correct programs was blamed and none of 537 mistakes missed; with
@@ -134,6 +152,8 @@ reviewer. With correct code, 280 runs of this copy gave no alarm.
 | recorded work is protected by the grace period only | 165 of 280 |
 | the hold of a list that is thrown away is never dropped | 280 of 280 |
 | a resource whose last pin goes after its release is never queued | 140 of 280 |
+| only the last use of a submission gets the fence value | 264 of 280 |
+| closing one use of a resource drops all holds on it | 138 of 280 |
 
 Two were never named in 672 runs each: a pin does not bring a dead resource back, and
 neither does uncovering it. The resource then loses its slot although it is needed, which
@@ -166,28 +186,53 @@ nothing for it.
 | cache in `attach-gpu-alloc` | 8 | 0 | none | none | 201 MiB |
 
 An earlier version of this table said 16 of 16 as well, and then the test failed on Windows.
-A run on an idle computer hits the bad moments rarely. So threads are now held up on
-purpose, for up to 7 ms at 15 % of the moments of one kind. All runs of the region allocator
-after the fix, 3 s each, with no more than 24 at once:
+A run on an idle computer hits the bad moments rarely, so threads are now held up on purpose.
+The test `a_replay_repeats_a_live_run_with_threads_that_are_held_up` makes one run of 3 s for
+each of these moments. It holds up the first thread that comes there, and then one at regular
+intervals:
 
-| System | Threads held up | Runs | All decisions the same |
+| Moment | Held up | For |
+|---|---|---|
+| an input is recorded, and the GPU has not been called yet | every 101st | 6 ms |
+| before a look at a fence | every third | 3 ms |
+| between a submission and its signal | every seventh | 5 ms |
+| a step is over, and the fences do not move again yet | every second | 9 ms |
+| a heap was refused | each | 0.4 ms |
+| the memory report is made, and the snapshot is not recorded yet | every second | 50 ms |
+
+CI does this once on each system. After the last change, the live tests of the example were
+repeated 48 times on each, eight of them at the same time in the end:
+
+| Runs in CI | Linux | Windows | All decisions the same |
 |---|---|---|---|
-| Linux | between the recorded input and the call to the GPU | 96 | 96 |
-| Linux | before a submission | 96 | 96 |
-| Linux | between the submission and the signal | 96 | 96 |
-| Linux | after the record of a maintenance step | 48 | 48 |
-| Linux | after a step, before the fences move again | 48 | 48 |
-| Linux | after a refused heap | 96 | 96 |
-| Linux | around other calls to the GPU | 192 | 192 |
-| Linux | nowhere | 48 | 48 |
-| Windows in CI | six kinds of moments | 288 | 288 |
-| Windows in CI | nowhere | 48 | 48 |
-| Linux in CI | six kinds of moments | 288 | 288 |
-| Linux in CI | nowhere | 48 | 48 |
+| held up as above | 288 | 288 | 576 |
+| not held up | 48 | 48 | 96 |
+| cut off while work is running | 144 | 144 | 288 |
+| two lists submitted together, one much longer | 48 | 48 | 96 |
 
-The memory at the snapshots was the same in all of them, too. The runs in CI are the tests of
-the example, repeated 48 times on each system, eight of them at the same time. A normal run of
-CI does them once.
+A program that is not part of the repository chose at random instead: at one kind of moment,
+15 % of the threads were held up, for any time up to 7 ms. On Linux, with 24 runs of 3 s at
+once and both configurations in turn:
+
+| Threads held up | Runs | All decisions the same |
+|---|---|---|
+| between the recorded input and the call to the GPU | 96 | 96 |
+| before a submission | 96 | 96 |
+| between the submission and the signal | 96 | 96 |
+| after the record of a maintenance step | 48 | 48 |
+| after a step, before the fences move again | 48 | 48 |
+| after a refused heap | 96 | 96 |
+| around other calls to the GPU | 192 | 192 |
+| nowhere | 48 | 48 |
+
+Another 1,160 runs were cut off after 0.3 to 1.8 s, in the middle of work, with both workloads
+and many seeds: all the same, too.
+Before the shutdown was left out of the comparison, 2 of 160 such runs differed, although
+nothing was wrong with them. The memory at the snapshots was the same in all runs.
+
+What the code does to shut down is not compared. It waits for the GPU then, and the replay need
+not wait at the same places. Everything before that counts, also if only the replay does it.
+
 **Why the decisions.** Memory alone does not show that the order is lost: the second row
 would pass. If two threads come within microseconds, a recorder outside of the lock does
 not know which of them got the lock first. The region allocator depends on that order. One
@@ -210,7 +255,8 @@ one common completion in the recording, although the first can be finished long 
 last if a thread is held up in between. Now each has its own. And if a thread recorded an
 input between the answer of the code about its memory and the record of the snapshot, the
 snapshot stood behind that input. With threads held up there, dead memory at a snapshot
-differed now and then, by up to 0.94 MiB. The live run now asks again. Each of these has a test that holds up a thread there and fails without the fix.
+differed now and then, by up to 0.94 MiB. The live run now asks again. Each of these has a
+test that fails without the fix.
 
 **What cannot be compared exactly**, also for code that records its inputs:
 
@@ -223,8 +269,13 @@ differed now and then, by up to 0.94 MiB. The live run now asks again. Each of t
   attached code does it and records its inputs.
 * Code that asks how much memory is free. The answers are not recorded. No attached code does
   this either.
+* Code that reads the clock after it has recorded an input. The replay has the recorded time,
+  and the live run is already a little later. In a maintenance step it can be the other way
+  round: a replay begins the step at the time of the last fence that it saw in the live run.
+  If a limit lies in between, the decision differs. This follows from the design, too. The
+  reference implementation and the cache read the clock, but neither records its inputs.
 
-All three count as different; nothing is left out of the comparison for them.
+All of them count as different; nothing is left out of the comparison for them.
 
 **Why 1 MiB.** This is for code that does not record its inputs itself. An input that arrives
 between the end of a maintenance step and the snapshot can count in one run and not in the

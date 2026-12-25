@@ -51,6 +51,9 @@ impl State {
             known.gone = false;
             let shape = (known.desc.bytes, known.desc.alignment, known.desc.pool);
             self.regions.use_resource(id, shape, list, kind);
+        } else {
+            // Not ours, but the list is recorded anew all the same.
+            self.regions.begin(list.0, list.1);
         }
     }
 }

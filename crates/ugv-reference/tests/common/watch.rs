@@ -24,8 +24,8 @@ pub struct Findings {
     pub pins_broken: u64,
     /// Slots that were freed although a command list uses them that is not submitted yet.
     pub taken_from_lists: u64,
-    /// Submissions that repeat what was recorded without the number of a list. Such a list
-    /// is gone when it is submitted.
+    /// Submissions with a resource that was not recorded for this list since its last
+    /// reset. A list without a number is reset when it is submitted.
     pub repeated: u64,
     /// Slots of earlier resources that new ones with the same `id` got.
     pub inherited: u64,
@@ -93,8 +93,12 @@ struct State {
     fresh: BTreeSet<ResourceId>,
     pins: BTreeMap<ResourceId, u32>,
     ending: bool,
-    /// The list that is being submitted contains nothing.
-    empty: bool,
+    /// What every list contains, and whether it was submitted.
+    lists: BTreeMap<List, (BTreeSet<ResourceId>, bool)>,
+    /// What the list contains that is being submitted.
+    sent: BTreeSet<ResourceId>,
+    /// Whose slot is where.
+    owners: BTreeMap<(HeapId, u64), ResourceId>,
 }
 
 impl State {
@@ -105,10 +109,24 @@ impl State {
             }
             | Input::WholeUpload { id, queue, list } => {
                 self.open.entry((queue, list)).or_default().insert(id);
+                let (contents, submitted) = self.lists.entry((queue, list)).or_default();
+                if std::mem::take(submitted) {
+                    contents.clear();
+                }
+                contents.insert(id);
             }
             Input::Submitted { queue, list, .. } | Input::Discarded { queue, list } => {
                 self.held.remove(&(queue, list));
-                self.empty = list.is_none() && !self.open.contains_key(&(queue, list));
+                self.sent.clear();
+                if let Input::Submitted { .. } = input
+                    && let Some((contents, submitted)) = self.lists.get_mut(&(queue, list))
+                {
+                    self.sent.clone_from(contents);
+                    *submitted = true;
+                }
+                if list.is_none() || matches!(input, Input::Discarded { .. }) {
+                    self.lists.remove(&(queue, list));
+                }
                 for id in self.open.remove(&(queue, list)).unwrap_or_default() {
                     if let Some(at) = self.dead.get_mut(&id) {
                         *at = at_ns;
@@ -169,11 +187,14 @@ impl State {
                 ref accesses,
                 ..
             } => {
-                self.found.repeated += u64::from(self.empty && !accesses.is_empty());
+                let mut repeated = false;
                 for a in accesses {
                     let range = self.live.get_mut(&a.placement).unwrap();
                     range.used.insert(queue.0 as usize, point);
+                    let owner = self.owners.get(&(range.heap, range.start));
+                    repeated |= owner.is_none_or(|id| !self.sent.contains(id));
                 }
+                self.found.repeated += u64::from(repeated);
             }
             BackendOp::ZerosCopied {
                 queue,
@@ -212,7 +233,13 @@ impl State {
             Outcome::ResourceEnded { resource } => {
                 self.dead.insert(resource, at_ns);
             }
-            Outcome::SlotAllocated { resource, .. } => {
+            Outcome::SlotAllocated {
+                resource,
+                heap,
+                offset,
+                ..
+            } => {
+                self.owners.insert((heap, offset), resource);
                 self.fresh.remove(&resource);
             }
             Outcome::ResourceRevived { resource } => {

@@ -1,0 +1,12 @@
+{"ugv":1,"contains":["allocations","uses","submissions","fences","lifetimes"]}
+{"t":0,"type":"slot-allocated","resource":1,"heap":0,"offset":0,"bytes":65536}
+{"t":0,"type":"slot-allocated","resource":2,"heap":0,"offset":65536,"bytes":65536}
+{"t":0,"type":"first-use","id":1,"queue":0,"kind":"view","list":1}
+{"t":0,"type":"first-use","id":2,"queue":0,"kind":"view","list":2}
+{"t":0,"type":"submitted","queue":0,"submission":7,"list":1}
+{"t":7000000,"type":"submitted","queue":0,"submission":7,"list":2}
+{"t":8000000,"type":"fence-completed","queue":0,"submission":7,"delay_ns":1000000}
+{"t":8000000,"type":"resource-ended","resource":2}
+{"t":3008000000,"type":"fence-completed","queue":0,"submission":7,"delay_ns":3000000000}
+{"t":3008000000,"type":"slot-freed","resource":2,"heap":0,"offset":65536,"bytes":65536}
+{"type":"end"}

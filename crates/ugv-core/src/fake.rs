@@ -111,8 +111,14 @@ enum Sight {
     Fixed(Nanos),
 }
 
+/// So often may code ask for the fences while it shuts down and no signal is left.
+const VAIN_LOOKS: u64 = 100_000;
+
 struct State {
     sight: Sight,
+    /// How often the code has asked for a fence since the last one was reached. Only while
+    /// code shuts down in a replay.
+    vain_looks: Option<u64>,
     queues: Vec<Queue>,
     heaps: BTreeMap<HeapId, Heap>,
     placements: BTreeMap<PlacementId, Placed>,
@@ -185,6 +191,7 @@ impl FakeBackend {
         let failures = faults.failing_calls.iter();
         let state = State {
             sight: Sight::Now,
+            vain_looks: None,
             queues: (0..queues).map(queue).collect(),
             heaps: BTreeMap::new(),
             placements: BTreeMap::new(),
@@ -240,6 +247,41 @@ impl FakeBackend {
     /// same fences at each of its looks, as in a replay, where a step takes no time.
     pub(crate) fn fix_fences(&self, on: bool) {
         self.lock().sight = if on { Sight::Fix } else { Sight::Now };
+    }
+
+    /// From now on, time goes on while the code asks for fences without news. In a replay
+    /// it stands still otherwise, and a shutdown that asks in a loop would never end.
+    pub(crate) fn shut_down(&self) {
+        self.lock().vain_looks = Some(0);
+    }
+
+    /// The code asks for a fence. If it has asked for all of them since the last one was
+    /// reached, it waits for the next one: the clock moves there.
+    ///
+    /// # Panics
+    ///
+    /// If it asks on and on, although no signal is left.
+    fn look(&self) {
+        let mut state = self.lock();
+        let queues = state.queues.len() as u64;
+        let next = state.queues.iter().filter_map(|q| q.signals.front());
+        let next = next.map(|signal| signal.at).min();
+        let Some(looks) = &mut state.vain_looks else {
+            return;
+        };
+        *looks += 1;
+        let looks = *looks;
+        drop(state);
+        if looks > queues {
+            assert!(
+                looks < VAIN_LOOKS,
+                "it asks for the fence values again and again while it shuts down, \
+                 but no signal is left that could change them"
+            );
+            // It may also give up after some time.
+            self.clock
+                .sleep_until(next.unwrap_or(self.clock.now() + 1_000_000));
+        }
     }
 
     /// Runs a call: lets the GPU catch up, injects a planned failure or does the
@@ -337,6 +379,7 @@ impl State {
                 };
                 journal.add_at(signal.at, Observed::Op(op));
                 q.reached = Some(signal);
+                self.vain_looks = self.vain_looks.map(|_| 0);
             }
         }
     }
@@ -687,6 +730,7 @@ impl Backend for FakeBackend {
     }
 
     fn completed(&self, queue: QueueId) -> Result<u64, BackendError> {
+        self.look();
         self.call(Call::Completed, None, 0, |s, _| self.observe(s, queue))
     }
 

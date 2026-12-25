@@ -1,6 +1,7 @@
 //! Resources that something outside of the code under test refers to: the part of
 //! rule 1 that is about them.
 
+use super::deaths::another_ended;
 use super::doubts::{not_certain, reason};
 use super::{About, Owner, Placed, Slot, State, ms};
 use crate::verdict::Findings;
@@ -16,6 +17,8 @@ struct Pin {
     since: Nanos,
     /// The code knows of them and has to respect them.
     binding: bool,
+    /// That is not certain: perhaps the resource was dead already.
+    doubtful: bool,
 }
 
 /// What the application did to a resource that it does not use now.
@@ -35,8 +38,8 @@ pub(super) struct Loss {
     end: u64,
     pins: u64,
     pinned_since: Nanos,
-    /// Why it is not certain that any work had used the slot.
-    unclear: Option<Unclear>,
+    /// Why it is not certain that this is a mistake.
+    unclear: Option<String>,
     /// When it was freed.
     index: u64,
     seq: u64,
@@ -52,10 +55,10 @@ pub(super) struct Pins {
     announced: Vec<(u32, ResourceId)>,
     /// Losses in a recording that could still be part of a move or of the shutdown,
     /// with the index of the event, and with what else is not certain.
-    unsure: BTreeMap<ResourceId, (u64, Violation, Option<Unclear>)>,
-    /// Uses, by their command lists, that came after a pin which did not count. Once the
-    /// list is submitted, the code has heard of the use, and of the pin.
-    used_since: BTreeMap<ResourceId, (QueueId, Option<ListId>)>,
+    unsure: BTreeMap<ResourceId, (u64, Violation, Option<String>)>,
+    /// The command lists with uses that came after a pin which did not count. Once one of
+    /// them is submitted, the code has heard of the use, and of the pin.
+    used_since: BTreeMap<ResourceId, BTreeSet<(QueueId, Option<ListId>)>>,
     /// The last thing that the application did, as the index of the event.
     last_input: u64,
 }
@@ -113,7 +116,7 @@ impl State {
         if let Some((_, violation, unclear)) = id.and_then(|id| self.pins.unsure.remove(&id)) {
             match unclear {
                 None => self.blame(violation),
-                Some(why) => self.unsettled_loss(violation, &reason(why, &[])),
+                Some(why) => self.unsettled_loss(violation, &why),
             }
         }
         match *input {
@@ -147,7 +150,7 @@ impl State {
                 let pin = self.pins.pinned.get(&id);
                 if self.config.recorded && pin.is_some_and(|pin| !pin.binding) {
                     let uses = &mut self.pins.used_since;
-                    uses.entry(id).or_insert((queue, list));
+                    uses.entry(id).or_default().insert((queue, list));
                 }
             }
             Input::Released { id } => {
@@ -176,17 +179,17 @@ impl State {
             return;
         }
         let mut heard = Vec::new();
-        self.pins.used_since.retain(|id, used| {
-            let ends = *used == list;
-            if ends {
+        self.pins.used_since.retain(|id, lists| {
+            if lists.remove(&list) {
                 heard.push(*id);
             }
-            !ends
+            !lists.is_empty()
         });
         for id in heard.into_iter().filter(|_| submitted) {
-            let newest = self.slots(self.owner(id)).next();
-            if newest.is_some_and(|(_, slot)| slot.dead.is_none()) {
-                self.bind(id);
+            match self.newest_is_dead(id) {
+                Some(None) => self.bind(id),
+                Some(Some(true)) => self.bind_perhaps(id),
+                _ => {}
             }
         }
     }
@@ -202,6 +205,7 @@ impl State {
             count: 0,
             since: self.at,
             binding: false,
+            doubtful: false,
         });
         pin.count += 1;
         if pin.binding {
@@ -210,15 +214,24 @@ impl State {
         let excused = match self.pins.gone.get(&id) {
             Some(Gone::Released) => true,
             Some(Gone::Covered) => self.config.recorded,
-            // An older slot may still wait to be freed. The newest one tells.
-            None => {
-                let newest = self.slots(self.owner(id)).next();
-                self.config.recorded && newest.is_some_and(|(_, slot)| slot.dead.is_some())
-            }
+            None => match self.newest_is_dead(id).flatten() {
+                Some(true) if self.config.recorded => {
+                    self.bind_perhaps(id);
+                    true
+                }
+                dead => self.config.recorded && dead.is_some(),
+            },
         };
         if !excused {
             self.announce(id);
         }
+    }
+
+    /// Whether the newest slot of a resource is dead, if it has one, and whether that is
+    /// unclear. An older one may still wait to be freed.
+    fn newest_is_dead(&self, id: ResourceId) -> Option<Option<bool>> {
+        let (_, newest) = self.slots(self.owner(id)).next()?;
+        Some(newest.dead.as_ref().map(|death| death.unclear))
     }
 
     /// The code hears of the pins of a resource in the call that is open now.
@@ -242,6 +255,16 @@ impl State {
         let complete = self.has(Content::Resources);
         if let Some(pin) = self.pins.pinned.get_mut(&id) {
             pin.binding = complete;
+            pin.doubtful = false;
+        }
+    }
+
+    /// The same, unless the resource was dead. Nobody knows if it was.
+    fn bind_perhaps(&mut self, id: ResourceId) {
+        let complete = self.has(Content::Resources);
+        if let Some(pin) = self.pins.pinned.get_mut(&id).filter(|pin| !pin.binding) {
+            pin.binding = complete;
+            pin.doubtful = complete;
         }
     }
 
@@ -249,7 +272,7 @@ impl State {
         self.pins.announced.retain(|(_, other)| *other != id);
         self.pins.used_since.remove(&id);
         let pin = self.pins.pinned.remove(&id);
-        if pin.is_some_and(|pin| pin.binding)
+        if pin.is_some_and(|pin| pin.binding && !pin.doubtful)
             && self.any_slot(id, |state, at, slot| state.in_use(at, slot) == Some(None))
         {
             self.check(Rule::ReuseAfterFence);
@@ -263,7 +286,7 @@ impl State {
         let now = self.now;
         self.change_slots(owner, |slot| {
             if let Some(death) = slot.dead.as_mut().filter(|_| slot.number >= from) {
-                death.since = death.since.max(now);
+                death.restart(now);
             }
         });
     }
@@ -352,6 +375,10 @@ impl State {
         let Some(pin) = self.pins.pinned.get(&resource).filter(|pin| pin.binding) else {
             return;
         };
+        let unclear = match unclear {
+            None if pin.doubtful => Some(another_ended(resource)),
+            unclear => unclear.map(|why| reason(why, &[])),
+        };
         if self.finishing {
             if unclear.is_none() {
                 self.check(Rule::ReuseAfterFence);
@@ -382,7 +409,7 @@ impl State {
             }
             let violation = self.describe(&loss);
             if self.config.recorded {
-                let unsure = (loss.index, violation, loss.unclear);
+                let unsure = (loss.index, violation, loss.unclear.clone());
                 self.pins.unsure.insert(loss.resource, unsure);
             } else {
                 self.blame(violation);
@@ -453,7 +480,7 @@ impl State {
                  recording up to its end would settle it"
                     .to_owned()
             } else if let Some(why) = unclear {
-                reason(*why, &[])
+                why.clone()
             } else {
                 if findings.count(rule, most) {
                     findings.list(violation.clone());

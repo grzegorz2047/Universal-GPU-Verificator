@@ -38,6 +38,8 @@ pub struct LiveRun {
     /// The same as a file.
     file: Vec<u8>,
     records_inputs: bool,
+    /// From this record on, the code gave everything back.
+    shutdown_seq: u64,
 }
 
 /// How a replay compares with the live run that it repeats.
@@ -50,6 +52,8 @@ pub struct LiveComparison {
     pub decisions: usize,
     /// So many of them, from the start, are the same in the replay.
     pub same_decisions: usize,
+    /// Decisions in the replay, up to the same place.
+    pub replayed_decisions: usize,
     /// Memory snapshots that were compared.
     pub snapshots: usize,
     /// The largest difference in heap memory.
@@ -72,19 +76,24 @@ pub struct LiveComparison {
 /// The first decision that is not the same in the live run and in its replay.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct FirstDifference {
-    /// The records of the live run around it, which is marked.
+    /// The records of the live run around it, which is marked, or around the beginning of the
+    /// shutdown if it made no more.
     pub live: Vec<String>,
-    /// What happened in the replay around its decision in that place, which is marked
-    /// unless it made no more.
+    /// The same for the replay and its decision in that place.
     pub replayed: Vec<String>,
 }
 
 /// So many lines before and after a difference.
 const AROUND: usize = 12;
 
-/// Lines around the one at `place`, which is marked.
-fn around<T>(all: &[T], place: Option<usize>, line: impl Fn(&T) -> String) -> Vec<String> {
-    let middle = place.unwrap_or(all.len());
+/// Lines around the one at `place`, which is marked, or around `end`.
+fn around<T>(
+    all: &[T],
+    place: Option<usize>,
+    end: usize,
+    line: impl Fn(&T) -> String,
+) -> Vec<String> {
+    let middle = place.unwrap_or(end);
     let first = middle.saturating_sub(AROUND);
     let lines = all.iter().enumerate().skip(first).take(2 * AROUND + 1);
     let mark = |i| if Some(i) == place { ">" } else { " " };
@@ -103,7 +112,7 @@ struct Notes(Mutex<Vec<Event>>);
 impl Observer for Notes {
     fn observe(&self, event: &Event) {
         let wanted = match &event.what {
-            Observed::Begin(stage) => *stage == Stage::Maintain,
+            Observed::Begin(stage) => *stage != Stage::Input,
             Observed::Input(_) | Observed::Outcome(_) => true,
             Observed::Op(op) => {
                 matches!(
@@ -155,7 +164,8 @@ impl LiveRun {
         Self::of_script(checker, &script(seconds)).map_err(|e| e.to_string())
     }
 
-    fn of_script(
+    /// Runs the code of `checker` with a workload of your own.
+    pub fn of_script(
         checker: &Checker<'_>,
         script: &InputTrace,
     ) -> Result<Self, Box<dyn std::error::Error>> {
@@ -170,6 +180,7 @@ impl LiveRun {
             recording: Recording::read(&file[..])?,
             file,
             records_inputs: summary.records_inputs,
+            shutdown_seq: summary.shutdown_seq,
         })
     }
 
@@ -206,8 +217,14 @@ impl LiveRun {
         all
     }
 
-    /// Everything around the first decision that differs.
-    fn difference(&self, live: u64, notes: &[Event], replayed: Option<usize>) -> FirstDifference {
+    /// Everything around the first decision that differs, which one of the runs may lack.
+    fn difference(
+        &self,
+        live: Option<u64>,
+        notes: &[Event],
+        replayed: Option<usize>,
+        end: usize,
+    ) -> FirstDifference {
         let recording = &self.recording;
         let inputs = recording.inputs.records().iter();
         let inputs = inputs.map(|r| (r.seq, r.at_ns, format!("{:?}", r.what)));
@@ -215,10 +232,17 @@ impl LiveRun {
         let outcomes = outcomes.map(|r| (r.seq, r.at_ns, format!("  -> {:?}", r.what)));
         let mut all: Vec<_> = inputs.chain(outcomes).collect();
         all.sort_unstable();
-        let place = all.iter().position(|r| r.0 == live);
+        let shutdown = all.partition_point(|r| r.0 < self.shutdown_seq);
+        let at_ns = shutdown.checked_sub(1).map_or(0, |last| all[last].1);
+        // The same word as in the replay.
+        let finish = format!("{:?}", Stage::Finish);
+        all.insert(shutdown, (self.shutdown_seq, at_ns, finish));
+        let place = live.map(|seq| all.partition_point(|r| r.0 < seq));
         FirstDifference {
-            live: around(&all, place, |(seq, at, what)| line(*seq, *at, what)),
-            replayed: around(notes, replayed, |event| {
+            live: around(&all, place, shutdown, |(seq, at, what)| {
+                line(*seq, *at, what)
+            }),
+            replayed: around(notes, replayed, end, |event| {
                 let what = match &event.what {
                     Observed::Input(input) => format!("{input:?}"),
                     Observed::Outcome(outcome) => format!("  -> {outcome:?}"),
@@ -244,6 +268,7 @@ impl LiveRun {
             // Here, only the step itself can have looked at a fence that is recorded
             // before anything else happened, however long the step took.
             step_sees_ns: Nanos::MAX,
+            shutdown_seq: Some(self.shutdown_seq),
             // The refusals alone do not show when exactly there was memory again.
             heap_requests: self.records_inputs.then(|| self.heap_requests()),
             ..ReplayConfig::default()
@@ -253,21 +278,29 @@ impl LiveRun {
         let inputs = &self.recording.inputs;
         let summary = replay(inputs, &config, checker.factory(), &watch)?;
 
-        // After the last input, both runs come to their end in their own way.
-        let end = inputs.records().last().map_or(0, |r| r.seq);
-        let live = recorded.iter().filter(|r| r.seq < end);
+        // How the code gives everything back in the end is its own business: it waits for
+        // the GPU, and the two runs need not wait in the same places.
+        let live = recorded.iter().filter(|r| r.seq < self.shutdown_seq);
         let live: Vec<_> = live.filter(|r| is_decision(&r.what)).collect();
         let notes = notes.0.lock().unwrap_or_else(PoisonError::into_inner);
-        let replayed = notes.iter().enumerate().filter_map(|(i, e)| match e.what {
-            Observed::Outcome(outcome) if is_decision(&outcome) => Some((i, outcome)),
-            _ => None,
-        });
+        let end = notes
+            .iter()
+            .position(|e| e.what == Observed::Begin(Stage::Finish));
+        let end = end.unwrap_or(notes.len());
+        let replayed = notes[..end]
+            .iter()
+            .enumerate()
+            .filter_map(|(i, e)| match e.what {
+                Observed::Outcome(outcome) if is_decision(&outcome) => Some((i, outcome)),
+                _ => None,
+            });
         let replayed: Vec<(usize, Outcome)> = replayed.collect();
         let same = live.iter().zip(&replayed);
         let same = same.take_while(|(a, (_, b))| a.what == *b).count();
-        let difference = (self.records_inputs && same < live.len()).then(|| {
+        let differs = same < live.len().max(replayed.len());
+        let difference = (self.records_inputs && differs).then(|| {
             let place = replayed.get(same).map(|(i, _)| *i);
-            self.difference(live[same].seq, &notes, place)
+            self.difference(live.get(same).map(|r| r.seq), &notes, place, end)
         });
 
         let snapshots = self.recording.outcomes.snapshots();
@@ -279,6 +312,7 @@ impl LiveRun {
             records_inputs: self.records_inputs,
             decisions: live.len(),
             same_decisions: same,
+            replayed_decisions: replayed.len(),
             snapshots: d.snapshots,
             heap_difference: d.heap,
             dead_difference: d.dead,
@@ -326,12 +360,14 @@ impl fmt::Display for FirstDifference {
 
 impl LiveComparison {
     /// Whether the replay is close enough. None if there was nothing to compare: no
-    /// snapshot, or neither memory nor decisions in the live run.
+    /// snapshot, or neither memory nor decisions in both runs.
     pub fn fine(&self) -> Option<bool> {
         let nothing = self.heap_bytes + self.dead_bytes == 0 && self.decisions == 0;
         let close = self.heap_difference.exceeded + self.dead_difference.exceeded == 0;
-        let same = !self.records_inputs || self.same_decisions == self.decisions;
-        (self.snapshots > 0 && !nothing).then_some(close && same)
+        let same = [self.decisions, self.replayed_decisions] == [self.same_decisions; 2];
+        let same = same || !self.records_inputs;
+        let fine = close && same;
+        (self.snapshots > 0 && !(nothing && fine)).then_some(fine)
     }
 
     /// What was asked for, without measured numbers.
@@ -368,8 +404,13 @@ impl LiveComparison {
             self.snapshots, self.dropped
         );
         let _ = write!(text, "  decisions: the first {}", self.same_decisions);
-        let _ = write!(text, " of {} are the same", self.decisions);
-        text.push_str(match (self.records_inputs, self.decisions) {
+        let _ = write!(
+            text,
+            " of {} are the same, the replay made {}",
+            self.decisions, self.replayed_decisions
+        );
+        let decisions = self.decisions.max(self.replayed_decisions);
+        text.push_str(match (self.records_inputs, decisions) {
             (true, 0) => "\n        NOTE: the code reports none, so this check means nothing\n",
             (true, _) => "\n",
             (false, _) => " (not checked)\n",
@@ -440,6 +481,7 @@ pub(crate) mod tests {
             records_inputs,
             decisions: 100,
             same_decisions: 100,
+            replayed_decisions: 100,
             snapshots: d.snapshots,
             heap_difference: d.heap,
             dead_difference: d.dead,
@@ -477,6 +519,31 @@ pub(crate) mod tests {
         assert!(other(true).detail().starts_with("not as it should be"));
         assert_eq!(other(false).fine(), Some(true));
         assert!(other(false).text().contains("99 of 100"));
+    }
+
+    /// The replay can also go on where the live run did nothing any more.
+    #[test]
+    fn a_decision_of_the_replay_alone_counts() {
+        let more = |own| LiveComparison {
+            replayed_decisions: 101,
+            ..off(own, 0, 0)
+        };
+        assert_eq!(more(true).fine(), Some(false));
+        assert_eq!(more(false).fine(), Some(true));
+        // Also if the live run made none at all.
+        let only = LiveComparison {
+            decisions: 0,
+            same_decisions: 0,
+            replayed_decisions: 7,
+            heap_bytes: 0,
+            dead_bytes: 0,
+            ..off(true, 0, 0)
+        };
+        assert_eq!(only.fine(), Some(false));
+        assert!(only.detail().starts_with("not as it should be"));
+        assert!(!only.text().contains("the code reports none"));
+        let text = more(true).text();
+        assert!(text.contains("100 of 100 are the same, the replay made 101"));
     }
 
     #[test]
@@ -521,6 +588,7 @@ pub(crate) mod tests {
         let silent = LiveComparison {
             decisions: 0,
             same_decisions: 0,
+            replayed_decisions: 0,
             ..silent
         };
         assert_eq!(silent.text().matches("NOTE").count(), 3);

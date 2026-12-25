@@ -268,9 +268,21 @@ impl TextureCache {
         }
     }
 
+    /// Notes that something is recorded into a command list. If it was submitted, it was
+    /// reset before this, and what was in it is gone.
+    pub fn begin(&mut self, list: List) {
+        if let Some(recorded) = self.lists.get_mut(&list)
+            && std::mem::take(&mut recorded.submitted)
+        {
+            recorded.uses.clear();
+        }
+    }
+
     /// Notes that a command list uses a texture, which is created if it is not in the
-    /// cache. Does nothing if there is no memory.
+    /// cache. If there is no memory, the use is left out.
     pub fn use_texture(&mut self, key: Key, shape: Shape, list: List, how: Use) {
+        // Before anything can go wrong: the list must not be sent with its old contents.
+        self.begin(list);
         let number = match self.textures.get(&key) {
             Some(number) => *number,
             None => {
@@ -313,10 +325,6 @@ impl TextureCache {
             });
         }
         let recorded = self.lists.entry(list).or_default();
-        if std::mem::take(&mut recorded.submitted) {
-            // It was reset, and now it is recorded anew.
-            recorded.uses.clear();
-        }
         recorded.uses.push((number, kind));
     }
 

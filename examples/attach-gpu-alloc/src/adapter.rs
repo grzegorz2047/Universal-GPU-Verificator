@@ -57,6 +57,9 @@ impl State {
                 pool: known.desc.pool.0,
             };
             self.cache.use_texture(id.0, shape, list, how);
+        } else {
+            // Not ours, but the list is recorded anew all the same.
+            self.cache.begin(list);
         }
     }
 }
