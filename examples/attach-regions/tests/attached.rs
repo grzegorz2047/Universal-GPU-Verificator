@@ -2,11 +2,11 @@
 
 use attach_regions::adapter::RegionTarget;
 use std::collections::BTreeSet;
-use ugv_cli::{Checker, RuleSettings, Target};
+use ugv_cli::{Checker, LiveRun, RuleSettings, Target};
 use ugv_core::{FaultPlan, Profile, ReplayConfig};
 use ugv_judge::{Rule, Status};
-use ugv_trace::Recording;
 use ugv_trace::synth::{Scenario, Streaming, streaming};
+use ugv_trace::{Input, InputTrace, Recording};
 
 const RULES: &str = include_str!("../rules.json");
 
@@ -97,4 +97,32 @@ fn pinned_resources_keep_their_memory() {
             assert!(matches!(first, Status::Passed { .. }), "{first:?}");
         }
     }
+}
+
+/// The allocator records its inputs under its lock. So a replay repeats every single
+/// decision of a run with real threads, and the comparison notices if it does not.
+#[test]
+fn a_replay_repeats_every_decision_of_a_live_run() {
+    let rules = RuleSettings::parse(RULES).unwrap();
+    let checker = Checker::new(&RegionTarget, "whole-heap", None, &rules).unwrap();
+    let mut run = LiveRun::record(&checker, 3).unwrap();
+    let compared = run.compare(&checker, 0).unwrap();
+    assert!(compared.records_inputs, "it has to record them itself");
+    assert!(compared.decisions > 3000, "{compared:?}");
+    assert_eq!(compared.same_decisions, compared.decisions);
+    assert_eq!(compared.fine(), Some(true), "{compared:?}");
+
+    // As if two threads had been recorded in one order and got the lock in the other.
+    let inputs = &run.recording.inputs;
+    let mut records = inputs.records().to_vec();
+    let first_uses: Vec<usize> = (0..records.len())
+        .filter(|i| matches!(records[*i].what, Input::WholeUpload { .. }))
+        .collect();
+    let (a, b) = (first_uses[1000], first_uses[1001]);
+    let what = records[a].what;
+    records[a].what = records[b].what;
+    records[b].what = what;
+    run.recording.inputs = InputTrace::new(inputs.settings().clone(), records, 0);
+    let compared = run.compare(&checker, 0).unwrap();
+    assert_eq!(compared.fine(), Some(false), "{compared:?}");
 }

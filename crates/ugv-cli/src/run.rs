@@ -159,12 +159,21 @@ pub struct Deviation {
 
 /// How much two runs may differ: by a part of the recorded value or by a fixed
 /// amount, whichever is more. The amount is for figures that are nearly zero.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
 pub struct Tolerance {
     /// Percent of the recorded value.
     pub percent: f64,
     /// Bytes.
     pub bytes: u64,
+}
+
+/// How much the memory of two runs may differ.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+pub struct Limits {
+    /// Heap memory.
+    pub heap: Tolerance,
+    /// Dead memory.
+    pub dead: Tolerance,
 }
 
 impl Deviation {
@@ -183,13 +192,13 @@ impl Deviation {
 pub fn largest_difference(
     recorded: &[Snapshot],
     replayed: &[Snapshot],
-    allowed: Tolerance,
+    allowed: Limits,
 ) -> Difference {
     let mut result = Difference::default();
     for (a, b) in recorded.iter().zip(replayed) {
         result.snapshots += 1;
-        result.heap.add(a.heap_bytes, b.heap_bytes, allowed);
-        result.dead.add(a.dead_bytes, b.dead_bytes, allowed);
+        result.heap.add(a.heap_bytes, b.heap_bytes, allowed.heap);
+        result.dead.add(a.dead_bytes, b.dead_bytes, allowed.dead);
     }
     result
 }
@@ -226,9 +235,13 @@ mod tests {
 
     #[test]
     fn the_larger_of_both_limits_applies() {
-        let allowed = Tolerance {
+        let limit = Tolerance {
             percent: 3.0,
             bytes: 1000,
+        };
+        let allowed = Limits {
+            heap: limit,
+            dead: limit,
         };
         let shot = |heap_bytes, dead_bytes| Snapshot {
             heap_bytes,

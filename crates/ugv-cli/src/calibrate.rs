@@ -1,28 +1,24 @@
 //! `ugv calibrate`: does the harness find mistakes, and only mistakes?
 
-use crate::report::{LIMITS, Report, VerdictReport, limits, mib, write_json};
+use crate::live::{LIVE_DEAD_BYTES, LiveComparison, LiveRun};
+use crate::report::{LIMITS, Report, VerdictReport, limits, write_json};
 use crate::run::parallel;
-use crate::{
-    Checker, Deviation, Judged, KnownBug, RuleSettings, Target, Tolerance, judge_recording,
-    largest_difference,
-};
+use crate::{Checker, Judged, KnownBug, RuleSettings, Target, judge_recording};
 use serde::Serialize;
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::path::PathBuf;
-use std::sync::Arc;
-use ugv_core::live::{self, LiveConfig, SystemClock, run_and_record};
-use ugv_core::{Clock, Factory, FaultPlan, Profile, ReplayConfig, replay};
+use ugv_core::live::SystemClock;
+use ugv_core::{Clock, FaultPlan, Profile, ReplayConfig};
 use ugv_judge::{Rule, Status, Verdict};
-use ugv_trace::synth::{Layout, Scenario, Streaming, streaming};
-use ugv_trace::{DEFAULT_MEMORY_BYTES, InputTrace, Recorder, Recording, Snapshot};
+use ugv_trace::synth::{Layout, Scenario};
 
 pub(crate) struct Request<'a> {
     pub target: &'a dyn Target,
     pub bug_seeds: u64,
     pub clean_seeds: u64,
     pub live_seconds: u64,
-    /// How many bytes the replay of the live run may be off. One heap if not given.
+    /// How far dead memory may be off in the replay of the live run.
     pub live_allow_bytes: Option<u64>,
     pub rules: RuleSettings,
     pub json: Option<PathBuf>,
@@ -31,10 +27,6 @@ pub(crate) struct Request<'a> {
 /// A bug counts as found if the right rule is named for at least this share of
 /// the seeds.
 const REQUIRED_PERCENT: u64 = 80;
-
-/// A replay may differ this much from the live run it was recorded from, or by the
-/// fixed amount in the request, whichever is more.
-const LIVE_TOLERANCE_PERCENT: f64 = 3.0;
 
 /// The name of the workload of rule 5.
 const WORK: &str = "waiting";
@@ -133,15 +125,8 @@ struct Timing {
     repeat_ms: u64,
     total_ms: u64,
     /// Not a time, but it comes from a run in real time.
-    live_snapshots: usize,
-    live_heap_difference: Deviation,
-    live_dead_difference: Deviation,
-    /// The largest figures in the recording, to compare the differences with.
-    live_heap_bytes: u64,
-    live_dead_bytes: u64,
-    live_allowed_percent: f64,
-    live_allowed_bytes: u64,
-    live_records_dropped: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    live: Option<LiveComparison>,
 }
 
 fn broken_rules(verdict: &Verdict) -> impl Iterator<Item = Rule> {
@@ -332,13 +317,18 @@ fn check_clean(
 ) -> (Check, Check, CleanReport) {
     let mut jobs = Vec::new();
     for seed in 1..=seeds {
-        for config in 0..checkers.len() {
-            for scenario in Scenario::ALL {
-                jobs.extend(Profile::ALL.map(|p| (seed, config, Some((scenario, p)))));
-            }
-            // Rule 5 has workloads of its own.
-            jobs.push((seed, config, None));
+        // The configurations take turns, so that each meets every combination of
+        // workload, faults and layout.
+        let mut turn = (seed - 1) as usize / Layout::ALL.len();
+        let mut next = || {
+            turn += 1;
+            (turn - 1) % checkers.len()
+        };
+        for scenario in Scenario::ALL {
+            jobs.extend(Profile::ALL.map(|p| (seed, next(), Some((scenario, p)))));
         }
+        // Rule 5 has workloads of its own.
+        jobs.push((seed, next(), None));
     }
     let results = parallel(jobs.len(), |index| {
         let (seed, config, run) = jobs[index];
@@ -414,14 +404,14 @@ fn check_clean(
         .map(|(r, _)| r.name())
         .partition(|name| rules.enabled(name));
     let mut detail = format!(
-        "{} alarms in {} runs: {seeds} seeds, {} configurations, {} workloads, \
-         {} kinds of faults, {} memory layouts each",
+        "{} alarms in {} runs: {seeds} seeds, {} workloads with {} memory layouts, \
+         {} kinds of faults; {} configurations take turns",
         alarms - work_alarms,
-        runs - seeds * checkers.len() as u64,
-        checkers.len(),
+        runs - seeds,
         Scenario::ALL.len(),
+        Layout::ALL.len(),
         Profile::ALL.len(),
-        Layout::ALL.len()
+        checkers.len()
     );
     if !off.is_empty() {
         let _ = write!(detail, "; switched off: {}", off.join(", "));
@@ -437,10 +427,7 @@ fn check_clean(
     let work = Check {
         name: "no false alarms, rule 5",
         status: verdict(work_alarms, work_checked),
-        detail: format!(
-            "{work_alarms} alarms in {} runs with up to 32,000 waiting resources",
-            seeds * checkers.len() as u64
-        ),
+        detail: format!("{work_alarms} alarms in {seeds} runs with up to 32,000 waiting resources"),
     };
     (clean, work, report)
 }
@@ -461,8 +448,8 @@ fn check_repeatable(checkers: &[Checker<'_>]) -> Check {
     }
 }
 
-/// Runs the code with real threads and real time, replays what was recorded and
-/// compares the memory at every snapshot.
+/// Runs the code with real threads and real time and compares that with a replay of
+/// what was recorded.
 ///
 /// The second check judges the recording as it is, like one from a program in
 /// another language. The rules have to come to the same result there.
@@ -486,25 +473,14 @@ fn check_live(
         let off = || "switched off".to_owned();
         return Ok((check(SKIPPED, off()), direct(SKIPPED, off())));
     }
-    let factory = checker.factory();
-    let script = streaming(Streaming {
-        // Long enough for the last snapshot to be taken.
-        duration_ms: seconds * 1000 + 100,
-        small: seconds * 700,
-        large: seconds * 3,
-        live_bytes: 128 << 20,
-        address_space: 256 << 20,
-        ..Streaming::quick(1)
-    });
-    let (recording, dropped) = match record(&script, factory) {
-        Ok(result) => result,
+    let live = match LiveRun::record(checker, seconds) {
+        Ok(live) => live,
         Err(e) => {
             let direct = direct(SKIPPED, "there is no usable recording".to_owned());
-            return Ok((check(FAILED, e.to_string()), direct));
+            return Ok((check(FAILED, e), direct));
         }
     };
-    timing.live_records_dropped = dropped;
-    let verdict = judge_recording(&recording, request.target, &request.rules);
+    let verdict = judge_recording(&live.recording, request.target, &request.rules);
     let verdict = verdict.map_err(|e| e.to_string())?;
     let passed = verdict.rules.iter();
     let passed = passed.filter(|(_, s)| matches!(s, Status::Passed { .. }));
@@ -514,60 +490,20 @@ fn check_live(
         None if passed.is_empty() => direct(SKIPPED, "no rule could be applied".to_owned()),
         None => direct(PASSED, format!("checked: {}", passed.join(", "))),
     };
-    let recorded = recording.outcomes.snapshots();
-    let replayed = match replay(&recording.inputs, &ReplayConfig::default(), factory, &[]) {
-        Ok(summary) => summary.snapshots,
+    let dead_bytes = request.live_allow_bytes.unwrap_or(LIVE_DEAD_BYTES);
+    let compared = match live.compare(checker, dead_bytes) {
+        Ok(compared) => compared,
         Err(e) => return Ok((check(FAILED, e.to_string()), direct)),
     };
-    let replayed: Vec<Snapshot> = replayed.iter().map(|(_, s)| *s).collect();
-    let allowed = Tolerance {
-        percent: LIVE_TOLERANCE_PERCENT,
-        bytes: request
-            .live_allow_bytes
-            .unwrap_or(script.settings().heap_bytes),
+    let status = match compared.fine() {
+        None => SKIPPED,
+        Some(true) => PASSED,
+        Some(false) => FAILED,
     };
-    let d = largest_difference(&recorded, &replayed, allowed);
-    timing.live_snapshots = d.snapshots;
-    timing.live_heap_difference = d.heap;
-    timing.live_dead_difference = d.dead;
-    let largest = |f: fn(&Snapshot) -> u64| recorded.iter().map(f).max().unwrap_or(0);
-    timing.live_heap_bytes = largest(|s| s.heap_bytes);
-    timing.live_dead_bytes = largest(|s| s.dead_bytes);
-    timing.live_allowed_percent = allowed.percent;
-    timing.live_allowed_bytes = allowed.bytes;
-    if d.snapshots == 0 {
-        return Ok((
-            check(SKIPPED, "too short for a snapshot".to_owned()),
-            direct,
-        ));
-    }
-    let close = d.heap.exceeded + d.dead.exceeded == 0;
     // No measured numbers here: they are part of `timing`.
-    let detail = format!(
-        "heap and dead memory within {LIVE_TOLERANCE_PERCENT} % or {} MiB, whichever is \
-         more, at every snapshot",
-        mib(allowed.bytes)
-    );
-    let check = if close {
-        check(PASSED, detail)
-    } else {
-        check(FAILED, format!("not {detail}"))
-    };
-    Ok((check, direct))
-}
-
-fn record(
-    script: &InputTrace,
-    factory: &Factory<'_>,
-) -> Result<(Recording, u64), Box<dyn std::error::Error>> {
-    let recorder = Arc::new(Recorder::new(
-        Vec::new(),
-        &live::settings(script),
-        DEFAULT_MEMORY_BYTES,
-    )?);
-    run_and_record(script, LiveConfig::default(), factory, &recorder)?;
-    let file = recorder.finish()?.unwrap_or_default();
-    Ok((Recording::read(&file[..])?, recorder.stats().dropped))
+    let detail = compared.detail();
+    timing.live = Some(compared);
+    Ok((check(status, detail), direct))
 }
 
 fn text(report: &Report<Calibration, Timing>) -> String {
@@ -638,28 +574,8 @@ fn text(report: &Report<Calibration, Timing>) -> String {
         }
         text.push_str(&e.verdict.text());
     }
-    if t.live_snapshots > 0 {
-        let _ = writeln!(
-            text,
-            "\nLive run against its replay, {} snapshots, {} records dropped\n\
-             allowed: {} % or {} MiB, whichever is more",
-            t.live_snapshots,
-            t.live_records_dropped,
-            t.live_allowed_percent,
-            mib(t.live_allowed_bytes)
-        );
-        for (name, d, most) in [
-            ("heap", t.live_heap_difference, t.live_heap_bytes),
-            ("dead", t.live_dead_difference, t.live_dead_bytes),
-        ] {
-            let _ = writeln!(
-                text,
-                "  {name}: up to {:.1} MiB, off by at most {:.2} MiB or {:.2} %",
-                mib(most),
-                mib(d.bytes),
-                d.percent
-            );
-        }
+    if let Some(live) = &t.live {
+        text.push_str(&live.text());
     }
     let _ = writeln!(
         text,

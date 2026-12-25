@@ -99,14 +99,14 @@ enum Command {
         /// Seeds for each known bug.
         #[arg(long, default_value_t = 50)]
         bug_seeds: u64,
-        /// Seeds for the correct code, in every configuration.
+        /// Seeds for the correct code. The configurations take turns.
         #[arg(long, default_value_t = 200)]
         clean_seeds: u64,
         /// Length of the run in real time, 0 to skip it.
         #[arg(long, default_value_t = 12)]
         live_seconds: u64,
-        /// How far the replay of that run may be off in MiB, if that is more than
-        /// 3 % [default: one heap].
+        /// How far dead memory may be off in the replay of that run, in MiB
+        /// [default: 1].
         #[arg(long)]
         live_allow_mib: Option<u64>,
         /// Settings file for the rules.

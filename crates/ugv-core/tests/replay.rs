@@ -550,7 +550,7 @@ fn a_step_sees_fences_that_finish_while_it_runs() {
         _ => None,
     });
     let desc = created.unwrap();
-    let seen = |late: Nanos| {
+    let seen = |late: Nanos, step_sees_ns: Nanos| {
         let step = 10 * MS;
         let submission = SubmissionId(1);
         let inputs = [
@@ -581,11 +581,39 @@ fn a_step_sees_fences_that_finish_while_it_runs() {
         let trace = InputTrace::new(Settings::default(), records.collect(), 0);
         let values = Arc::new(Mutex::new(Vec::new()));
         let make = |h: Harness| -> Box<dyn Subject> { Box::new(Polls(h.backend, values.clone())) };
-        replay(&trace, &ReplayConfig::default(), &make, &[]).unwrap();
+        let config = ReplayConfig {
+            step_sees_ns,
+            ..ReplayConfig::default()
+        };
+        replay(&trace, &config, &make, &[]).unwrap();
         values.lock().unwrap()[0]
     };
-    assert_eq!(seen(MS / 2), 1);
-    assert_eq!(seen(5 * MS), 0);
+    let usual = ReplayConfig::default().step_sees_ns;
+    assert_eq!(seen(MS / 2, usual), 1);
+    assert_eq!(seen(5 * MS, usual), 0);
+    // Unless the caller knows better.
+    assert_eq!(seen(5 * MS, 5 * MS), 1);
+}
+
+/// Snapshots at given places in the order of the inputs, whatever the time.
+#[test]
+fn snapshots_can_be_taken_after_given_inputs() {
+    let script = streaming(Streaming::quick(1));
+    let created = |r: &Recorded<Input>| match r.what {
+        Input::ResourceCreated { desc, .. } => Some((r.seq, desc.bytes)),
+        _ => None,
+    };
+    let created: Vec<(u64, u64)> = script.records().iter().filter_map(created).collect();
+    let config = ReplayConfig {
+        snapshots_after: vec![created[4].0 - 1, created[4].0, u64::MAX - 1],
+        ..ReplayConfig::default()
+    };
+    let summary = replay(&script, &config, &Naive::build, &[]).unwrap();
+    let seen: Vec<u64> = (summary.snapshots.iter())
+        .map(|(_, s)| s.streamed_bytes)
+        .collect();
+    let sum = |count: usize| -> u64 { created[..count].iter().map(|c| c.1).sum() };
+    assert_eq!(seen, [sum(4), sum(5), sum(created.len())]);
 }
 
 /// Code that says it records its inputs but leaves some out, or records them although

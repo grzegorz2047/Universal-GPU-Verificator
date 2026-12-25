@@ -19,10 +19,6 @@ const MS: Nanos = 1_000_000;
 /// The longest recording that is accepted: one day.
 const MAX_LENGTH: Nanos = 24 * 60 * 60 * 1000 * MS;
 
-/// A fence that is recorded right after the beginning of a maintenance step, and is
-/// not later than this, was seen by the step.
-const STEP_SEES: Nanos = MS;
-
 /// Numbers of queues above this are taken for damage.
 pub(crate) const MAX_QUEUES: u32 = 1024;
 
@@ -34,6 +30,13 @@ pub struct ReplayConfig {
     pub step_ns: Nanos,
     /// Time between memory snapshots.
     pub snapshot_ns: Nanos,
+    /// Takes the snapshots here instead: after all inputs up to these sequence
+    /// numbers, which have to be in order. With the places of the snapshots in the
+    /// recording, both see the same moment, however late the recorded one was.
+    pub snapshots_after: Vec<u64>,
+    /// A fence that is recorded right after the beginning of a maintenance step, and
+    /// is not later than this, was seen by the step.
+    pub step_sees_ns: Nanos,
     /// How long maintenance goes on after the last input, before shutdown.
     pub settle_ns: Nanos,
     /// How long work takes if the recording does not say it.
@@ -47,6 +50,8 @@ impl Default for ReplayConfig {
         Self {
             step_ns: 10 * MS,
             snapshot_ns: 2000 * MS,
+            snapshots_after: Vec::new(),
+            step_sees_ns: MS,
             settle_ns: 3000 * MS,
             latency_ns: 4 * MS,
             faults: FaultPlan::default(),
@@ -260,12 +265,16 @@ pub fn replay(
         };
         while let Some((index, r)) = feed.peek() {
             driver.run_until(r.at_ns);
+            driver.recorded_snapshots(r.seq);
             // A forced switch during one of the steps may have delivered it.
             if feed.peek().is_some_and(|(now, _)| now == index) {
                 if r.what == Input::Maintenance {
                     feed.advance(r);
                     let began = crate::Clock::now(&*clock);
-                    feed.move_clock(feed.fences_seen_from(r.at_ns).max(began));
+                    feed.move_clock(
+                        feed.fences_seen_from(r.at_ns, config.step_sees_ns)
+                            .max(began),
+                    );
                     driver.step(began);
                 } else {
                     feed.deliver(r, &*subject);
@@ -277,6 +286,7 @@ pub fn replay(
             let first = end + config.step_ns.max(1);
             feed.next_step.store(first, Ordering::SeqCst);
         }
+        driver.recorded_snapshots(u64::MAX);
         driver.run_until(end + config.settle_ns);
         staged(&journal, Stage::Finish, || subject.finish());
         (driver.steps, driver.snapshots)
@@ -346,14 +356,14 @@ impl Feed {
     ///
     /// A real step takes time. If a fence finishes between its beginning and the
     /// moment when the code looks, it is recorded before anything else happens.
-    fn fences_seen_from(&self, begin: Nanos) -> Nanos {
+    fn fences_seen_from(&self, begin: Nanos, for_ns: Nanos) -> Nanos {
         let next = self.next.load(Ordering::SeqCst);
         let records = self.inputs.records().get(next..).unwrap_or_default();
         let fences = records
             .iter()
             .take_while(|r| matches!(r.what, Input::FenceCompleted { .. }));
         let times = fences.map(|r| r.at_ns);
-        let seen = times.filter(|at| *at <= begin.saturating_add(STEP_SEES));
+        let seen = times.filter(|at| *at <= begin.saturating_add(for_ns));
         seen.max().unwrap_or(begin).max(begin)
     }
 
@@ -446,8 +456,18 @@ impl Driver<'_> {
         maintaining.store(false, Ordering::SeqCst);
         self.steps += 1;
         let taken = self.snapshots.len() as u64;
-        if now >= (taken + 1) * self.config.snapshot_ns.max(1) {
+        if self.config.snapshots_after.is_empty()
+            && now >= (taken + 1) * self.config.snapshot_ns.max(1)
+        {
             self.snapshot(now);
+        }
+    }
+
+    /// Takes the snapshots that come before the input `seq`.
+    fn recorded_snapshots(&mut self, seq: u64) {
+        let marks = &self.config.snapshots_after;
+        while marks.get(self.snapshots.len()).is_some_and(|m| *m < seq) {
+            self.snapshot(crate::Clock::now(&*self.feed.clock));
         }
     }
 

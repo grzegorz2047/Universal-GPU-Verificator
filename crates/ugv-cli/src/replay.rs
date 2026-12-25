@@ -2,7 +2,7 @@
 
 use crate::report::{LIMITS, mib};
 use crate::report::{Report, RunReport, VerdictReport, dropped_warning, limits, notes, write_json};
-use crate::{Checker, RuleSettings, Target, Tolerance, largest_difference};
+use crate::{Checker, Limits, RuleSettings, Target, Tolerance, largest_difference};
 use serde::Serialize;
 use std::fmt::Write as _;
 use std::path::PathBuf;
@@ -106,6 +106,10 @@ pub(crate) fn run(request: &Request<'_>) -> Result<bool, String> {
         let any = Tolerance {
             percent: f64::INFINITY,
             bytes: u64::MAX,
+        };
+        let any = Limits {
+            heap: any,
+            dead: any,
         };
         let d = largest_difference(&recorded, &replayed, any);
         (d.snapshots > 0).then_some(RecordedDifference {

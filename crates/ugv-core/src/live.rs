@@ -22,6 +22,16 @@ use ugv_trace::{
     SubmissionId,
 };
 
+/// What a live run did, besides the recording.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LiveSummary {
+    /// The measured duration.
+    pub duration_ns: Nanos,
+    /// The code under test recorded its inputs itself, so their order is the one in
+    /// which it handled them.
+    pub records_inputs: bool,
+}
+
 /// The time since this clock was made.
 #[derive(Debug)]
 pub struct SystemClock(Instant);
@@ -268,9 +278,9 @@ fn split(script: &InputTrace, queues: u32) -> Vec<Vec<Task>> {
 
 /// Plays `script` in real time against the code that `factory` builds, and
 /// records what really happens: one thread for the application, one for every
-/// further queue, one for maintenance and the recorder's own. Returns the measured
-/// duration, or an error if the code records its inputs in a wrong way. The caller
-/// makes the recorder with [`settings`] and finishes it.
+/// further queue, one for maintenance and the recorder's own. Fails if the code
+/// records its inputs in a wrong way. The caller makes the recorder with [`settings`]
+/// and finishes it.
 ///
 /// # Panics
 ///
@@ -280,7 +290,7 @@ pub fn run_and_record<W: Write + Send + 'static>(
     config: LiveConfig,
     factory: &Factory<'_>,
     recorder: &Arc<Recorder<W>>,
-) -> Result<Nanos, WrongInputLog> {
+) -> Result<LiveSummary, WrongInputLog> {
     let clock = Arc::new(SystemClock::new());
     let queues = script.queues();
     let tap = Arc::new(Tap {
@@ -345,7 +355,10 @@ pub fn run_and_record<W: Write + Send + 'static>(
     let handed = live.handed.get();
     subject.finish();
     if logged == if announced { handed } else { (0, 0) } {
-        Ok(end)
+        Ok(LiveSummary {
+            duration_ns: end,
+            records_inputs: announced,
+        })
     } else {
         Err(WrongInputLog {
             announced,

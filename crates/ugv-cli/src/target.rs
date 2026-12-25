@@ -84,7 +84,13 @@ impl Target for ReferenceTarget {
     }
 
     fn configs(&self) -> Vec<String> {
-        Strategy::ALL.iter().map(|s| s.name().to_owned()).collect()
+        // Without a grace period, slots are reused as soon as the GPU allows it. That
+        // is where most mistakes in waiting show, so correct code has to be checked
+        // there, too.
+        let usual = Strategy::ALL.iter().map(|s| s.name().to_owned());
+        let short = Strategy::ALL.iter();
+        let short = short.map(|s| format!("{},grace-ms=1", s.name()));
+        usual.chain(short).collect()
     }
 
     fn bugs(&self) -> Vec<KnownBug> {
