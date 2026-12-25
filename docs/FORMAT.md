@@ -127,9 +127,12 @@ name it with `list` in every record that has this field.
 * Numbers count for each queue separately and begin at 1. It is best to use a new one for
   each list that you record, also if the object in your program is the same.
 * If several lists go to the queue at once, write one `submitted` for each, in their order
-  and with the same `submission`. One `fence-completed` is enough for all of them,
-  measured from the last one. If you know when each list was finished, you can record one for
-  each, in this order, with `delay_ns` from its own `submitted`.
+  and with the same `submission`. Then write either one `fence-completed` for all of them,
+  after the last one is finished and with `delay_ns` from the last `submitted`, or one for
+  each, in the order of submission, with `delay_ns` from its own `submitted`. A single one
+  finishes everything that was submitted with this number so far. If there are several, each
+  finishes one list for certain. Memory of a later list that is given away between them is an
+  open case.
 * A list can be submitted again, with a new `submission`. It does the same work again, in
   the same slots. So these must still exist then. In between, the list does not keep them.
 * Write `discarded` when you reset a list, also after it was submitted. If you record a
@@ -150,8 +153,15 @@ or look for memory only when the work is submitted. If yours does any of this, w
 * If there are none, your program has changed the recorded work: the list uses this slot
   now, and not the one named last. Record such a change before the `submitted`. After it,
   it means the next submission of the list.
-* The first one for a use may come at any time, even after the `submitted`, but before the
-  slot is freed.
+* The first one for a use may come at any time after the use, also after the `submitted`, but
+  before the slot is freed. If it comes after the `submitted` and names a slot that was
+  allocated after it, although the resource had one before, or something else was submitted on
+  this queue or recorded about the resource in between, it is certain only for the next
+  submission of the list.
+* `heap` and `offset` have to be those of a `slot-allocated` of this resource, **not the place
+  of the data inside it**, and the use has to be recorded before, in the same list. A
+  `slot-used` that does not fit is ignored. The report counts such records and shows the first
+  ones, and the uses that they were perhaps meant for are open cases until a right one comes.
 
 #### What is left open
 
@@ -166,12 +176,18 @@ each rule. This happens if
 * uses without `list` were `discarded`, and the next `submitted` on the queue has no `list`
   either: maybe only some of them were thrown away, or all were submitted after all;
 * records with and without `list` are mixed on one queue;
+* a `slot-used` does not fit, or the first one for a use comes after the submission and names a
+  newer slot, see above;
+* several lists have the same `submission` and more than one `fence-completed`, and memory of a
+  later list is given away between them;
+* the `id` of a resource is used again, and the reports of earlier deaths come late;
 * there is no `slot-used`, and the resource gets another slot between the use and the
   submission, or lost its newest one before the use and still has an older one;
 * there is no `slot-used`, and the resource has a slot when the use is recorded, but was
   dead, covered or released, and no `resource-revived` follows;
 * there is no `slot-used`, the slot is freed before the submission, and right after the
-  submission the resource gets another one or memory is refused;
+  submission the resource gets another one or memory is refused. Further `submitted` with the
+  same number, or on another queue, may come in between;
 * there is no `slot-used`, the resource has no slot when the use is recorded, and before it
   gets one, memory is refused, something else is recorded about the resource, or any work
   is submitted.
