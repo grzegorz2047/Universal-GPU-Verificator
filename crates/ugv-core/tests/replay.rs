@@ -21,7 +21,7 @@ struct Naive {
 struct State {
     sizes: BTreeMap<ResourceId, (PoolId, u64)>,
     slots: BTreeMap<ResourceId, (HeapId, PlacementId, u64)>,
-    work: BTreeMap<QueueId, Vec<Access>>,
+    work: BTreeMap<(QueueId, Option<ListId>), Vec<Access>>,
     signaled: BTreeMap<QueueId, u64>,
 }
 
@@ -67,23 +67,36 @@ impl Naive {
 impl Subject for Naive {
     fn input(&self, input: &Input) {
         let state = &mut *self.state.lock().unwrap();
-        let (id, queue, kind) = match *input {
+        let (id, list, kind) = match *input {
             Input::ResourceCreated { id, desc } => {
                 state.sizes.insert(id, (desc.pool, desc.bytes));
                 return;
             }
             Input::Covered { id, .. } | Input::Released { id } => return self.free(state, id),
-            Input::WholeUpload { id, queue } => (id, queue, AccessKind::WriteAll),
-            Input::FirstUse { id, queue, kind } => {
+            Input::WholeUpload { id, queue, list } => (id, (queue, list), AccessKind::WriteAll),
+            Input::FirstUse {
+                id,
+                queue,
+                kind,
+                list,
+            } => {
                 let kind = match kind {
                     UseKind::Barrier => AccessKind::Touch,
                     UseKind::Upload => AccessKind::WritePart,
                     UseKind::View | UseKind::Copy => AccessKind::Read,
                 };
-                (id, queue, kind)
+                (id, (queue, list), kind)
             }
-            Input::Submitted { queue, .. } => {
-                let accesses = &state.work.remove(&queue).unwrap_or_default()[..];
+            Input::Discarded { queue, list } => {
+                state.work.remove(&(queue, list));
+                return;
+            }
+            Input::Submitted { queue, list, .. } => {
+                // The work stays there, in case it is submitted again.
+                let accesses = &state.work.get(&(queue, list)).cloned().unwrap_or_default()[..];
+                if list.is_none() {
+                    state.work.remove(&(queue, list));
+                }
                 let gpu = &self.harness.backend;
                 // Every queue waits for everything on the others.
                 for (&on, &value) in &state.signaled {
@@ -99,7 +112,7 @@ impl Subject for Naive {
         if let Some(placement) = self.slot(state, id) {
             state
                 .work
-                .entry(queue)
+                .entry(list)
                 .or_default()
                 .push(Access { placement, kind });
         }
@@ -381,6 +394,129 @@ fn a_live_run_can_be_recorded_and_replayed() {
     .unwrap();
 }
 
+/// A request for memory was granted less than a millisecond after another one was refused,
+/// and between two that were. The refusals alone do not show that.
+#[test]
+fn requests_for_heaps_can_be_answered_as_they_were() {
+    let text = r#"{"ugv":1}
+        {"t":0,"type":"resource-created","id":1,"desc":{"bytes":4096}}
+        {"t":0,"type":"resource-created","id":2,"desc":{"bytes":4096}}
+        {"t":0,"type":"resource-created","id":3,"desc":{"bytes":4096}}
+        {"t":10000000,"type":"first-use","id":1,"queue":0,"kind":"view"}
+        {"t":10000000,"type":"out-of-memory","pool":0,"requested_bytes":4096}
+        {"t":10300000,"type":"first-use","id":2,"queue":0,"kind":"view"}
+        {"t":20000000,"type":"first-use","id":3,"queue":0,"kind":"view"}
+        {"t":20000000,"type":"out-of-memory","pool":0,"requested_bytes":4096}
+        {"t":50000000,"type":"submitted","queue":0,"submission":1}"#;
+    let inputs = Recording::read(text.as_bytes()).unwrap().inputs;
+    let request = |seq, refused| HeapRequest {
+        seq,
+        pool: PoolId(0),
+        bytes: 4096,
+        refused,
+    };
+    let recorded = vec![request(4, true), request(5, false), request(7, true)];
+    #[derive(Default)]
+    struct Created(Mutex<Vec<Nanos>>);
+    impl Observer for Created {
+        fn observe(&self, event: &Event) {
+            if let Observed::Op(BackendOp::HeapCreated { .. }) = event.what {
+                self.0.lock().unwrap().push(event.at_ns);
+            }
+        }
+    }
+    let created = |heap_requests| {
+        let created = Arc::new(Created::default());
+        let watch: [Arc<dyn Observer>; 1] = [created.clone()];
+        let config = ReplayConfig {
+            heap_requests,
+            ..ReplayConfig::default()
+        };
+        replay(&inputs, &config, &Naive::build, &watch).unwrap();
+        created.0.lock().unwrap().clone()
+    };
+    assert_eq!(created(Some(recorded)), [10_300_000]);
+    // Other code can ask at any time, so the refusals make a period.
+    assert!(created(None).is_empty());
+}
+
+/// A live run hands command lists that are submitted together to the GPU one after the
+/// other. If a thread is held in between, the first one is finished long before the second
+/// one, and the recording and its replay show that.
+#[test]
+fn lists_that_are_submitted_together_can_be_finished_one_by_one() {
+    struct Held(Harness);
+    impl Subject for Held {
+        fn input(&self, input: &Input) {
+            if let Input::Submitted { queue, list, .. } = *input {
+                let list = list.map_or(0, ListId::number);
+                if list == 2 {
+                    let clock = &self.0.clock;
+                    clock.sleep_until(clock.now() + 50 * MS);
+                }
+                let work = Work {
+                    accesses: &[],
+                    token: 0,
+                };
+                self.0.backend.submit(queue, &work).unwrap();
+                self.0.backend.signal(queue, list).unwrap();
+            }
+        }
+        fn maintain(&self) {
+            let _ = self.0.backend.completed(QueueId(0));
+        }
+        fn memory(&self) -> MemoryReport {
+            MemoryReport::default()
+        }
+        fn finish(&self) {}
+    }
+    /// When fences are reached.
+    #[derive(Default)]
+    struct Reached(Mutex<Vec<(u64, Nanos)>>);
+    impl Observer for Reached {
+        fn observe(&self, event: &Event) {
+            if let Observed::Op(BackendOp::FenceReached { value, at_ns, .. }) = event.what {
+                self.0.lock().unwrap().push((value, at_ns));
+            }
+        }
+    }
+
+    let text = r#"{"ugv":1}
+        {"t":0,"type":"resource-created","id":1,"desc":{"bytes":4096}}
+        {"t":0,"type":"first-use","id":1,"queue":0,"kind":"view","list":1}
+        {"t":0,"type":"first-use","id":1,"queue":0,"kind":"view","list":2}
+        {"t":0,"type":"submitted","queue":0,"submission":7,"list":1}
+        {"t":0,"type":"submitted","queue":0,"submission":7,"list":2}
+        {"t":10000000,"type":"fence-completed","queue":0,"submission":7,"delay_ns":10000000}
+        {"t":200000000,"type":"released","id":1}"#;
+    let script = Recording::read(text.as_bytes()).unwrap().inputs;
+    let recorder =
+        Arc::new(Recorder::new(Vec::new(), &settings(&script), DEFAULT_MEMORY_BYTES).unwrap());
+    let build = |harness: Harness| -> Box<dyn Subject> { Box::new(Held(harness)) };
+    run_and_record(&script, LiveConfig::default(), &build, &recorder).unwrap();
+    let file = recorder.finish().unwrap().unwrap();
+    let recorded = Recording::read(&file[..]).unwrap().inputs;
+    let finished = recorded.records().iter().filter_map(|r| match r.what {
+        Input::FenceCompleted { submission, .. } => Some((submission.0, r.at_ns)),
+        _ => None,
+    });
+    let finished: Vec<_> = finished.collect();
+    let [(7, first), (7, second)] = finished[..] else {
+        panic!("{finished:?}");
+    };
+    assert!(second > first + 30 * MS, "{finished:?}");
+
+    // Without the pause, but with the times of the recording.
+    let unheld = |mut harness: Harness| -> Box<dyn Subject> {
+        harness.clock = Arc::new(VirtualClock::new());
+        Box::new(Held(harness))
+    };
+    let reached = Arc::new(Reached::default());
+    let watch: [Arc<dyn Observer>; 1] = [reached.clone()];
+    replay(&recorded, &ReplayConfig::default(), &unheld, &watch).unwrap();
+    assert_eq!(*reached.0.lock().unwrap(), [(1, first), (2, second)]);
+}
+
 #[test]
 fn a_recording_without_uses_cannot_be_replayed() {
     let file = include_bytes!("../../../docs/format-examples/minimal.jsonl");
@@ -524,7 +660,10 @@ fn a_step_sees_fences_that_finish_while_it_runs() {
     struct Polls(Arc<dyn Backend>, Arc<Mutex<Vec<u64>>>);
     impl Subject for Polls {
         fn input(&self, input: &Input) {
-            if let Input::Submitted { queue, submission } = *input {
+            if let Input::Submitted {
+                queue, submission, ..
+            } = *input
+            {
                 let work = Work {
                     accesses: &[],
                     token: 0,
@@ -561,9 +700,17 @@ fn a_step_sees_fences_that_finish_while_it_runs() {
                     id,
                     queue,
                     kind: UseKind::View,
+                    list: None,
                 },
             ),
-            (0, Input::Submitted { queue, submission }),
+            (
+                0,
+                Input::Submitted {
+                    queue,
+                    submission,
+                    list: None,
+                },
+            ),
             (step, Input::Maintenance),
             (
                 step + late,
@@ -703,7 +850,13 @@ fn a_live_step_sees_one_state_of_the_gpu() {
     let inputs = (0..500).map(|i| {
         let queue = QueueId(0);
         let submission = SubmissionId(i);
-        (i * 2 * MS, Input::Submitted { queue, submission })
+        let list = None;
+        let submitted = Input::Submitted {
+            queue,
+            submission,
+            list,
+        };
+        (i * 2 * MS, submitted)
     });
     let done = (0..500).map(|i| Input::FenceCompleted {
         queue: QueueId(0),

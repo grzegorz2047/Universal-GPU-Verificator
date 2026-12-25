@@ -78,16 +78,18 @@ impl Rig {
     }
 
     /// For each write that did not wait for a read: where it was, and the read.
-    fn unordered(&self) -> Vec<[(QueueId, u64); 2]> {
+    /// Writes that do not wait for earlier work, and that work.
+    fn unordered(&self) -> Vec<([(QueueId, u64); 2], Earlier)> {
         let log = self.log.0.lock().unwrap();
         let pair = |e: &Event| match e.what {
             Observed::Op(BackendOp::UnorderedWrite {
                 queue,
                 point,
-                reader,
-                read_at,
+                other,
+                other_at,
+                earlier,
                 ..
-            }) => Some([(queue, point), (reader, read_at)]),
+            }) => Some(([(queue, point), (other, other_at)], earlier)),
             _ => None,
         };
         log.iter().filter_map(pair).collect()
@@ -181,12 +183,67 @@ fn a_write_has_to_wait_for_reads_on_other_queues() {
         assert!(r.unordered().is_empty());
         // Its own queue is in order, the other one is not.
         r.submit(B, p, write);
-        assert_eq!(r.unordered(), [[(B, 3), (A, 2)]]);
-        // The next write only has to wait for this one.
+        assert_eq!(r.unordered(), [([(B, 3), (A, 2)], Earlier::Reads)]);
+        // That does not hide the reads from later writes.
         r.submit(B, p, write);
-        assert_eq!(r.unordered().len(), 1);
+        assert_eq!(r.unordered().len(), 2);
+        r.gpu.signal(A, 1).unwrap();
+        r.gpu.queue_wait(B, A, 1).unwrap();
+        r.submit(B, p, write);
+        assert_eq!(r.unordered().len(), 2);
         assert!(r.stale().is_empty());
     }
+}
+
+/// No read is needed to notice it, and a write on the reader's own queue does not hide
+/// anything.
+#[test]
+fn a_write_has_to_wait_for_writes_on_other_queues() {
+    for write in [AccessKind::WriteAll, AccessKind::WritePart] {
+        let r = rig(FaultPlan::default());
+        let p = r.place(0);
+        r.submit(B, p, AccessKind::Read);
+        r.gpu.signal(B, 1).unwrap();
+        r.submit(B, p, write);
+        // Only for the read.
+        r.gpu.queue_wait(A, B, 1).unwrap();
+        r.submit(A, p, write);
+        assert_eq!(r.unordered(), [([(A, 1), (B, 2)], Earlier::Writes)]);
+        r.gpu.signal(B, 2).unwrap();
+        r.gpu.queue_wait(A, B, 2).unwrap();
+        r.submit(A, p, write);
+        assert_eq!(r.unordered().len(), 1);
+    }
+    // Every one of these begins while the one before may still go on.
+    let r = rig(FaultPlan::default());
+    let p = r.place(0);
+    for queue in [A, B, A] {
+        r.submit(queue, p, AccessKind::WriteAll);
+    }
+    let early = [[(B, 1), (A, 1)], [(A, 2), (B, 1)]];
+    assert_eq!(r.unordered(), early.map(|both| (both, Earlier::Writes)));
+    // Something else was here before, and a partial write leaves some of it.
+    let r = rig(FaultPlan::default());
+    let old = r.place(0);
+    r.submit(A, old, AccessKind::WriteAll);
+    r.gpu.signal(A, 1).unwrap();
+    r.gpu.wait(A, 1).unwrap();
+    r.gpu.unplace(old).unwrap();
+    let p = r.place(0);
+    r.submit(A, p, AccessKind::WritePart);
+    r.submit(B, p, AccessKind::WriteAll);
+    assert_eq!(r.unordered(), [([(B, 1), (A, 2)], Earlier::Writes)]);
+    // The latest write of each queue counts.
+    let r = rig(FaultPlan::default());
+    r.gpu.copy_zeros(A, r.heap, 4096, 4096).unwrap();
+    r.gpu.copy_zeros(A, r.heap, 0, 4096).unwrap();
+    r.submit(B, r.place(0), AccessKind::WriteAll);
+    assert_eq!(r.unordered(), [([(B, 1), (A, 2)], Earlier::Writes)]);
+    // Zeros are written, too.
+    let r = rig(FaultPlan::default());
+    r.gpu.copy_zeros(A, r.heap, 0, 8192).unwrap();
+    r.submit(B, r.place(0), AccessKind::WriteAll);
+    assert_eq!(r.unordered(), [([(B, 1), (A, 1)], Earlier::Writes)]);
 }
 
 #[test]

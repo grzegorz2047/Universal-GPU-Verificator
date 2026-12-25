@@ -12,7 +12,9 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
 use std::thread;
 use std::time::Duration;
-use ugv_trace::{Content, Input, InputTrace, Outcome, QueueId, Recorded, Snapshot, SubmissionId};
+use ugv_trace::{
+    Content, Input, InputTrace, Outcome, PoolId, QueueId, Recorded, Snapshot, SubmissionId,
+};
 
 const MS: Nanos = 1_000_000;
 
@@ -41,8 +43,28 @@ pub struct ReplayConfig {
     pub settle_ns: Nanos,
     /// How long work takes if the recording does not say it.
     pub latency_ns: Nanos,
+    /// How every request for a heap was answered in the recording, in order. For a
+    /// replay of the same code with the same settings: a request gets the answer that it
+    /// got while the same input was handled.
+    ///
+    /// Without this, the recorded refusals make periods in which memory is refused, since
+    /// other code asks at other times. Their ends are only known to about a millisecond.
+    pub heap_requests: Option<Vec<HeapRequest>>,
     /// What goes wrong, in addition to what the recording contains.
     pub faults: FaultPlan,
+}
+
+/// A request for a heap in a recording.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HeapRequest {
+    /// The sequence number of the record that tells of it.
+    pub seq: u64,
+    /// Where the heap should have been.
+    pub pool: PoolId,
+    /// Its size.
+    pub bytes: u64,
+    /// The system had no memory.
+    pub refused: bool,
 }
 
 impl Default for ReplayConfig {
@@ -54,6 +76,7 @@ impl Default for ReplayConfig {
             step_sees_ns: MS,
             settle_ns: 3000 * MS,
             latency_ns: 4 * MS,
+            heap_requests: None,
             faults: FaultPlan::default(),
         }
     }
@@ -118,18 +141,39 @@ impl fmt::Display for ReplayError {
 
 impl std::error::Error for ReplayError {}
 
-/// How long each submission took in the recording.
-pub(crate) fn delays(inputs: &InputTrace) -> BTreeMap<(QueueId, SubmissionId), Nanos> {
-    let delay = |input: &Input| match *input {
-        Input::FenceCompleted {
+pub(crate) type Delays = BTreeMap<(QueueId, SubmissionId, Nanos), Nanos>;
+
+/// How long each submission took in the recording, by the time of its `submitted`.
+///
+/// Several lists can go to a queue in one submission. A completion that is measured from an
+/// earlier one of them does not count for the later ones.
+pub(crate) fn delays(inputs: &InputTrace) -> Delays {
+    let mut finished: BTreeMap<_, Vec<(Nanos, Nanos)>> = BTreeMap::new();
+    for r in inputs.records() {
+        if let Input::FenceCompleted {
             queue,
             submission,
             delay_ns,
-        } => Some(((queue, submission), delay_ns.min(MAX_LENGTH))),
+        } = r.what
+        {
+            let since = r.at_ns.saturating_sub(delay_ns);
+            let finished = finished.entry((queue, submission)).or_default();
+            finished.push((since, delay_ns.min(MAX_LENGTH)));
+        }
+    }
+    let delay = |r: &Recorded<Input>| match r.what {
+        Input::Submitted {
+            queue, submission, ..
+        } => {
+            let finished = finished.get(&(queue, submission))?;
+            let own = finished.iter().find(|(since, _)| *since >= r.at_ns);
+            // Recorded times can be a little off.
+            let (_, delay) = own.or(finished.last())?;
+            Some(((queue, submission, r.at_ns), *delay))
+        }
         _ => None,
     };
-    let records = inputs.records().iter();
-    records.filter_map(|r| delay(&r.what)).collect()
+    inputs.records().iter().filter_map(delay).collect()
 }
 
 /// When the system refused memory in the recording. A record marks one moment;
@@ -231,6 +275,7 @@ pub fn replay(
             config.step_ns.max(1)
         }),
         given_up: AtomicBool::new(false),
+        heap_requests: config.heap_requests.clone(),
     });
     let run = AssertUnwindSafe(|| {
         let switcher = Arc::new(Switcher {
@@ -317,13 +362,21 @@ fn panic_message(panic: &(dyn Any + Send)) -> String {
         .unwrap_or_else(|| "(no message)".to_owned())
 }
 
+/// The code under test is called for this, unlike for what the GPU or the system does.
+fn is_handled(input: &Input) -> bool {
+    !matches!(
+        input,
+        Input::FenceCompleted { .. } | Input::OutOfMemory { .. }
+    )
+}
+
 /// The inputs and how they reach the code under test. The thread of the replay and
 /// the one for forced switches share it, but only one of them runs at a time.
 struct Feed {
     inputs: InputTrace,
     /// The position of the next input.
     next: AtomicUsize,
-    delays: BTreeMap<(QueueId, SubmissionId), Nanos>,
+    delays: Delays,
     clock: Arc<VirtualClock>,
     backend: Arc<FakeBackend>,
     journal: Arc<Journal>,
@@ -336,6 +389,7 @@ struct Feed {
     next_step: AtomicU64,
     /// The other thread did not come back in time, and the replay has ended.
     given_up: AtomicBool,
+    heap_requests: Option<Vec<HeapRequest>>,
 }
 
 impl Feed {
@@ -369,9 +423,21 @@ impl Feed {
 
     /// Goes on to the input after `r`, which is the next one.
     fn advance(&self, r: &Recorded<Input>) {
-        self.next.fetch_add(1, Ordering::SeqCst);
+        let next = self.next.fetch_add(1, Ordering::SeqCst) + 1;
         self.seq.store(r.seq, Ordering::SeqCst);
         self.journal.set_seq(r.seq);
+        if let Some(requests) = &self.heap_requests
+            && is_handled(&r.what)
+        {
+            // What was recorded before the next input was handled belongs to this one.
+            let mut later = self.inputs.records()[next..].iter();
+            let end = later.find(|r| is_handled(&r.what));
+            let end = end.map_or(u64::MAX, |r| r.seq);
+            let from = requests.partition_point(|q| q.seq < r.seq);
+            let own = requests[from..].iter().take_while(|q| q.seq < end);
+            let own = own.map(|q| (q.pool, q.bytes, q.refused)).collect();
+            self.backend.answer_requests(own);
+        }
     }
 
     /// Hands over the next input, `r`. Returns false if it is not one that the code
@@ -387,8 +453,10 @@ impl Feed {
                 let sum = sum.saturating_add(desc.bytes);
                 self.streamed_bytes.store(sum, Ordering::SeqCst);
             }
-            Input::Submitted { queue, submission } => {
-                if let Some(&delay) = self.delays.get(&(queue, submission)) {
+            Input::Submitted {
+                queue, submission, ..
+            } => {
+                if let Some(&delay) = self.delays.get(&(queue, submission, r.at_ns)) {
                     self.backend.set_latency(queue, delay);
                 }
             }

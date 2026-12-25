@@ -10,7 +10,8 @@ use ugv_trace::{Content, Contents, Recording, ResourceId};
 pub enum Rule {
     /// 1. A freed slot is not reused before every queue that used it has passed
     ///    its fence, and not freed at all while something outside of the code still
-    ///    refers to its resource. A write waits for reads on other queues.
+    ///    refers to its resource. A write waits for earlier reads and writes of the
+    ///    same memory on other queues.
     ReuseAfterFence,
     /// 2. No queue reads a reused slot before the zeroing or a full overwrite is
     ///    complete and visible to that queue.
@@ -115,13 +116,20 @@ pub enum Status {
 }
 
 /// The result of a run.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Verdict {
     /// One entry for every rule, in order.
     pub rules: Vec<(Rule, Status)>,
     /// The violations, in the order in which they were found. A limited number
     /// for each rule.
     pub violations: Vec<Violation>,
+    /// How often the recording leaves open whether a rule is broken: in one reading that
+    /// makes sense it is, and in another one it is not. These cases are not violations and
+    /// not checks. Only rules that have some, in order.
+    pub open: Vec<(Rule, u64)>,
+    /// The open cases, like the violations. The message says what is not certain, and
+    /// which field in the recording would settle it.
+    pub open_cases: Vec<Violation>,
 }
 
 impl Verdict {
@@ -202,6 +210,11 @@ pub(crate) struct Findings {
     checks: BTreeMap<Rule, u64>,
     broken: BTreeMap<Rule, u64>,
     listed: Vec<Violation>,
+    open: BTreeMap<Rule, u64>,
+    /// With numbers, so that they can be found again.
+    open_listed: Vec<(u64, Violation)>,
+    /// The number for the next open case.
+    next: u64,
 }
 
 impl Findings {
@@ -214,6 +227,39 @@ impl Findings {
         let times = self.broken.entry(rule).or_default();
         *times += 1;
         *times <= list_at_most as u64
+    }
+
+    /// Counts an open case, lists it unless there are too many, and returns its number.
+    pub fn open_case(
+        &mut self,
+        rule: Rule,
+        list_at_most: usize,
+        case: impl FnOnce() -> Violation,
+    ) -> u64 {
+        *self.open.entry(rule).or_default() += 1;
+        let number = self.next;
+        self.next += 1;
+        let listed = self.open_listed.iter().filter(|(_, c)| c.rule == rule);
+        if listed.count() < list_at_most {
+            self.open_listed.push((number, case()));
+        }
+        number
+    }
+
+    /// An open case has turned out to be a violation.
+    pub fn close(&mut self, rule: Rule, number: u64) {
+        if let Some(times) = self.open.get_mut(&rule) {
+            *times -= 1;
+        }
+        self.open_listed.retain(|(other, _)| *other != number);
+    }
+
+    /// The number of open cases of each rule, and those that are listed.
+    pub fn open(&self) -> (Vec<(Rule, u64)>, Vec<Violation>) {
+        let open = self.open.iter().filter(|(_, times)| **times > 0);
+        let open = open.map(|(rule, times)| (*rule, *times)).collect();
+        let listed = self.open_listed.iter().map(|(_, case)| case.clone());
+        (open, listed.collect())
     }
 
     /// Lists a violation and returns its position.

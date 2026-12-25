@@ -3,10 +3,15 @@
 use crate::report::mib;
 use crate::{Checker, Deviation, Limits, Tolerance, largest_difference};
 use serde::Serialize;
-use std::fmt::Write as _;
+use std::fmt::{self, Write as _};
+use std::io;
+use std::path::Path;
 use std::sync::{Arc, Mutex, PoisonError};
 use ugv_core::live::{self, LiveConfig, run_and_record};
-use ugv_core::{Event, Nanos, Observed, Observer, ReplayConfig, ReplayError, replay};
+use ugv_core::{
+    BackendOp, Event, HeapRequest, Nanos, Observed, Observer, ReplayConfig, ReplayError, Stage,
+    replay,
+};
 use ugv_trace::synth::{Streaming, streaming};
 use ugv_trace::{
     DEFAULT_MEMORY_BYTES, Input, InputTrace, Outcome, Recorded, Recorder, Recording, Snapshot,
@@ -30,6 +35,8 @@ const FRAMES_LATER_NS: u64 = 6_000_000;
 pub struct LiveRun {
     /// The recording.
     pub recording: Recording,
+    /// The same as a file.
+    file: Vec<u8>,
     records_inputs: bool,
 }
 
@@ -57,19 +64,58 @@ pub struct LiveComparison {
     pub allowed: Limits,
     /// Records that did not make it into the recording.
     pub dropped: u64,
+    /// Where the runs part, if they have to be the same.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub difference: Option<FirstDifference>,
 }
 
-/// Notes the decisions of a replay.
-#[derive(Default)]
-struct Decisions(Mutex<Vec<Outcome>>);
+/// The first decision that is not the same in the live run and in its replay.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct FirstDifference {
+    /// The records of the live run around it, which is marked.
+    pub live: Vec<String>,
+    /// What happened in the replay around its decision in that place, which is marked
+    /// unless it made no more.
+    pub replayed: Vec<String>,
+}
 
-impl Observer for Decisions {
+/// So many lines before and after a difference.
+const AROUND: usize = 12;
+
+/// Lines around the one at `place`, which is marked.
+fn around<T>(all: &[T], place: Option<usize>, line: impl Fn(&T) -> String) -> Vec<String> {
+    let middle = place.unwrap_or(all.len());
+    let first = middle.saturating_sub(AROUND);
+    let lines = all.iter().enumerate().skip(first).take(2 * AROUND + 1);
+    let mark = |i| if Some(i) == place { ">" } else { " " };
+    let lines = lines.map(|(i, one)| format!("{} {}", mark(i), line(one)));
+    lines.collect()
+}
+
+fn line(seq: u64, at_ns: Nanos, what: &str) -> String {
+    format!("{seq:>6} {:>11.6} ms  {what}", at_ns as f64 / 1e6)
+}
+
+/// Notes what happens in a replay.
+#[derive(Default)]
+struct Notes(Mutex<Vec<Event>>);
+
+impl Observer for Notes {
     fn observe(&self, event: &Event) {
-        if let Observed::Outcome(outcome) = event.what
-            && is_decision(&outcome)
-        {
+        let wanted = match &event.what {
+            Observed::Begin(stage) => *stage == Stage::Maintain,
+            Observed::Input(_) | Observed::Outcome(_) => true,
+            Observed::Op(op) => {
+                matches!(
+                    op,
+                    BackendOp::FenceReached { .. } | BackendOp::Failed { .. }
+                )
+            }
+            Observed::End(_) => false,
+        };
+        if wanted {
             let mut list = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-            list.push(outcome);
+            list.push(event.clone());
         }
     }
 }
@@ -77,6 +123,10 @@ impl Observer for Decisions {
 fn is_decision(outcome: &Outcome) -> bool {
     !matches!(outcome, Outcome::StepDone { .. } | Outcome::Snapshot(_))
 }
+
+/// Selects the workload. With this one, the system refuses memory to the code under test
+/// in short runs and in long ones, whichever of the attached allocators it is.
+const SEED: u64 = 2;
 
 /// The workload of a live run.
 fn script(seconds: u64) -> InputTrace {
@@ -87,6 +137,7 @@ fn script(seconds: u64) -> InputTrace {
         large: seconds * 3,
         live_bytes: 128 << 20,
         address_space: 256 << 20,
+        seed: SEED,
         ..Streaming::quick(1)
     });
     let later = |r: &Recorded<Input>| Recorded {
@@ -117,8 +168,66 @@ impl LiveRun {
         let file = recorder.finish()?.unwrap_or_default();
         Ok(Self {
             recording: Recording::read(&file[..])?,
+            file,
             records_inputs: summary.records_inputs,
         })
+    }
+
+    /// Writes the recording to a file.
+    pub fn save(&self, path: &Path) -> io::Result<()> {
+        std::fs::write(path, &self.file)
+    }
+
+    /// How the requests for heaps were answered. The code has to report its heaps, or the
+    /// refusals are all that is known.
+    fn heap_requests(&self) -> Vec<HeapRequest> {
+        let refused = self.recording.inputs.records().iter();
+        let refused = refused.filter_map(|r| match r.what {
+            Input::OutOfMemory {
+                pool,
+                requested_bytes,
+            } => Some((r.seq, pool, requested_bytes, true)),
+            _ => None,
+        });
+        let granted = self.recording.outcomes.records().iter();
+        let granted = granted.filter_map(|r| match r.what {
+            Outcome::HeapCreated { pool, bytes, .. } => Some((r.seq, pool, bytes, false)),
+            _ => None,
+        });
+        let all = refused.chain(granted);
+        let all = all.map(|(seq, pool, bytes, refused)| HeapRequest {
+            seq,
+            pool,
+            bytes,
+            refused,
+        });
+        let mut all: Vec<_> = all.collect();
+        all.sort_unstable_by_key(|r| r.seq);
+        all
+    }
+
+    /// Everything around the first decision that differs.
+    fn difference(&self, live: u64, notes: &[Event], replayed: Option<usize>) -> FirstDifference {
+        let recording = &self.recording;
+        let inputs = recording.inputs.records().iter();
+        let inputs = inputs.map(|r| (r.seq, r.at_ns, format!("{:?}", r.what)));
+        let outcomes = recording.outcomes.records().iter();
+        let outcomes = outcomes.map(|r| (r.seq, r.at_ns, format!("  -> {:?}", r.what)));
+        let mut all: Vec<_> = inputs.chain(outcomes).collect();
+        all.sort_unstable();
+        let place = all.iter().position(|r| r.0 == live);
+        FirstDifference {
+            live: around(&all, place, |(seq, at, what)| line(*seq, *at, what)),
+            replayed: around(notes, replayed, |event| {
+                let what = match &event.what {
+                    Observed::Input(input) => format!("{input:?}"),
+                    Observed::Outcome(outcome) => format!("  -> {outcome:?}"),
+                    Observed::Op(op) => format!("  GPU: {op:?}"),
+                    Observed::Begin(stage) | Observed::End(stage) => format!("{stage:?}"),
+                };
+                line(event.seq, event.at_ns, &what)
+            }),
+        }
     }
 
     /// Replays the recording and compares. Dead memory may be off by `dead_bytes`.
@@ -135,19 +244,31 @@ impl LiveRun {
             // Here, only the step itself can have looked at a fence that is recorded
             // before anything else happened, however long the step took.
             step_sees_ns: Nanos::MAX,
+            // The refusals alone do not show when exactly there was memory again.
+            heap_requests: self.records_inputs.then(|| self.heap_requests()),
             ..ReplayConfig::default()
         };
-        let decisions = Arc::new(Decisions::default());
-        let watch: [Arc<dyn Observer>; 1] = [decisions.clone()];
+        let notes = Arc::new(Notes::default());
+        let watch: [Arc<dyn Observer>; 1] = [notes.clone()];
         let inputs = &self.recording.inputs;
         let summary = replay(inputs, &config, checker.factory(), &watch)?;
 
         // After the last input, both runs come to their end in their own way.
         let end = inputs.records().last().map_or(0, |r| r.seq);
-        let live = recorded.iter().filter(|r| r.seq < end).map(|r| r.what);
-        let live: Vec<Outcome> = live.filter(is_decision).collect();
-        let replayed = decisions.0.lock().unwrap_or_else(PoisonError::into_inner);
-        let same = live.iter().zip(&*replayed).take_while(|(a, b)| a == b);
+        let live = recorded.iter().filter(|r| r.seq < end);
+        let live: Vec<_> = live.filter(|r| is_decision(&r.what)).collect();
+        let notes = notes.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let replayed = notes.iter().enumerate().filter_map(|(i, e)| match e.what {
+            Observed::Outcome(outcome) if is_decision(&outcome) => Some((i, outcome)),
+            _ => None,
+        });
+        let replayed: Vec<(usize, Outcome)> = replayed.collect();
+        let same = live.iter().zip(&replayed);
+        let same = same.take_while(|(a, (_, b))| a.what == *b).count();
+        let difference = (self.records_inputs && same < live.len()).then(|| {
+            let place = replayed.get(same).map(|(i, _)| *i);
+            self.difference(live[same].seq, &notes, place)
+        });
 
         let snapshots = self.recording.outcomes.snapshots();
         let again: Vec<Snapshot> = summary.snapshots.iter().map(|(_, s)| *s).collect();
@@ -157,7 +278,7 @@ impl LiveRun {
         Ok(LiveComparison {
             records_inputs: self.records_inputs,
             decisions: live.len(),
-            same_decisions: same.count(),
+            same_decisions: same,
             snapshots: d.snapshots,
             heap_difference: d.heap,
             dead_difference: d.dead,
@@ -165,6 +286,7 @@ impl LiveRun {
             dead_bytes: largest(|s| s.dead_bytes),
             allowed,
             dropped: inputs.dropped(),
+            difference,
         })
     }
 
@@ -187,6 +309,18 @@ impl LiveRun {
             bytes: dead_bytes,
         };
         Limits { heap, dead }
+    }
+}
+
+impl fmt::Display for FirstDifference {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        for (name, lines) in [("live run", &self.live), ("replay", &self.replayed)] {
+            writeln!(f, "  the first difference in the {name} (`>`):")?;
+            for line in lines {
+                writeln!(f, "    {line}")?;
+            }
+        }
+        Ok(())
     }
 }
 
@@ -227,7 +361,8 @@ impl LiveComparison {
         }
     }
 
-    pub(crate) fn text(&self) -> String {
+    /// The figures, and where the runs part if they have to be the same.
+    pub fn text(&self) -> String {
         let mut text = format!(
             "\nLive run against its replay, {} snapshots, {} records dropped\n",
             self.snapshots, self.dropped
@@ -239,6 +374,9 @@ impl LiveComparison {
             (true, _) => "\n",
             (false, _) => " (not checked)\n",
         });
+        if let Some(difference) = &self.difference {
+            text.push_str(&difference.to_string());
+        }
         for (name, d, most, allowed) in [
             (
                 "heap",
@@ -309,6 +447,7 @@ pub(crate) mod tests {
             dead_bytes: live[0].dead_bytes,
             allowed,
             dropped: 0,
+            difference: None,
         }
     }
 

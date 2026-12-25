@@ -1,8 +1,14 @@
 //! The attached cache keeps all rules, and `ugv` notices if it does not.
 
+// The same as for the reference implementation.
+#[path = "../../../crates/ugv-reference/tests/common/nonsense.rs"]
+mod nonsense;
+#[path = "../../../crates/ugv-reference/tests/common/watch.rs"]
+mod watch;
+
 use attach_gpu_alloc::adapter::CacheTarget;
 use std::sync::{Arc, Mutex};
-use ugv_cli::{Checker, RuleSettings, Target};
+use ugv_cli::{Checker, LiveRun, RuleSettings, Target, judge_recording};
 use ugv_core::{
     BackendError, BackendOp, Call, Event, FailCall, FaultPlan, Observed, Observer, PlacementId,
     Profile, ReplayConfig, replay,
@@ -124,7 +130,12 @@ fn the_first_upload_is_not_trusted_too_early() {
     let submitted = r#""type":"submitted","queue":0,"submission":2"#;
     let again = r#""type":"submitted","queue":0,"submission":3"#;
     let other = r#""type":"submitted","queue":1,"submission":4"#;
-    let fails = FaultPlan {
+    let upload_1 = r#""type":"whole-upload","id":ID,"queue":0,"list":1"#;
+    let view_2 = r#""type":"first-use","id":ID,"queue":0,"kind":"view","list":2"#;
+    let discarded_1 = r#""type":"discarded","queue":0,"list":1"#;
+    let submitted_1 = r#""type":"submitted","queue":0,"submission":5,"list":1"#;
+    let submitted_2 = r#""type":"submitted","queue":0,"submission":6,"list":2"#;
+    let fails = || FaultPlan {
         failing_calls: vec![FailCall {
             call: Call::Submit,
             nth: 1,
@@ -149,7 +160,22 @@ fn the_first_upload_is_not_trusted_too_early() {
             vec![upload, covered, submitted, pinned, other_view, other],
             none(),
         ),
-        ("refused", vec![upload, submitted, view, again], fails),
+        ("refused", vec![upload, submitted, view, again], fails()),
+        (
+            "in a list that is submitted later",
+            vec![upload_1, view_2, submitted_2, submitted_1],
+            none(),
+        ),
+        (
+            "in one of two lists that is thrown away",
+            vec![upload_1, view_2, discarded_1, submitted_2],
+            none(),
+        ),
+        (
+            "refused, then the same list again",
+            vec![upload_1, submitted_1, submitted_1, view_2, submitted_2],
+            fails(),
+        ),
     ];
     let rules = RuleSettings::default();
     for (name, steps, faults) in cases {
@@ -169,6 +195,42 @@ fn the_first_upload_is_not_trusted_too_early() {
                 "{name}: {clean:?}"
             );
         }
+    }
+}
+
+/// Two lists use a texture. One is thrown away, the other one is submitted much later, and
+/// once more after that. The texture stays until the last work is done, and not longer.
+#[test]
+fn every_open_list_keeps_its_textures() {
+    let text = r#"{"ugv":1,"contains":["resources","uses","submissions","fences"]}
+{"t":0,"type":"resource-created","id":1,"desc":{"bytes":65536}}
+{"t":0,"type":"first-use","id":1,"queue":0,"kind":"view","list":1}
+{"t":0,"type":"first-use","id":1,"queue":0,"kind":"view","list":2}
+{"t":1000000,"type":"released","id":1}
+{"t":2000000,"type":"discarded","queue":0,"list":1}
+{"t":3000000000,"type":"submitted","queue":0,"submission":1,"list":2}
+{"t":3001000000,"type":"submitted","queue":0,"submission":2,"list":2}
+{"t":3010000000,"type":"fence-completed","queue":0,"submission":1,"delay_ns":10000000}
+{"t":6000000000,"type":"fence-completed","queue":0,"submission":2,"delay_ns":2999000000}
+{"t":9000000000,"type":"discarded","queue":0,"list":2}
+"#;
+    #[derive(Default)]
+    struct Destroyed(Mutex<Vec<u64>>);
+    impl Observer for Destroyed {
+        fn observe(&self, event: &Event) {
+            if let Observed::Op(BackendOp::Unplaced { .. }) = event.what {
+                self.0.lock().unwrap().push(event.at_ns / 1_000_000);
+            }
+        }
+    }
+    let inputs = Recording::read(text.as_bytes()).unwrap().inputs;
+    for config in CacheTarget.configs() {
+        let factory = CacheTarget.factory(&config, None).unwrap();
+        let destroyed = Arc::new(Destroyed::default());
+        let watch: [Arc<dyn Observer>; 1] = [destroyed.clone()];
+        replay(&inputs, &ReplayConfig::default(), &*factory, &watch).unwrap();
+        let at = destroyed.0.lock().unwrap().clone();
+        assert!(matches!(at[..], [6000..=6020]), "{config}: {at:?} ms");
     }
 }
 
@@ -236,5 +298,42 @@ fn a_long_job_holds_back_only_what_it_uses() {
         let judged = checker.replay(&recording.inputs, &ReplayConfig::default());
         judged.summary.unwrap();
         assert_eq!(judged.verdict.violations, [], "{config}");
+    }
+}
+
+/// Command lists are mixed up, submitted again after what they use was released, recorded
+/// anew without a reset, or have no number. Nothing is used too early, and nothing is left.
+#[test]
+fn nonsense_does_no_harm() {
+    for config in CacheTarget.configs() {
+        let factory = CacheTarget.factory(&config, None).unwrap();
+        for seed in 0..30 {
+            let trace = nonsense::nonsense(seed, false);
+            let end = trace.records().last().unwrap().at_ns;
+            let faults = FaultPlan::seeded(Profile::Everything, seed, trace.queues(), end);
+            let (mut found, _) = watch::run_code(&trace, &*factory, 0, faults);
+            // Most pins here belong to resources that do not exist at that time.
+            found.pins_broken = 0;
+            watch::assert_clean(&found, &format!("{config}, seed {seed}"));
+            assert!(found.seen.placed > 10, "{config}, seed {seed}: {found:?}");
+        }
+    }
+}
+
+/// The cache says which memory each command list uses. So a recording of it leaves nothing
+/// open, although textures get new memory while older ones with the same name still exist.
+#[test]
+fn a_recording_leaves_nothing_open() {
+    let rules = RuleSettings::default();
+    for config in CacheTarget.configs() {
+        let checker = Checker::new(&CacheTarget, &config, None, &rules).unwrap();
+        let run = LiveRun::record(&checker, 1).unwrap();
+        let verdict = judge_recording(&run.recording, &CacheTarget, &rules).unwrap();
+        assert_eq!(verdict.violations, []);
+        assert_eq!(verdict.open_cases, []);
+        for rule in [Rule::ReuseAfterFence, Rule::ReclaimInTime] {
+            let status = verdict.status(rule);
+            assert!(matches!(status, Some(Status::Passed { .. })), "{status:?}");
+        }
     }
 }

@@ -1,5 +1,5 @@
 use crate::{
-    Access, AccessKind, Backend, BackendError, BackendOp, Call, Clock, FaultPlan, Journal,
+    Access, AccessKind, Backend, BackendError, BackendOp, Call, Clock, Earlier, FaultPlan, Journal,
     MemoryRefusal, Nanos, Observed, Placement, PlacementId, QueuePoints, StaleCause, Work,
 };
 use std::collections::{BTreeMap, VecDeque};
@@ -14,10 +14,10 @@ use ugv_trace::{HeapId, PoolId, QueueId, Settings};
 ///   which position. A read of memory that somebody else wrote, or whose last
 ///   write the reading queue does not wait for, is reported as
 ///   [`BackendOp::StaleRead`].
-/// * A write has to wait for the reads of the same placement on other queues since
-///   its last write. If the writing queue does not, that is reported as
-///   [`BackendOp::UnorderedWrite`], even if the reads happen to be over by then: the
-///   code cannot know that.
+/// * A write has to wait for the last write to the same memory, and for the reads of the
+///   same placement on other queues since then. If the writing queue does not, that is
+///   reported as [`BackendOp::UnorderedWrite`], even if the earlier work happens to be
+///   over by then: the code cannot know that.
 /// * A queue sees a write if it made the write itself, waited for the writing
 ///   queue, or was given the work after the CPU had learned that the write is
 ///   finished.
@@ -98,7 +98,7 @@ fn invalid(why: &'static str) -> Problem {
 }
 
 /// Queues and positions on them.
-type QueueReads = Vec<(QueueId, u64)>;
+type QueuePlaces = Vec<(QueueId, u64)>;
 
 /// Which fences a call sees.
 #[derive(Clone, Copy)]
@@ -116,9 +116,12 @@ struct State {
     queues: Vec<Queue>,
     heaps: BTreeMap<HeapId, Heap>,
     placements: BTreeMap<PlacementId, Placed>,
-    /// For each placement, the queues that read it since the last write, each with
-    /// the position of its last read.
-    reads: BTreeMap<PlacementId, QueueReads>,
+    /// For each placement, the queues that read it, each with the position of its last
+    /// read. Without those that a later write has waited for: whoever waits for that
+    /// write waits for them, too.
+    reads: BTreeMap<PlacementId, QueuePlaces>,
+    /// The same for writes.
+    writes: BTreeMap<PlacementId, QueuePlaces>,
     next_heap: u64,
     next_placement: u64,
     /// Bytes of all heaps in each pool.
@@ -128,6 +131,8 @@ struct State {
     calls: BTreeMap<Call, u64>,
     failures: BTreeMap<(Call, u64), BackendError>,
     refusals: Vec<MemoryRefusal>,
+    /// The next requests for heaps and whether they are refused. Instead of `refusals`.
+    answers: Option<Vec<(PoolId, u64, bool)>>,
     faults: FaultPlan,
 }
 
@@ -184,6 +189,7 @@ impl FakeBackend {
             heaps: BTreeMap::new(),
             placements: BTreeMap::new(),
             reads: BTreeMap::new(),
+            writes: BTreeMap::new(),
             next_heap: 1,
             next_placement: 1,
             used: vec![0; settings.pools.len()],
@@ -191,6 +197,7 @@ impl FakeBackend {
             calls: BTreeMap::new(),
             failures: failures.map(|f| ((f.call, f.nth), f.error)).collect(),
             refusals: faults.refusals.clone(),
+            answers: None,
             faults,
         };
         Self {
@@ -215,6 +222,12 @@ impl FakeBackend {
     /// Adds periods without memory.
     pub fn refuse_memory(&self, periods: impl IntoIterator<Item = MemoryRefusal>) {
         self.lock().refusals.extend(periods);
+    }
+
+    /// Until the next call of this, requests for heaps are answered like the first one of
+    /// the same size in this list that is left. Others are granted if there is room.
+    pub(crate) fn answer_requests(&self, answers: Vec<(PoolId, u64, bool)>) {
+        self.lock().answers = Some(answers);
     }
 
     /// Lets the GPU work until `now`.
@@ -328,6 +341,16 @@ impl State {
         }
     }
 
+    fn refuses_heap(&mut self, now: Nanos, pool: PoolId, bytes: u64) -> bool {
+        let Some(answers) = &mut self.answers else {
+            return self.refuses(now, pool, bytes);
+        };
+        let same = answers
+            .iter()
+            .position(|(p, b, _)| (*p, *b) == (pool, bytes));
+        same.is_some_and(|i| answers.remove(i).2)
+    }
+
     fn refuses(&self, now: Nanos, pool: PoolId, bytes: u64) -> bool {
         self.refusals.iter().any(|r| {
             let here = r.pool.is_none_or(|p| p == pool);
@@ -366,6 +389,20 @@ fn overwrite(units: &mut [Tag], new: Tag, after: &QueuePoints) {
     }
 }
 
+/// Adds the queues whose last write to some of the units is not certain to be over, each
+/// with the position of the latest one.
+fn add_running_writes(found: &mut QueuePlaces, units: &[Tag], after: &QueuePoints) {
+    for tag in units {
+        if after[tag.queue as usize] < tag.point {
+            let queue = QueueId(tag.queue);
+            match found.iter_mut().find(|(q, _)| *q == queue) {
+                Some((_, last)) => *last = tag.point.max(*last),
+                None => found.push((queue, tag.point)),
+            }
+        }
+    }
+}
+
 /// Checks a read, or a partial write, which leaves the rest of a unit as it was.
 /// Returns the first unit with wrong contents.
 fn wrong_contents(
@@ -394,7 +431,7 @@ impl Backend for FakeBackend {
                 return Err(invalid("empty heap"));
             }
             let left = self.left(s, pool)?;
-            if s.refuses(now, pool, bytes) || bytes > left {
+            if s.refuses_heap(now, pool, bytes) || bytes > left {
                 return Err(BackendError::OutOfMemory.into());
             }
             let heap = HeapId(s.next_heap);
@@ -476,6 +513,7 @@ impl Backend for FakeBackend {
             let placed = s.placements.remove(&placement);
             let placed = placed.ok_or(invalid("unknown placement"))?;
             s.reads.remove(&placement);
+            s.writes.remove(&placement);
             if let Some(heap) = s.heaps.get_mut(&placed.heap) {
                 heap.placements -= 1;
             }
@@ -509,16 +547,36 @@ impl Backend for FakeBackend {
                 match kind {
                     AccessKind::Touch => {}
                     AccessKind::WriteAll | AccessKind::WritePart => {
-                        for (reader, read_at) in s.reads.remove(&placement).unwrap_or_default() {
-                            if sees[reader.0 as usize] < read_at {
-                                self.op(BackendOp::UnorderedWrite {
-                                    queue,
-                                    point,
-                                    placement,
-                                    reader,
-                                    read_at,
-                                });
-                            }
+                        let mut early = s.reads.remove(&placement).unwrap_or_default();
+                        early.retain(|(reader, at)| sees[reader.0 as usize] < *at);
+                        let reads = early.iter().map(|early| (*early, Earlier::Reads));
+                        let mut written = s.writes.remove(&placement).unwrap_or_default();
+                        written.retain(|(writer, at)| sees[writer.0 as usize] < *at);
+                        // Zeros and what was here before count, too.
+                        let mut writes = written.clone();
+                        if let Some(heap) = s.heaps.get(&placed.heap) {
+                            add_running_writes(
+                                &mut writes,
+                                &heap.units[placed.first..placed.end],
+                                &sees,
+                            );
+                        }
+                        written.push((queue, point));
+                        s.writes.insert(placement, written);
+                        let writes = writes.into_iter().map(|early| (early, Earlier::Writes));
+                        for ((other, other_at), earlier) in reads.chain(writes) {
+                            self.op(BackendOp::UnorderedWrite {
+                                queue,
+                                point,
+                                placement,
+                                other,
+                                other_at,
+                                earlier,
+                            });
+                        }
+                        // Later writes have to wait for these as well.
+                        if !early.is_empty() {
+                            s.reads.insert(placement, early);
                         }
                     }
                     AccessKind::Read => {

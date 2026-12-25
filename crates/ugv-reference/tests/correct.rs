@@ -2,6 +2,7 @@
 
 mod common;
 
+use common::nonsense::nonsense;
 use common::{MS, assert_clean, faults, run};
 use std::sync::Arc;
 use ugv_core::live::{LiveConfig, run_and_record, settings};
@@ -67,93 +68,18 @@ fn waiting_resources_cost_nothing() {
 #[test]
 fn nonsense_does_no_harm() {
     for seed in 0..60 {
-        // One of the three layouts, in turn.
-        let layout = streaming(Streaming::quick(seed));
-        let queues = layout.queues();
-        let mut trace = nonsense(&mut Rng::new(seed), layout.settings(), queues);
-        // Closes all uses, so that no resource has to wait for a submission.
-        let seq = trace.len() as u64;
-        trace.extend((0..queues).zip(seq..).map(|(queue, seq)| Recorded {
-            seq,
-            at_ns: seq * MS / 2,
-            what: Input::Submitted {
-                queue: QueueId(queue),
-                submission: SubmissionId(seq),
-            },
-        }));
+        let trace = nonsense(seed, true);
         let config = Config {
-            heap_bytes: Some(layout.settings().heap_bytes / 2),
+            heap_bytes: Some(trace.settings().heap_bytes / 2),
             grace_ns: 5 * MS,
             ..Config::default()
         };
-        let trace = InputTrace::new(layout.settings().clone(), trace, 0);
         let (mut found, _) = run(&trace, config, faults(Profile::Everything, seed, &trace));
         // Most pins here belong to resources that do not exist at that time.
         found.pins_broken = 0;
         assert_clean(&found, &format!("seed {seed}"));
         assert!(found.seen.placed > 10, "seed {seed}: {found:?}");
     }
-}
-
-fn nonsense(rng: &mut Rng, settings: &Settings, queues: u32) -> Vec<Recorded<Input>> {
-    let mut input = |seq| {
-        let id = ResourceId(rng.below(12));
-        let by = ResourceId(rng.below(12));
-        let queue = QueueId(rng.below(u64::from(queues)) as u32);
-        let submission = SubmissionId(seq);
-        let kinds = [
-            UseKind::Upload,
-            UseKind::View,
-            UseKind::Barrier,
-            UseKind::Copy,
-        ];
-        match rng.below(12) {
-            0 => {
-                let bytes = match rng.below(20) {
-                    0 => 0,
-                    1 => u64::MAX,
-                    _ => rng.below(settings.heap_bytes / 5),
-                };
-                let alignment = 1 << if rng.percent(5) { 63 } else { rng.below(17) };
-                let desc = ResourceDesc {
-                    bytes,
-                    alignment,
-                    kind: Kind::Other(7),
-                    memory: match rng.below(8) {
-                        0 => Memory::PageMapped,
-                        1 => Memory::Dedicated,
-                        _ => Memory::Placed,
-                    },
-                    // Sometimes one too many.
-                    pool: PoolId(rng.below(8).saturating_sub(5) as u32),
-                    width: 0,
-                    height: 0,
-                    depth: 0,
-                    mips: 1,
-                    format: 0,
-                };
-                Input::ResourceCreated { id, desc }
-            }
-            1 => Input::Covered { id, by },
-            2 => Input::Uncovered { id, by },
-            3 => Input::Pinned { id },
-            4 => Input::Unpinned { id },
-            5 => Input::Released { id },
-            6 => Input::WholeUpload { id, queue },
-            7 | 8 => Input::Submitted { queue, submission },
-            _ => Input::FirstUse {
-                id,
-                queue,
-                kind: kinds[rng.below(4) as usize],
-            },
-        }
-    };
-    let record = |seq| Recorded {
-        seq,
-        at_ns: seq * MS / 2,
-        what: input(seq),
-    };
-    (0..2000).map(record).collect()
 }
 
 #[test]

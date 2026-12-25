@@ -84,11 +84,19 @@ pub enum Bug {
     /// An upload counts as done when its batch is closed, also if the batch was
     /// thrown away.
     DiscardedUploadTrusted,
+    /// Resources know only whether some command list uses them. When one list is thrown
+    /// away, the slots that it used are no longer held for the others.
+    DiscardDropsOtherHolds,
+    /// A write waits for reads on other queues, but not for writes.
+    WriteIgnoresWrites,
+    /// When a command list is submitted once more, nobody notes that its slots are in use
+    /// again.
+    ResubmissionForgotten,
 }
 
 impl Bug {
     /// All bugs.
-    pub const ALL: [Self; 15] = [
+    pub const ALL: [Self; 18] = [
         Self::LostRevivedCandidate,
         Self::EarlyReturnAfterSignalFailure,
         Self::FencePublishedBeforeSignal,
@@ -104,6 +112,9 @@ impl Bug {
         Self::OneUnpinEndsAll,
         Self::WaitsInOrder,
         Self::DiscardedUploadTrusted,
+        Self::DiscardDropsOtherHolds,
+        Self::WriteIgnoresWrites,
+        Self::ResubmissionForgotten,
     ];
 
     /// Those that were added after the judge was finished, by somebody who had not
@@ -132,6 +143,9 @@ impl Bug {
             Self::OneUnpinEndsAll => "one-unpin-ends-all",
             Self::WaitsInOrder => "waits-in-order",
             Self::DiscardedUploadTrusted => "discarded-upload-trusted",
+            Self::DiscardDropsOtherHolds => "discard-drops-other-holds",
+            Self::WriteIgnoresWrites => "write-ignores-writes",
+            Self::ResubmissionForgotten => "resubmission-forgotten",
         }
     }
 }

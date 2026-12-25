@@ -4,7 +4,7 @@
 mod sample;
 
 use sample::{Bug, Design, PLAIN, Sample};
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::{Arc, Mutex};
 use ugv_core::{
     BackendOp, Event, FaultPlan, Harness, Observed, Observer, Profile, ReplayConfig, Subject,
@@ -16,7 +16,8 @@ use ugv_judge::{
 };
 use ugv_trace::synth::{Scenario, waiting_plateau};
 use ugv_trace::{
-    Content, Input, InputTrace, QueueId, Record, Recorded, Recording, Settings, SubmissionId,
+    Content, Input, InputTrace, Outcome, QueueId, Record, Recorded, Recording, ResourceId,
+    Settings, SubmissionId,
 };
 
 fn run(inputs: &InputTrace, design: Design, faults: FaultPlan, observer: Arc<dyn Observer>) {
@@ -57,7 +58,9 @@ impl Observer for Pen {
                 notes.current.pop();
             }
             Observed::Input(input) => {
-                if let Input::Submitted { queue, submission } = *input
+                if let Input::Submitted {
+                    queue, submission, ..
+                } = *input
                     && let Some(current) = notes.current.last_mut()
                 {
                     *current = Some((queue, submission));
@@ -93,8 +96,50 @@ impl Observer for Pen {
     }
 }
 
+/// Resources with a use for which there was no memory, so that no slot is named for it.
+fn left_out(recording: &Recording) -> BTreeSet<ResourceId> {
+    let mut uses = BTreeSet::new();
+    let mut named = BTreeSet::new();
+    for record in recording.records() {
+        match record.what {
+            Record::Input(
+                Input::FirstUse {
+                    id, queue, list, ..
+                }
+                | Input::WholeUpload { id, queue, list },
+            ) => {
+                uses.insert((id, queue, list));
+            }
+            Record::Outcome(Outcome::SlotUsed {
+                resource,
+                queue,
+                list,
+                ..
+            }) => {
+                named.insert((resource, queue, list));
+            }
+            _ => {}
+        }
+    }
+    uses.difference(&named).map(|(id, ..)| *id).collect()
+}
+
+/// Only that a use was left out may be open: no record says so.
+#[track_caller]
+fn assert_explained(verdict: &Verdict, left_out: &BTreeSet<ResourceId>) {
+    for case in &verdict.open_cases {
+        let resource = case.resource.expect("it is about a resource");
+        assert!(left_out.contains(&resource), "{case:#?}");
+    }
+}
+
 /// Replays, writes a recording of that and judges the recording as it is.
-fn judge_recorded(scenario: Scenario, seed: u64, design: Design, profile: Profile) -> Verdict {
+fn judge_recorded(
+    scenario: Scenario,
+    seed: u64,
+    design: Design,
+    profile: Profile,
+) -> (Verdict, BTreeSet<ResourceId>) {
     let inputs = scenario.quick(seed);
     let time = scenario.quick_duration_ns();
     let faults = FaultPlan::seeded(profile, seed, inputs.queues(), time);
@@ -110,7 +155,7 @@ fn judge_recorded(scenario: Scenario, seed: u64, design: Design, profile: Profil
     let judge = Arc::new(Judge::new(JudgeConfig::for_recording(&recording)));
     let observers: [Arc<dyn Observer>; 1] = [judge.clone()];
     play_back(&recording, &observers).expect("few queues");
-    judge.verdict()
+    (judge.verdict(), left_out(&recording))
 }
 
 fn judge(scenario: Scenario, seed: u64, design: Design, profile: Profile) -> Verdict {
@@ -192,14 +237,45 @@ fn recordings_of_correct_code_are_quiet_too() {
     for design in [PLAIN, DEDICATED, ROUNDED, EAGER] {
         for scenario in Scenario::ALL {
             for (seed, profile) in (0..).zip(Profile::ALL) {
-                let verdict = judge_recorded(scenario, seed, design, profile);
-                assert_eq!(verdict.violations, [], "{scenario:?} {profile:?} {seed}");
-                for rule in [Rule::ReclaimInTime, Rule::BooksBalance] {
-                    let status = verdict.status(rule);
-                    assert!(matches!(status, Some(Status::Passed { .. })), "{status:?}");
+                for names_slots in [true, false] {
+                    let design = Design {
+                        names_slots,
+                        ..design
+                    };
+                    let (verdict, left_out) = judge_recorded(scenario, seed, design, profile);
+                    assert_eq!(verdict.violations, [], "{scenario:?} {profile:?} {seed}");
+                    if names_slots {
+                        assert_explained(&verdict, &left_out);
+                    }
+                    for rule in [Rule::ReclaimInTime, Rule::BooksBalance] {
+                        let status = verdict.status(rule);
+                        assert!(matches!(status, Some(Status::Passed { .. })), "{status:?}");
+                    }
                 }
             }
         }
+    }
+}
+
+#[test]
+fn bugs_are_found_in_recordings_too() {
+    for (bug, rule) in [
+        (Bug::ForgetsCopyQueue, Rule::ReuseAfterFence),
+        (Bug::TrustsLuck, Rule::ReuseAfterFence),
+        (Bug::LosesSecondDeath, Rule::ReclaimInTime),
+        (Bug::Leaks, Rule::BooksBalance),
+    ] {
+        let judged = (0..6).map(|seed| {
+            let design = Design { bug, ..PLAIN };
+            judge_recorded(Scenario::Streaming, seed, design, Profile::Everything)
+        });
+        let caught = judged.filter(|(verdict, left_out)| {
+            assert_explained(verdict, left_out);
+            matches!(verdict.status(rule), Some(Status::Broken { .. }))
+        });
+        let caught = caught.count();
+        println!("{bug:?}: {caught} of 6");
+        assert!(caught > 0, "{bug:?}");
     }
 }
 

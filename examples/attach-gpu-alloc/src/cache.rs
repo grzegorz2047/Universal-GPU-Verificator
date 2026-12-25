@@ -3,8 +3,8 @@
 //! The design is a common one, and different from the reference implementation of
 //! `ugv` on purpose: work goes to each queue in numbered batches, and a texture
 //! remembers the last batch of each queue that uses it. One that goes away is
-//! destroyed by the first maintenance step after these batches. It never comes back,
-//! unless a view from outside still needs it.
+//! destroyed by the first maintenance step after these batches, if no open command list
+//! uses it. It never comes back, unless a view from outside still needs it.
 //! Every new texture is cleared unless its first use is an upload of all of it.
 
 use gpu_alloc::{
@@ -12,14 +12,14 @@ use gpu_alloc::{
     MemoryBlock, MemoryDevice, MemoryHeap, MemoryPropertyFlags, MemoryType, OutOfMemory, Request,
     UsageFlags,
 };
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, VecDeque};
 use std::ptr::NonNull;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use ugv_core::{
     Access, AccessKind, Backend, BackendError, Clock, OutcomeSink, Placement, PlacementId, Work,
 };
-use ugv_trace::{HeapId, Outcome, PoolId, QueueId, ResourceId, Settings};
+use ugv_trace::{HeapId, ListId, Outcome, PoolId, QueueId, ResourceId, Settings};
 
 /// The name of a texture in the cache.
 pub type Key = u64;
@@ -127,33 +127,53 @@ fn retry<T>(mut call: impl FnMut() -> Result<T, BackendError>) -> Result<T, Back
     call()
 }
 
+/// What the memory of a texture holds.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Contents {
+    /// Something that an older texture left there.
+    Old,
+    /// The same, until this command list has been submitted.
+    ComesWith(List),
+    /// What belongs there.
+    Own,
+}
+
 struct Texture {
-    /// Later textures have higher numbers.
-    number: u64,
+    key: Key,
     placement: PlacementId,
     block: MemoryBlock<DeviceMemory>,
-    /// The queue and the batch that fill the memory for the first time.
-    upload: Option<(usize, u64)>,
+    contents: Contents,
+    /// Thrown away, but not destroyed yet.
+    dead: bool,
+    /// How often command lists use it that are not submitted yet.
+    open: u32,
     /// For each queue, the last batch that uses the texture.
     used: Vec<u64>,
 }
 
-/// Work goes to a queue in batches, numbered from 1. A batch is over when the GPU has
-/// finished it, or when it was thrown away.
+/// A command list: its queue, and the number that the application gave it. An
+/// application with one open list for each queue uses 0.
+pub type List = (usize, u64);
+
+/// What is known about a command list. It is kept until the list is reset, because it can
+/// be submitted again.
+#[derive(Default)]
+struct Recorded {
+    uses: Vec<(u64, AccessKind)>,
+    submitted: bool,
+}
+
+/// Work goes to a queue in batches, numbered from 1.
 #[derive(Default)]
 struct Queue {
-    /// Batches that are closed, submitted or not.
-    closed: u64,
-    /// The last batch that is over.
+    /// The last batch.
+    submitted: u64,
+    /// The last batch that the GPU has finished.
     over: u64,
-    /// Closed batches that are not over, each with the fence value to wait for.
+    /// Batches that are not over, each with the fence value to wait for.
     running: VecDeque<(u64, u64)>,
     /// Dead textures by the batch that they wait for.
-    waiting: BTreeMap<u64, Vec<(Key, Texture)>>,
-    /// Uses that wait for the next submission.
-    pending: Vec<Access>,
-    /// Batches that were thrown away or could not be submitted.
-    lost: BTreeSet<u64>,
+    waiting: BTreeMap<u64, Vec<u64>>,
     /// The last value that was signalled.
     signaled: u64,
     /// Work was submitted, but its signal failed.
@@ -168,11 +188,15 @@ pub struct TextureCache {
     clock: Arc<dyn Clock>,
     queues: Vec<Queue>,
     unit: u64,
-    textures: BTreeMap<Key, Texture>,
+    /// The number of each living texture.
+    textures: BTreeMap<Key, u64>,
+    /// All textures that exist, by number. Later ones have higher numbers.
+    all: BTreeMap<u64, Texture>,
     /// How many textures were created.
     created: u64,
-    /// Thrown away since the last maintenance.
-    fresh: Vec<(Key, Texture)>,
+    lists: BTreeMap<List, Recorded>,
+    /// Dead textures to look at in the next maintenance step.
+    fresh: Vec<u64>,
     live_bytes: u64,
     dead_bytes: u64,
     trimmed_at: u64,
@@ -234,7 +258,9 @@ impl TextureCache {
             queues: (0..queues).map(|_| Queue::default()).collect(),
             unit,
             textures: BTreeMap::new(),
+            all: BTreeMap::new(),
             created: 0,
+            lists: BTreeMap::new(),
             fresh: Vec::new(),
             live_bytes: 0,
             dead_bytes: 0,
@@ -242,50 +268,59 @@ impl TextureCache {
         }
     }
 
-    /// Notes that the next submission on `queue` uses a texture, which is created
-    /// if it is not in the cache. Does nothing if there is no memory.
-    pub fn use_texture(&mut self, key: Key, shape: Shape, queue: usize, how: Use) {
-        if !self.textures.contains_key(&key) {
-            let Some(texture) = self.create(key, shape, queue, how) else {
-                return;
-            };
-            self.textures.insert(key, texture);
-        }
+    /// Notes that a command list uses a texture, which is created if it is not in the
+    /// cache. Does nothing if there is no memory.
+    pub fn use_texture(&mut self, key: Key, shape: Shape, list: List, how: Use) {
+        let number = match self.textures.get(&key) {
+            Some(number) => *number,
+            None => {
+                let Some(texture) = self.create(key, shape, list, how) else {
+                    return;
+                };
+                self.created += 1;
+                self.all.insert(self.created, texture);
+                self.textures.insert(key, self.created);
+                self.created
+            }
+        };
         let kind = match how {
             Use::Sample => AccessKind::Read,
             Use::Update => AccessKind::WritePart,
             Use::Upload => AccessKind::WriteAll,
             Use::Transition => AccessKind::Touch,
         };
-        let texture = &self.textures[&key];
-        let placement = texture.placement;
-        if self.lacks_contents(texture, queue) {
+        let texture = &self.all[&number];
+        // An upload in another list can come later than this use, or never.
+        if texture.contents != Contents::Own && texture.contents != Contents::ComesWith(list) {
             let block = &texture.block;
             let (heap, offset, bytes) = (block.memory().heap, block.offset(), block.size());
-            if self.clear(queue, heap, offset, bytes).is_err() {
+            let Ok(batch) = self.clear(list.0, heap, offset, bytes) else {
                 return;
-            }
-            if let Some(texture) = self.textures.get_mut(&key) {
-                texture.upload = None;
+            };
+            if let Some(texture) = self.all.get_mut(&number) {
+                texture.contents = Contents::Own;
+                texture.used[list.0] = batch;
             }
         }
-        let batch = self.queues[queue].closed + 1;
-        if let Some(texture) = self.textures.get_mut(&key) {
-            texture.used[queue] = batch;
+        if let Some(texture) = self.all.get_mut(&number) {
+            texture.open += 1;
+            self.device.outcomes.report(Outcome::SlotUsed {
+                resource: ResourceId(key),
+                queue: QueueId(list.0 as u32),
+                list: ListId::new(list.1),
+                heap: texture.block.memory().heap,
+                offset: texture.block.offset(),
+            });
         }
-        self.queues[queue].pending.push(Access { placement, kind });
+        let recorded = self.lists.entry(list).or_default();
+        if std::mem::take(&mut recorded.submitted) {
+            // It was reset, and now it is recorded anew.
+            recorded.uses.clear();
+        }
+        recorded.uses.push((number, kind));
     }
 
-    /// Whether work on `queue` would find what an older texture left in the memory.
-    fn lacks_contents(&self, texture: &Texture, queue: usize) -> bool {
-        texture.upload.is_some_and(|(on, batch)| {
-            // If the upload is not submitted yet, another queue may get there first.
-            let open = batch > self.queues[on].closed;
-            open && on != queue || self.queues[on].lost.contains(&batch)
-        })
-    }
-
-    fn create(&mut self, key: Key, shape: Shape, queue: usize, how: Use) -> Option<Texture> {
+    fn create(&mut self, key: Key, shape: Shape, list: List, how: Use) -> Option<Texture> {
         let request = Request {
             size: shape.bytes.next_multiple_of(self.unit),
             align_mask: shape.align.max(self.unit) - 1,
@@ -301,12 +336,16 @@ impl TextureCache {
             bytes,
             token: key,
         };
+        let mut used = vec![0; self.queues.len()];
         let placed = retry(|| self.device.gpu.place(&place)).and_then(|placement| {
-            if how != Use::Upload
-                && let Err(error) = self.clear(queue, heap, offset, bytes)
-            {
-                let _ = retry(|| self.device.gpu.unplace(placement));
-                return Err(error);
+            if how != Use::Upload {
+                match self.clear(list.0, heap, offset, bytes) {
+                    Ok(batch) => used[list.0] = batch,
+                    Err(error) => {
+                        let _ = retry(|| self.device.gpu.unplace(placement));
+                        return Err(error);
+                    }
+                }
             }
             Ok(placement)
         });
@@ -316,51 +355,65 @@ impl TextureCache {
             return None;
         };
         self.live_bytes += bytes;
-        self.created += 1;
         self.device.outcomes.report(Outcome::SlotAllocated {
             resource: ResourceId(key),
             heap,
             offset,
             bytes,
         });
-        let batch = self.queues[queue].closed + 1;
         Some(Texture {
-            number: self.created,
+            key,
             placement,
             block,
-            upload: (how == Use::Upload).then_some((queue, batch)),
-            used: vec![0; self.queues.len()],
+            contents: match how {
+                Use::Upload => Contents::ComesWith(list),
+                _ => Contents::Own,
+            },
+            dead: false,
+            open: 0,
+            used,
         })
     }
 
-    /// Lets `queue` overwrite memory with zeros.
+    /// Lets `queue` overwrite memory with zeros. Returns the batch.
     fn clear(
         &mut self,
         queue: usize,
         heap: HeapId,
         offset: u64,
         bytes: u64,
-    ) -> Result<(), BackendError> {
+    ) -> Result<u64, BackendError> {
         let id = QueueId(queue as u32);
         retry(|| self.device.gpu.copy_zeros(id, heap, offset, bytes))?;
-        // Other queues can only wait for the zeros if a signal follows.
-        self.queues[queue].owes_signal = true;
+        let batch = self.new_batch(queue);
         self.device.outcomes.report(Outcome::ZeroingIssued {
             queue: id,
             heap,
             offset,
             bytes,
         });
-        Ok(())
+        Ok(batch)
+    }
+
+    /// The queue has got something. The next signal comes after it.
+    fn new_batch(&mut self, queue: usize) -> u64 {
+        let q = &mut self.queues[queue];
+        q.owes_signal = true;
+        q.submitted += 1;
+        q.running.push_back((q.submitted, q.signaled + 1));
+        q.submitted
     }
 
     /// Throws a texture away.
     pub fn discard(&mut self, key: Key) {
-        if let Some(texture) = self.textures.remove(&key) {
+        if let Some(number) = self.textures.remove(&key)
+            && let Some(texture) = self.all.get_mut(&number)
+        {
+            texture.dead = true;
             let bytes = texture.block.size();
             self.live_bytes -= bytes;
             self.dead_bytes += bytes;
-            self.fresh.push((key, texture));
+            self.fresh.push(number);
             let resource = ResourceId(key);
             self.device
                 .outcomes
@@ -368,29 +421,25 @@ impl TextureCache {
         }
     }
 
+    /// How many textures there were so far.
+    pub fn created(&self) -> u64 {
+        self.created
+    }
+
     /// A view from outside refers to the texture. If it was discarded and still
-    /// exists, it comes back.
-    pub fn keep(&mut self, key: Key) {
+    /// exists, it comes back. The first `others` textures had the name for something else.
+    pub fn keep(&mut self, key: Key, others: u64) {
         if self.textures.contains_key(&key) {
             return;
         }
         // The newest one: there can be older textures with the same name.
-        let waiting = self.queues.iter_mut();
-        let waiting = waiting.flat_map(|q| q.waiting.values_mut());
-        let found = std::iter::once(&mut self.fresh)
-            .chain(waiting)
-            .filter_map(|list| {
-                let same = (0..list.len()).filter(|i| list[*i].0 == key);
-                let index = same.max_by_key(|i| list[*i].1.number)?;
-                Some((list[index].1.number, list, index))
-            })
-            .max_by_key(|(number, ..)| *number);
-        if let Some((_, list, index)) = found {
-            let (_, texture) = list.remove(index);
+        let mut newest = self.all.range_mut(others + 1..).rev();
+        if let Some((number, texture)) = newest.find(|(_, t)| t.key == key) {
+            texture.dead = false;
             let bytes = texture.block.size();
             self.dead_bytes -= bytes;
             self.live_bytes += bytes;
-            self.textures.insert(key, texture);
+            self.textures.insert(key, *number);
             let resource = ResourceId(key);
             self.device
                 .outcomes
@@ -398,26 +447,44 @@ impl TextureCache {
         }
     }
 
-    /// Forgets the uses noted for `queue`.
-    pub fn throw_away(&mut self, queue: usize) {
-        self.queues[queue].pending.clear();
-        self.close_batch(queue, false);
-    }
-
-    /// The batch of `queue` is on its way, or will never be. In both cases, everything
-    /// that the queue has got so far ends before the next signal.
-    fn close_batch(&mut self, queue: usize, submitted: bool) {
-        let q = &mut self.queues[queue];
-        q.closed += 1;
-        if !submitted {
-            q.lost.insert(q.closed);
+    /// A command list was reset. It will not be submitted, or not again.
+    pub fn throw_away(&mut self, list: List) {
+        let recorded = self.lists.remove(&list);
+        let waiting = recorded.filter(|recorded| !recorded.submitted);
+        for (number, kind) in waiting.into_iter().flat_map(|recorded| recorded.uses) {
+            self.close_use(number, |texture| {
+                if kind == AccessKind::WriteAll && texture.contents != Contents::Own {
+                    texture.contents = Contents::Old;
+                }
+            });
         }
-        let value = q.signaled + u64::from(q.owes_signal);
-        q.running.push_back((q.closed, value));
     }
 
-    /// Submits the uses noted for `queue`.
-    pub fn submit(&mut self, queue: usize) {
+    /// A list that uses a texture is not open any more.
+    fn close_use(&mut self, number: u64, change: impl FnOnce(&mut Texture)) {
+        if let Some(texture) = self.all.get_mut(&number) {
+            change(texture);
+            texture.open -= 1;
+            if texture.dead && texture.open == 0 {
+                self.fresh.push(number);
+            }
+        }
+    }
+
+    /// Submits a command list, for the first time or once more.
+    pub fn submit(&mut self, list: List) {
+        let recorded = self.lists.entry(list).or_default();
+        let mut uses = recorded.uses.clone();
+        if std::mem::replace(&mut recorded.submitted, true) {
+            // Between two submissions, a list keeps nothing.
+            uses.retain(|(number, _)| self.all.contains_key(number));
+            for (number, _) in &uses {
+                if let Some(texture) = self.all.get_mut(number) {
+                    texture.open += 1;
+                }
+            }
+        }
+        let queue = list.0;
         let id = QueueId(queue as u32);
         // Simple and coarse: start after everything the other queues have.
         for other in (0..self.queues.len()).filter(|q| *q != queue) {
@@ -428,15 +495,31 @@ impl TextureCache {
                 let _ = gpu.wait(on, value);
             }
         }
-        let accesses = std::mem::take(&mut self.queues[queue].pending);
+        let access = |(number, kind): &(u64, AccessKind)| Access {
+            placement: self.all[number].placement,
+            kind: *kind,
+        };
+        let accesses: Vec<Access> = uses.iter().map(access).collect();
         let work = Work {
             accesses: &accesses,
             token: 0,
         };
         let gpu = &self.device.gpu;
         let submitted = retry(|| gpu.submit(id, &work)).is_ok();
-        self.queues[queue].owes_signal |= submitted;
-        self.close_batch(queue, submitted);
+        let batch = submitted.then(|| self.new_batch(queue));
+        for (number, kind) in uses {
+            self.close_use(number, |texture| {
+                if let Some(batch) = batch {
+                    texture.used[queue] = batch;
+                }
+                if kind == AccessKind::WriteAll && texture.contents != Contents::Own {
+                    texture.contents = match batch {
+                        Some(_) => Contents::Own,
+                        None => Contents::Old,
+                    };
+                }
+            });
+        }
         self.signal(queue);
     }
 
@@ -474,12 +557,19 @@ impl TextureCache {
             let done = std::mem::replace(&mut q.waiting, still);
             turn.extend(done.into_values().flatten());
         }
-        for (key, texture) in turn {
+        for number in turn {
             examined += 1;
+            let Some(texture) = self.all.get(&number) else {
+                continue;
+            };
+            if !texture.dead || texture.open > 0 {
+                // It comes back here when it dies, or when the last list is closed.
+                continue;
+            }
             let mut queues = self.queues.iter_mut().zip(&texture.used);
             match queues.find(|(q, batch)| **batch > q.over) {
-                Some((q, &batch)) => q.waiting.entry(batch).or_default().push((key, texture)),
-                None => self.destroy(key, texture),
+                Some((q, &batch)) => q.waiting.entry(batch).or_default().push(number),
+                None => self.destroy(number),
             }
         }
         let now = self.clock.now();
@@ -491,10 +581,16 @@ impl TextureCache {
         examined
     }
 
-    fn destroy(&mut self, key: Key, texture: Texture) {
-        let Texture {
-            placement, block, ..
-        } = texture;
+    fn destroy(&mut self, number: u64) {
+        let Some(Texture {
+            key,
+            placement,
+            block,
+            ..
+        }) = self.all.remove(&number)
+        else {
+            return;
+        };
         let _ = retry(|| self.device.gpu.unplace(placement));
         self.dead_bytes -= block.size();
         self.device.outcomes.report(Outcome::SlotFreed {
@@ -519,19 +615,16 @@ impl TextureCache {
         for key in self.textures.keys().copied().collect::<Vec<_>>() {
             self.discard(key);
         }
+        for list in self.lists.keys().copied().collect::<Vec<_>>() {
+            self.throw_away(list);
+        }
         for queue in 0..self.queues.len() {
-            self.throw_away(queue);
             self.signal(queue);
             let value = self.queues[queue].signaled;
             let _ = retry(|| self.device.gpu.wait(QueueId(queue as u32), value));
         }
-        let mut rest = std::mem::take(&mut self.fresh);
-        for queue in &mut self.queues {
-            let waiting = std::mem::take(&mut queue.waiting);
-            rest.extend(waiting.into_values().flatten());
-        }
-        for (key, texture) in rest {
-            self.destroy(key, texture);
+        for number in self.all.keys().copied().collect::<Vec<_>>() {
+            self.destroy(number);
         }
         // Safety: always the same device.
         unsafe { self.allocator.cleanup(&self.device) };

@@ -1,7 +1,7 @@
 use crate::{Access, BackendError, Call, Clock, Nanos, PlacementId};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
-use ugv_trace::{HeapId, Input, Outcome, PoolId, QueueId};
+use ugv_trace::{HeapId, Input, Outcome, PoolId, QueueId, ResourceId};
 
 /// A position on every queue, by queue number. Position `n` means the `n`-th piece
 /// of work that was given to the queue, counting submissions and zeroing copies
@@ -29,6 +29,30 @@ pub enum StaleCause {
         /// The position of the write on that queue.
         point: u64,
     },
+}
+
+/// What earlier work does with memory that is written without waiting for it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Earlier {
+    /// It reads.
+    Reads,
+    /// It writes, or fills the memory with zeros.
+    Writes,
+}
+
+/// Why a recording leaves open whether work uses a slot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Unclear {
+    /// Some records of the queue name a command list and some do not.
+    MixedLists,
+    /// The use was recorded without a list, and what was recorded was thrown away before
+    /// this submission. That could have been another list.
+    Discarded,
+    /// The use can mean several slots of the resource, or none, and nothing says which.
+    Slot,
+    /// The use was recorded without a list, and the slot was freed before the submission.
+    /// The work could have been thrown away.
+    NoList,
 }
 
 /// Something that happened at the backend.
@@ -107,9 +131,9 @@ pub enum BackendOp {
         /// What is wrong.
         cause: StaleCause,
     },
-    /// A write in the submission just reported can land while an earlier submission
-    /// on another queue still reads the same placement, because nothing makes the
-    /// writing queue wait for it.
+    /// A write in the submission just reported can land while earlier work on another
+    /// queue still reads or writes the same memory, because nothing makes the writing
+    /// queue wait for it.
     UnorderedWrite {
         /// The queue that writes.
         queue: QueueId,
@@ -117,10 +141,58 @@ pub enum BackendOp {
         point: u64,
         /// What is written.
         placement: PlacementId,
-        /// The queue that reads.
-        reader: QueueId,
-        /// The position of the last read on that queue.
-        read_at: u64,
+        /// The other queue.
+        other: QueueId,
+        /// The position of the earlier work on that queue: its last read, or its write.
+        other_at: u64,
+        /// What the earlier work does.
+        earlier: Earlier,
+    },
+    /// Only from [`play_back`](crate::play_back): work that is recorded and not submitted
+    /// yet uses this slot, or perhaps does.
+    Recorded {
+        /// The slot.
+        placement: PlacementId,
+        /// Why it is not certain.
+        unclear: Option<Unclear>,
+    },
+    /// Only from [`play_back`](crate::play_back): an earlier
+    /// [`Recorded`](Self::Recorded) with the same fields is over. The work was submitted
+    /// or thrown away, or uses another slot now. If the slot is freed first, this does
+    /// not come.
+    RecordedOver {
+        /// The slot.
+        placement: PlacementId,
+        /// As before.
+        unclear: Option<Unclear>,
+    },
+    /// Only from [`play_back`](crate::play_back): work that was submitted, just now or
+    /// earlier, uses a slot that is not among its accesses. Either the slot was freed
+    /// before the submission, or it was allocated after it, or it is not certain that
+    /// the work uses it.
+    UsesSlot {
+        /// The queue.
+        queue: QueueId,
+        /// The position of the work on that queue.
+        point: u64,
+        /// The slot.
+        placement: PlacementId,
+        /// The resource that has or had the slot.
+        resource: ResourceId,
+        /// The heap.
+        heap: HeapId,
+        /// Start in the heap.
+        offset: u64,
+        /// Size.
+        bytes: u64,
+        /// The resource that got the memory between the release of the slot and the
+        /// submission.
+        taken_by: Option<ResourceId>,
+        /// The heap was destroyed between the release of the slot and the submission, and
+        /// nobody had got the memory before.
+        heap_gone: bool,
+        /// Why it is not certain.
+        unclear: Option<Unclear>,
     },
     /// A queue was told to signal its fence.
     Signaled {

@@ -5,7 +5,7 @@
 //! else in this crate reads the wall clock.
 #![allow(clippy::disallowed_methods)] // see above
 
-use crate::replay::{delays, refusals};
+use crate::replay::{Delays, delays, refusals};
 use crate::{
     BackendError, BackendOp, Call, Clock, Event, Factory, FakeBackend, FaultPlan, Harness,
     InputLog, Journal, Nanos, Observed, Observer, Subject, SyncPoints,
@@ -18,7 +18,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 use ugv_trace::{
-    Content, Input, InputTrace, Outcome, QueueId, Recorder, ResourceId, Settings, Snapshot,
+    Content, Input, InputTrace, ListId, Outcome, QueueId, Recorder, ResourceId, Settings, Snapshot,
     SubmissionId,
 };
 
@@ -94,6 +94,8 @@ struct Tap<W: Write + Send + 'static> {
     last_step: AtomicU64,
     /// What the code under test recorded itself.
     logged: Count,
+    /// Held while the code records an input, and while a snapshot is recorded.
+    logging: Mutex<()>,
 }
 
 #[derive(Default)]
@@ -160,12 +162,19 @@ impl<W: Write + Send + 'static> Tap<W> {
     /// Records what the application does, or that a maintenance step begins.
     fn record(&self, now: Nanos, input: &Input) {
         self.recorder.input(now, input);
-        if let Input::Submitted { queue, submission } = *input {
+        if let Input::Submitted {
+            queue, submission, ..
+        } = *input
+        {
             self.submissions(queue).current = Some((submission, now));
         }
         if *input == Input::Maintenance {
             self.last_step.store(now, Ordering::SeqCst);
         }
+    }
+
+    fn logging(&self) -> MutexGuard<'_, ()> {
+        self.logging.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     fn submissions(&self, queue: QueueId) -> MutexGuard<'_, Submissions> {
@@ -205,14 +214,15 @@ impl<W: Write + Send + 'static> Observer for Tap<W> {
             }) => {
                 let mut list = self.submissions(queue);
                 while list.running.front().is_some_and(|(p, ..)| *p <= point) {
-                    if let Some((_, submission, since)) = list.running.pop_front() {
-                        let completed = Input::FenceCompleted {
-                            queue,
-                            submission,
-                            delay_ns: at_ns.saturating_sub(since),
-                        };
-                        self.recorder.input(at_ns, &completed);
-                    }
+                    let Some((_, submission, since)) = list.running.pop_front() else {
+                        break;
+                    };
+                    let completed = Input::FenceCompleted {
+                        queue,
+                        submission,
+                        delay_ns: at_ns.saturating_sub(since),
+                    };
+                    self.recorder.input(at_ns, &completed);
                 }
             }
             _ => {}
@@ -233,10 +243,11 @@ struct Task {
 /// queue. What happens to one resource keeps its order across threads.
 fn split(script: &InputTrace, queues: u32) -> Vec<Vec<Task>> {
     let mut threads: Vec<Vec<Task>> = (0..queues.max(1)).map(|_| Vec::new()).collect();
-    // For each resource, where its last use happens. A use counts as done when
-    // the submission that contains it is.
-    let mut last: BTreeMap<ResourceId, (usize, u64)> = BTreeMap::new();
-    let mut open: BTreeMap<QueueId, Vec<ResourceId>> = BTreeMap::new();
+    // For each resource and thread, the last thing that happens to it there. A use counts
+    // as done when the submission that contains it is.
+    let mut last: BTreeMap<ResourceId, BTreeMap<usize, u64>> = BTreeMap::new();
+    // What each command list uses, and whether it was submitted.
+    let mut lists: BTreeMap<(QueueId, Option<ListId>), (Vec<ResourceId>, bool)> = BTreeMap::new();
     for (position, r) in (0u64..).zip(script.records()) {
         let (queue, ids) = match r.what {
             Input::ResourceCreated { id, .. }
@@ -245,31 +256,48 @@ fn split(script: &InputTrace, queues: u32) -> Vec<Vec<Task>> {
             | Input::Unpinned { id }
             | Input::Released { id } => (None, vec![id]),
             Input::Covered { id, by } | Input::Uncovered { id, by } => (None, vec![id, by]),
-            Input::FirstUse { id, queue, .. } | Input::WholeUpload { id, queue } => {
-                open.entry(queue).or_default().push(id);
+            Input::FirstUse {
+                id, queue, list, ..
+            }
+            | Input::WholeUpload { id, queue, list } => {
+                let (uses, submitted) = lists.entry((queue, list)).or_default();
+                if std::mem::take(submitted) {
+                    uses.clear();
+                }
+                uses.push(id);
                 (Some(queue), vec![id])
             }
-            Input::Submitted { queue, .. } | Input::Discarded { queue } => {
+            Input::Submitted { queue, .. } | Input::Discarded { queue, .. } => {
                 (Some(queue), Vec::new())
             }
             // Fences, memory and maintenance are up to the live run.
             _ => continue,
         };
         let thread = queue.map_or(0, |q| q.0 as usize);
-        let after = ids.iter().filter_map(|id| last.get(id).copied());
-        let after = after.filter(|(t, _)| *t != thread).collect();
+        let mut after: BTreeMap<usize, u64> = BTreeMap::new();
         for id in ids {
-            last.insert(id, (thread, position));
-        }
-        if let Input::Submitted { queue, .. } | Input::Discarded { queue } = r.what {
-            for id in open.remove(&queue).unwrap_or_default() {
-                last.insert(id, (thread, position));
+            let last = last.entry(id).or_default();
+            for (&other, &position) in last.iter().filter(|(t, _)| **t != thread) {
+                let latest = after.entry(other).or_default();
+                *latest = position.max(*latest);
             }
+            last.insert(thread, position);
+        }
+        let used = match r.what {
+            Input::Submitted { queue, list, .. } => lists.get_mut(&(queue, list)).map(|list| {
+                list.1 = true;
+                list.0.clone()
+            }),
+            Input::Discarded { queue, list } => lists.remove(&(queue, list)).map(|list| list.0),
+            _ => None,
+        };
+        for id in used.unwrap_or_default() {
+            last.entry(id).or_default().insert(thread, position);
         }
         threads[thread].push(Task {
             at_ns: r.at_ns,
             input: r.what,
-            after,
+            after: after.into_iter().collect(),
             position,
         });
     }
@@ -298,6 +326,7 @@ pub fn run_and_record<W: Write + Send + 'static>(
         queues: (0..queues).map(|_| Mutex::default()).collect(),
         last_step: AtomicU64::new(0),
         logged: Count::default(),
+        logging: Mutex::default(),
     });
     let journal = Arc::new(Journal::new(clock.clone(), vec![tap.clone()]));
     let backend = Arc::new(FakeBackend::new(
@@ -319,8 +348,10 @@ pub fn run_and_record<W: Write + Send + 'static>(
         inputs: InputLog::new({
             let (tap, clock, backend) = (tap.clone(), clock.clone(), backend.clone());
             Arc::new(move |input| {
+                let logging = tap.logging();
                 tap.logged.add(input);
                 tap.record(clock.now(), input);
+                drop(logging);
                 if *input == Input::Maintenance {
                     backend.fix_fences(true);
                 }
@@ -377,7 +408,7 @@ struct Live<'a, W: Write + Send + 'static> {
     journal: &'a Journal,
     subject: &'a dyn Subject,
     tap: &'a Tap<W>,
-    delays: BTreeMap<(QueueId, SubmissionId), Nanos>,
+    delays: Delays,
     /// How far each thread has come in the script.
     progress: Vec<AtomicU64>,
     streamed_bytes: AtomicU64,
@@ -388,6 +419,9 @@ struct Live<'a, W: Write + Send + 'static> {
 
 /// How often waiting threads look again.
 const POLL: Duration = Duration::from_micros(200);
+
+/// How often a snapshot is tried until no input comes in between.
+const SNAPSHOT_TRIES: u32 = 1000;
 
 impl<W: Write + Send + 'static> Live<'_, W> {
     fn play(&self, thread: usize, tasks: &[Task]) {
@@ -406,17 +440,20 @@ impl<W: Write + Send + 'static> Live<'_, W> {
                     thread::sleep(POLL);
                 }
             }
-            self.input(&task.input);
+            self.input(task.at_ns, &task.input);
             self.progress[thread].store(task.position + 1, Ordering::SeqCst);
         }
     }
 
-    fn input(&self, input: &Input) {
+    /// `at_ns` is its time in the script.
+    fn input(&self, at_ns: Nanos, input: &Input) {
         if let Input::ResourceCreated { desc, .. } = input {
             self.streamed_bytes.fetch_add(desc.bytes, Ordering::SeqCst);
         }
-        if let Input::Submitted { queue, submission } = *input
-            && let Some(&delay) = self.delays.get(&(queue, submission))
+        if let Input::Submitted {
+            queue, submission, ..
+        } = *input
+            && let Some(&delay) = self.delays.get(&(queue, submission, at_ns))
         {
             self.backend.set_latency(queue, delay);
         }
@@ -443,17 +480,79 @@ impl<W: Write + Send + 'static> Live<'_, W> {
             // can be past the mark in a step that began before it.
             if self.tap.last_step.load(Ordering::SeqCst) >= snapshots * config.snapshot_ns {
                 snapshots += 1;
-                let memory = self.subject.memory();
-                self.journal
-                    .add(Observed::Outcome(Outcome::Snapshot(Snapshot {
-                        streamed_bytes: self.streamed_bytes.load(Ordering::SeqCst),
-                        heap_bytes: memory.heap_bytes,
-                        dead_bytes: memory.dead_bytes,
-                        free_bytes: memory.free_bytes,
-                    })));
+                self.snapshot();
             }
             // A step that took too long is not made up for.
             step = (step + 1).max(self.clock.now() / config.step_ns);
+        }
+    }
+
+    /// If the code recorded an input since it was asked, the answer is from before that
+    /// input, and the snapshot would come after it. Then this asks again.
+    fn snapshot(&self) {
+        for tries in 1.. {
+            let before = self.tap.logged.get();
+            let memory = self.subject.memory();
+            let logging = self.tap.logging();
+            if self.tap.logged.get() != before && tries < SNAPSHOT_TRIES {
+                continue;
+            }
+            self.journal
+                .add(Observed::Outcome(Outcome::Snapshot(Snapshot {
+                    streamed_bytes: self.streamed_bytes.load(Ordering::SeqCst),
+                    heap_bytes: memory.heap_bytes,
+                    dead_bytes: memory.dead_bytes,
+                    free_bytes: memory.free_bytes,
+                })));
+            drop(logging);
+            return;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ugv_trace::synth::Scenario;
+
+    /// Whoever lets go of a resource waits for all threads that used it before, and for
+    /// what they submitted.
+    #[test]
+    fn what_happens_to_a_resource_keeps_its_order() {
+        for (seed, scenario) in (0..6).flat_map(|s| Scenario::ALL.map(|w| (s, w))) {
+            let script = scenario.quick(seed);
+            let threads = split(&script, script.queues());
+            let mut tasks: Vec<(usize, &Task)> = Vec::new();
+            for (thread, own) in threads.iter().enumerate() {
+                tasks.extend(own.iter().map(|task| (thread, task)));
+            }
+            tasks.sort_by_key(|(_, task)| task.position);
+            let mut uses: BTreeMap<ResourceId, Vec<(usize, u64)>> = BTreeMap::new();
+            let mut lists: BTreeMap<Option<ListId>, Vec<ResourceId>> = BTreeMap::new();
+            let mut across = 0;
+            for (thread, task) in tasks {
+                match task.input {
+                    Input::FirstUse { id, list, .. } | Input::WholeUpload { id, list, .. } => {
+                        uses.entry(id).or_default().push((thread, task.position));
+                        lists.entry(list).or_default().push(id);
+                    }
+                    Input::Submitted { list, .. } => {
+                        for id in lists.get(&list).into_iter().flatten() {
+                            uses.entry(*id).or_default().push((thread, task.position));
+                        }
+                    }
+                    Input::Covered { id, .. } | Input::Released { id } => {
+                        for (other, position) in uses.get(&id).into_iter().flatten() {
+                            let waits = |(t, p): &(usize, u64)| t == other && p >= position;
+                            let fine = *other == thread || task.after.iter().any(waits);
+                            assert!(fine, "{scenario:?}, seed {seed}, {:?}", task.input);
+                            across += u32::from(*other != thread);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            assert!(across > 50 || script.queues() == 1, "{across}");
         }
     }
 }

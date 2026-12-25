@@ -3,11 +3,12 @@ use crate::{
     Access, AccessKind, BackendOp, Clock, Journal, Nanos, Observed, Observer, PlacementId,
     ReplayError, Stage, VirtualClock,
 };
-use std::collections::{BTreeMap, BTreeSet};
+use plan::Plan;
+use std::collections::BTreeMap;
 use std::sync::Arc;
-use ugv_trace::{
-    Content, HeapId, Input, Outcome, QueueId, Record, Recording, ResourceId, SubmissionId, UseKind,
-};
+use ugv_trace::{Content, HeapId, Input, Outcome, QueueId, Record, Recording, SubmissionId};
+
+mod plan;
 
 /// Shows a recording to observers as if they had watched the code that made it.
 ///
@@ -18,20 +19,49 @@ use ugv_trace::{
 ///   release may come before the GPU has finished with it.
 /// * If the recording does not say what a submission uses, it is taken to use
 ///   every slot that exists at that moment.
-/// * If it does say so, a use belongs to the slot that the resource has when the use
-///   is recorded (the newest one, if it has several), or else to the next one that it
-///   gets. That stays so if the slot is freed before the submission, or the resource
-///   moves. There is one exception: if the resource was dead, covered or released
-///   when the use was recorded, the code may not have heard of the use yet. If the
-///   resource then gets another slot before the submission, without having been
-///   revived in the old one, the use belongs to that slot. A use never goes to
-///   another resource that gets the same id later.
+/// * If it does say so, each use belongs to a command list, and to the slot that
+///   [`SlotUsed`](Outcome::SlotUsed) names. If nothing names one, it is the newest slot
+///   that the resource has when the use is recorded, or the next one that it gets. A use
+///   never goes to another resource that gets the same id later. A list that is
+///   submitted again uses the same slots again.
 /// * A completed fence counts as known to the code at that moment, and as proof
-///   that all earlier work on the same queue is finished.
+///   that all earlier work on the same queue is finished. It finishes what was
+///   submitted with this number so far.
 /// * Zeroing and waits between queues are not derived. So nothing is said about reads
-///   of old contents or about writes that do not wait for a read.
+///   of old contents or about writes that do not wait for earlier work.
 /// * [`Stage::Finish`] comes at the end if the recording contains
 ///   [`shutdown`](Content::Shutdown), has its end and lost no records.
+///
+/// # What is certain and what is not
+///
+/// The recording is read as a whole first, because later records can tell what earlier
+/// ones mean. The accesses of [`Submitted`](BackendOp::Submitted) are only those that are
+/// certain and whose slots exist. All others follow as
+/// [`UsesSlot`](BackendOp::UsesSlot): if the slot was freed before the submission; if it is
+/// allocated later, and then the operation comes after the allocation; or if it is
+/// [`Unclear`](crate::Unclear) whether the work uses the slot. That is so if
+///
+/// * records with and without a list are mixed on the queue. Then a use can belong to any
+///   submission from its record to the first one after that of its own list;
+/// * uses without a list were thrown away. They perhaps belong to the next submission
+///   without a list, if there is one;
+/// * no slot is named, and the resource gets further slots before the submission, or its
+///   only one was dead, covered or released when the use was recorded and the code has not
+///   revived it since. Then all these slots are possible. A resource that the application
+///   covered or released is wanted again after the submission of a use that came later;
+/// * no slot is named, and the resource had none when the use was recorded, and before it
+///   got one, memory was refused, something else was recorded about the resource, or any
+///   work was submitted;
+/// * no slot is named, and when the use was recorded, the resource had already lost a
+///   newer slot than the one that it still had;
+/// * no slot is named, the slot was freed before the submission, and right after the
+///   submission, the resource gets another one or memory is refused. Then the program
+///   perhaps looks for memory only when it submits;
+/// * the use has no list, and its slot is freed before the submission.
+///
+/// [`Recorded`](BackendOp::Recorded) and [`RecordedOver`](BackendOp::RecordedOver) tell
+/// which slots have to stay for work that is not submitted yet, in the same way. They are
+/// left out for slots that are not reported dead before the submission.
 ///
 /// Returns the number of events. Fails before the first one if the recording has more
 /// queues than [`replay`](crate::replay()) accepts, too.
@@ -47,38 +77,40 @@ pub fn play_back(
     let clock = Arc::new(VirtualClock::new());
     let journal = Journal::new(clock.clone(), observers.to_vec());
     let contents = recording.contents();
+    let whole = recording.complete && recording.inputs.dropped() == 0;
+    let records = recording.records();
+    let plan = contents
+        .contains(&Content::Uses)
+        .then(|| Plan::new(&records, !whole));
     let mut player = Player {
         journal: &journal,
         now: 0,
-        knows_uses: contents.contains(&Content::Uses),
+        plan,
         next_placement: 1,
         slots: BTreeMap::new(),
-        by_resource: BTreeMap::new(),
-        created: BTreeSet::new(),
-        ended: BTreeSet::new(),
-        gone: BTreeMap::new(),
-        pending: vec![Vec::new(); queues],
-        uses_of: BTreeMap::new(),
         points: vec![0; queues],
         finished: vec![0; queues],
         submissions: BTreeMap::new(),
     };
-    for r in recording.records() {
+    for (at, r) in records.iter().enumerate() {
         clock.sleep_until(r.at_ns);
         player.now = clock.now();
         journal.set_seq(r.seq);
         journal.add(Observed::Begin(Stage::Input));
-        match &r.what {
+        match r.what {
             Record::Input(input) => {
-                journal.add(Observed::Input(*input));
-                player.input(input);
+                journal.add(Observed::Input(input));
+                player.input(at, &input);
             }
-            Record::Outcome(outcome) => player.outcome(outcome),
+            Record::Outcome(outcome) => player.outcome(&outcome),
             Record::Other(_) => {}
+        }
+        let more = player.plan.as_mut().and_then(|plan| plan.ops.remove(&at));
+        for op in more.into_iter().flatten() {
+            player.op(op);
         }
         journal.add(Observed::End(Stage::Input));
     }
-    let whole = recording.complete && recording.inputs.dropped() == 0;
     if whole && contents.contains(&Content::Shutdown) {
         journal.add(Observed::Begin(Stage::Finish));
         journal.add(Observed::End(Stage::Finish));
@@ -86,35 +118,14 @@ pub fn play_back(
     Ok(journal.len())
 }
 
-/// A use that is recorded for the next submission.
-#[derive(Clone)]
-struct Use {
-    resource: ResourceId,
-    kind: AccessKind,
-    placement: Option<PlacementId>,
-    /// Belongs to the next slot that the resource gets, if there is one.
-    moves_on: bool,
-}
-
 struct Player<'a> {
     journal: &'a Journal,
     now: Nanos,
-    knows_uses: bool,
+    /// What the work uses, if the recording says so.
+    plan: Option<Plan>,
     next_placement: u64,
     /// Slots that exist, by place.
     slots: BTreeMap<(HeapId, u64), PlacementId>,
-    /// The slots of every resource, in the order of their allocation.
-    by_resource: BTreeMap<ResourceId, Vec<PlacementId>>,
-    /// Resources whose creation was seen.
-    created: BTreeSet<ResourceId>,
-    /// Resources that the code reported as dead.
-    ended: BTreeSet<ResourceId>,
-    /// Resources that the application covered or, if true, released.
-    gone: BTreeMap<ResourceId, bool>,
-    /// Uses recorded for the next submission of each queue.
-    pending: Vec<Vec<Use>>,
-    /// The same by resource: the queue and the position in its list.
-    uses_of: BTreeMap<ResourceId, Vec<(usize, usize)>>,
     points: Vec<u64>,
     finished: Vec<u64>,
     submissions: BTreeMap<(QueueId, SubmissionId), u64>,
@@ -125,39 +136,11 @@ impl Player<'_> {
         self.journal.add(Observed::Op(op));
     }
 
-    fn input(&mut self, input: &Input) {
+    fn input(&mut self, at: usize, input: &Input) {
         match *input {
-            Input::FirstUse { id, queue, kind } => {
-                let kind = match kind {
-                    UseKind::Upload => AccessKind::WritePart,
-                    UseKind::View | UseKind::Copy => AccessKind::Read,
-                    UseKind::Barrier => AccessKind::Touch,
-                };
-                self.uses(queue, id, kind);
-            }
-            Input::WholeUpload { id, queue } => self.uses(queue, id, AccessKind::WriteAll),
-            Input::Submitted { queue, submission } => self.submitted(queue, submission),
-            Input::Discarded { queue } => {
-                self.take_uses(queue.0 as usize);
-            }
-            Input::ResourceCreated { id, .. } => {
-                // If this is another resource, the slots and uses of the old one are
-                // not its own.
-                if !self.created.insert(id) || self.gone.get(&id) == Some(&true) {
-                    self.by_resource.remove(&id);
-                    self.change_uses(id, |open| open.moves_on = false);
-                    self.wanted(id);
-                }
-            }
-            Input::Covered { id, .. } => {
-                self.gone.entry(id).or_insert(false);
-            }
-            Input::Released { id } => {
-                self.gone.insert(id, true);
-            }
-            Input::Uncovered { id, .. } => {
-                self.gone.remove(&id);
-            }
+            Input::Submitted {
+                queue, submission, ..
+            } => self.submitted(at, queue, submission),
             Input::FenceCompleted {
                 queue, submission, ..
             } => self.completed(queue, submission),
@@ -165,56 +148,7 @@ impl Player<'_> {
         }
     }
 
-    fn uses(&mut self, queue: QueueId, resource: ResourceId, kind: AccessKind) {
-        let index = queue.0 as usize;
-        let Some(pending) = self.pending.get_mut(index) else {
-            return;
-        };
-        let slots = self.by_resource.get(&resource);
-        let placement = slots.and_then(|slots| slots.last().copied());
-        let given_up = self.ended.contains(&resource) || self.gone.contains_key(&resource);
-        let places = self.uses_of.entry(resource).or_default();
-        places.push((index, pending.len()));
-        pending.push(Use {
-            resource,
-            kind,
-            placement,
-            moves_on: placement.is_none() || given_up,
-        });
-    }
-
-    /// Ends the open uses of a queue and returns them.
-    fn take_uses(&mut self, queue: usize) -> Vec<Use> {
-        let uses = self.pending.get_mut(queue);
-        let uses = uses.map(std::mem::take).unwrap_or_default();
-        for resource in uses.iter().map(|u| u.resource) {
-            if let Some(places) = self.uses_of.get_mut(&resource) {
-                places.retain(|(q, _)| *q != queue);
-                if places.is_empty() {
-                    self.uses_of.remove(&resource);
-                }
-            }
-        }
-        uses
-    }
-
-    /// Runs `change` for every open use of a resource.
-    fn change_uses(&mut self, resource: ResourceId, mut change: impl FnMut(&mut Use)) {
-        for &(queue, position) in self.uses_of.get(&resource).into_iter().flatten() {
-            let uses = self.pending.get_mut(queue);
-            if let Some(open) = uses.and_then(|uses| uses.get_mut(position)) {
-                change(open);
-            }
-        }
-    }
-
-    /// Something shows that the resource is not given up any more.
-    fn wanted(&mut self, resource: ResourceId) {
-        self.ended.remove(&resource);
-        self.gone.remove(&resource);
-    }
-
-    fn submitted(&mut self, queue: QueueId, submission: SubmissionId) {
+    fn submitted(&mut self, at: usize, queue: QueueId, submission: SubmissionId) {
         let index = queue.0 as usize;
         let Some(point) = self.points.get_mut(index) else {
             return;
@@ -224,19 +158,13 @@ impl Player<'_> {
         *point += 1;
         let point = *point;
         self.submissions.insert((queue, submission), point);
-        let uses = self.take_uses(index);
-        let known = uses.iter().filter_map(|u| {
-            let (placement, kind) = (u.placement?, u.kind);
-            Some(Access { placement, kind })
-        });
         let assumed = self.slots.values().map(|&placement| Access {
             placement,
             kind: AccessKind::Touch,
         });
-        let accesses = if self.knows_uses {
-            known.collect()
-        } else {
-            assumed.collect()
+        let accesses = match &mut self.plan {
+            Some(plan) => plan.accesses.remove(&at).unwrap_or_default(),
+            None => assumed.collect(),
         };
         self.op(BackendOp::Submitted {
             queue,
@@ -284,27 +212,14 @@ impl Player<'_> {
                 self.op(BackendOp::HeapDestroyed { heap, bytes });
             }
             Outcome::SlotAllocated {
-                resource,
                 heap,
                 offset,
                 bytes,
+                ..
             } => {
                 let placement = PlacementId(self.next_placement);
                 self.next_placement += 1;
                 self.slots.insert((heap, offset), placement);
-                let slots = self.by_resource.entry(resource).or_default();
-                let mut wanted = slots.is_empty();
-                slots.push(placement);
-                self.change_uses(resource, |open| {
-                    if std::mem::take(&mut open.moves_on) {
-                        open.placement = Some(placement);
-                        wanted = true;
-                    }
-                });
-                // Otherwise it was only moved. That happens to dead ones, too.
-                if wanted {
-                    self.wanted(resource);
-                }
                 self.op(BackendOp::Placed {
                     placement,
                     heap,
@@ -312,29 +227,10 @@ impl Player<'_> {
                     bytes,
                 });
             }
-            Outcome::SlotFreed {
-                resource,
-                heap,
-                offset,
-                ..
-            } => {
+            Outcome::SlotFreed { heap, offset, .. } => {
                 if let Some(placement) = self.slots.remove(&(heap, offset)) {
-                    if let Some(slots) = self.by_resource.get_mut(&resource) {
-                        slots.retain(|slot| *slot != placement);
-                    }
                     self.op(BackendOp::Unplaced { placement });
                 }
-            }
-            Outcome::ResourceEnded { resource } => {
-                self.ended.insert(resource);
-            }
-            Outcome::ResourceRevived { resource } => {
-                self.wanted(resource);
-                // In the slots that it still has.
-                let slots = self.by_resource.get(&resource).cloned().unwrap_or_default();
-                self.change_uses(resource, |open| {
-                    open.moves_on &= open.placement.is_none_or(|p| !slots.contains(&p));
-                });
             }
             _ => {}
         }

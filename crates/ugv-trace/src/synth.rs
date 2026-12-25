@@ -4,7 +4,7 @@
 //! texture streaming does to an allocator, and copy no particular application.
 
 use crate::{
-    Input, InputTrace, Kind, Memory, Offset, Pool, PoolAccess, PoolId, QueueId, Recorded,
+    Input, InputTrace, Kind, ListId, Memory, Offset, Pool, PoolAccess, PoolId, QueueId, Recorded,
     ResourceDesc, ResourceId, Rng, Settings, SubmissionId, UseKind,
 };
 use std::collections::{BTreeMap, VecDeque};
@@ -213,6 +213,10 @@ struct Tape {
     /// Completions still to come, per queue in order.
     pending: BTreeMap<QueueId, VecDeque<(u64, Input)>>,
     submissions: u64,
+    lists: u64,
+    /// Submitted command lists that were not reset: their queue, and when it is done with
+    /// them.
+    submitted: BTreeMap<ListId, (QueueId, u64)>,
 }
 
 impl Tape {
@@ -222,6 +226,8 @@ impl Tape {
             records: Vec::new(),
             pending: BTreeMap::new(),
             submissions: 0,
+            lists: 0,
+            submitted: BTreeMap::new(),
         }
     }
 
@@ -254,25 +260,58 @@ impl Tape {
         self.put(self.now, what);
     }
 
-    fn submit(&mut self, queue: QueueId, delay_ns: u64) {
+    /// Opens a command list.
+    fn open(&mut self) -> ListId {
+        loop {
+            self.lists += 1;
+            if let Some(list) = ListId::new(self.lists) {
+                return list;
+            }
+        }
+    }
+
+    /// Submits command lists together, or what was recorded without naming a list.
+    fn submit(&mut self, queue: QueueId, lists: &[ListId], delay_ns: u64) {
         let submission = SubmissionId(self.submissions);
         self.submissions += 1;
-        self.event(20_000, Input::Submitted { queue, submission });
-        let list = self.pending.entry(queue).or_default();
+        let named = lists.iter().copied().map(Some);
+        for list in named.chain(lists.is_empty().then_some(None)) {
+            let submitted = Input::Submitted {
+                queue,
+                submission,
+                list,
+            };
+            self.event(20_000, submitted);
+        }
+        let pending = self.pending.entry(queue).or_default();
         // A queue finishes its work in order.
-        let earliest = list.back().map_or(0, |(at, _)| *at);
+        let earliest = pending.back().map_or(0, |(at, _)| *at);
         let done = (self.now + delay_ns).max(earliest);
+        self.submitted
+            .extend(lists.iter().map(|list| (*list, (queue, done))));
         let delay_ns = done - self.now;
         let completed = Input::FenceCompleted {
             queue,
             submission,
             delay_ns,
         };
-        list.push_back((done, completed));
+        pending.push_back((done, completed));
     }
 
-    fn discard(&mut self, queue: QueueId) {
-        self.event(5_000, Input::Discarded { queue });
+    fn discard(&mut self, queue: QueueId, list: ListId) {
+        let list = Some(list);
+        self.event(5_000, Input::Discarded { queue, list });
+    }
+
+    /// Resets the command lists that the GPU is done with. They will not be submitted
+    /// again.
+    fn reset_finished(&mut self) {
+        let now = self.now;
+        let done = self.submitted.iter().filter(|(_, (_, done))| *done <= now);
+        for (list, queue) in done.map(|(l, (q, _))| (*l, *q)).collect::<Vec<_>>() {
+            self.submitted.remove(&list);
+            self.discard(queue, list);
+        }
     }
 
     fn finish(mut self, layout: Layout) -> InputTrace {
@@ -287,6 +326,23 @@ struct Resident {
     pins: u32,
     /// The resource that covers this one now.
     covered_by: Option<ResourceId>,
+}
+
+/// Command lists of one queue.
+#[derive(Default)]
+struct Lists {
+    /// Being recorded at the same time. Submitted at the end of the frame.
+    open: Vec<ListId>,
+    /// Stays open for a few seconds.
+    slow: Option<ListId>,
+}
+
+/// A submitted command list that may be submitted again as long as everything it uses
+/// stays in use.
+struct Again {
+    queue: QueueId,
+    list: ListId,
+    uses: Vec<ResourceId>,
 }
 
 struct World {
@@ -306,7 +362,12 @@ struct World {
     covered: Vec<ResourceId>,
     /// Uploaded on the copy queue, not yet seen by the direct queue.
     to_view: Vec<ResourceId>,
-    /// Between these times, work for the compute queue is recorded but not submitted.
+    lists: BTreeMap<QueueId, Lists>,
+    /// What the command lists use that were not submitted or thrown away.
+    uses: BTreeMap<ListId, Vec<ResourceId>>,
+    again: Vec<Again>,
+    /// Between these times, one command list of each queue but the copy queue is open and
+    /// not submitted.
     held: Range<u64>,
 }
 
@@ -314,8 +375,10 @@ struct World {
 /// large resources, ranges that overlap, resources that come back, periods in
 /// which the system has no memory.
 ///
-/// If there is a compute queue, its work is not submitted for a few seconds, or half
-/// of the time thrown away in the end. Meanwhile, resources that it uses die.
+/// Several command lists for a queue are recorded at the same time. Some go to the queue
+/// together, some are submitted twice and some thrown away. One of each queue but the copy
+/// queue stays open for a few seconds, while the others go on, and is submitted or thrown
+/// away in the end. Meanwhile, resources that it uses die.
 pub fn streaming(settings: Streaming) -> InputTrace {
     let mut rng = Rng::new(settings.seed);
     let frame_ns = 16_666_667;
@@ -336,6 +399,9 @@ pub fn streaming(settings: Streaming) -> InputTrace {
         cursor: 0,
         covered: Vec::new(),
         to_view: Vec::new(),
+        lists: BTreeMap::new(),
+        uses: BTreeMap::new(),
+        again: Vec::new(),
         held,
     };
     let mut refusals = pressure.into_iter().peekable();
@@ -350,6 +416,11 @@ pub fn streaming(settings: Streaming) -> InputTrace {
             world.tape.event(1_000, refused);
         }
         world.frame(small, large);
+    }
+    for (queue, lists) in std::mem::take(&mut world.lists) {
+        for list in lists.open.into_iter().chain(lists.slow) {
+            world.throw_away(queue, list);
+        }
     }
     world.tape.finish(settings.layout)
 }
@@ -399,8 +470,128 @@ impl World {
         PAGE * self.settings.layout.scale
     }
 
+    /// Records a use in one of the command lists that are open for a queue.
+    fn record(&mut self, id: ResourceId, queue: QueueId, kind: Option<UseKind>) {
+        if !self.lists.get(&queue).is_some_and(|l| !l.open.is_empty()) {
+            let open = vec![self.tape.open()];
+            self.lists.entry(queue).or_default().open = open;
+        }
+        let lists = &self.lists[&queue];
+        let at = self.rng.below(lists.open.len() as u64) as usize;
+        let list = match lists.slow {
+            Some(slow) if self.rng.percent(15) => slow,
+            _ => lists.open[at],
+        };
+        self.record_in(list, id, queue, kind);
+    }
+
+    fn record_in(&mut self, list: ListId, id: ResourceId, queue: QueueId, kind: Option<UseKind>) {
+        self.uses.entry(list).or_default().push(id);
+        let list = Some(list);
+        match kind {
+            Some(kind) => {
+                let used = Input::FirstUse {
+                    id,
+                    queue,
+                    kind,
+                    list,
+                };
+                self.tape.event(500, used);
+            }
+            None => {
+                let upload = Input::WholeUpload { id, queue, list };
+                self.tape.event(3_000, upload);
+            }
+        }
+    }
+
+    /// Submits command lists together. Some are submitted again, at once or in the next
+    /// frame.
+    fn submit(&mut self, queue: QueueId, lists: &[ListId], delay_ns: u64) {
+        self.tape.submit(queue, lists, delay_ns);
+        for &list in lists {
+            let uses = self.uses.remove(&list).unwrap_or_default();
+            if !uses.iter().all(|id| self.usable(*id)) {
+                continue;
+            }
+            if self.rng.percent(2) {
+                self.tape.submit(queue, &[list], delay_ns);
+            }
+            if self.rng.percent(4) {
+                self.again.push(Again { queue, list, uses });
+            }
+        }
+    }
+
+    /// Submits or throws away the command lists of a queue that are due.
+    fn end_lists(&mut self, queue: QueueId, delay_ns: u64) {
+        let lists = self.lists.entry(queue).or_default();
+        let mut open = std::mem::take(&mut lists.open);
+        let slow = lists.slow;
+        if let Some(slow) = slow
+            && self.rng.percent(30)
+        {
+            // Something is drawn once more, but then the list is not needed.
+            let list = self.tape.open();
+            let uses = self.uses.get(&slow).cloned().unwrap_or_default();
+            for id in uses.into_iter().rev().take(3) {
+                if self.usable(id) {
+                    self.record_in(list, id, queue, Some(UseKind::View));
+                }
+            }
+            self.throw_away(queue, list);
+        }
+        if self.rng.percent(50) {
+            open.reverse();
+        }
+        if self.rng.percent(50) {
+            for list in open {
+                self.submit(queue, &[list], delay_ns);
+            }
+        } else if !open.is_empty() {
+            self.submit(queue, &open, delay_ns);
+        }
+    }
+
+    fn throw_away(&mut self, queue: QueueId, list: ListId) {
+        self.uses.remove(&list);
+        self.tape.discard(queue, list);
+    }
+
+    /// Opens a command list that stays open, or ends it.
+    fn slow_lists(&mut self) {
+        let held = self.held.contains(&self.tape.now);
+        let copy = self.copy();
+        for queue in (0..self.settings.layout.queues).map(QueueId) {
+            let slow = self.lists.get(&queue).and_then(|lists| lists.slow);
+            if held && slow.is_none() && (queue == MAIN || queue != copy) {
+                let list = self.tape.open();
+                self.lists.entry(queue).or_default().slow = Some(list);
+            }
+            if !held && let Some(list) = slow {
+                self.lists.entry(queue).or_default().slow = None;
+                if self.rng.percent(50) {
+                    self.throw_away(queue, list);
+                } else {
+                    self.submit(queue, &[list], 4 * MS);
+                }
+            }
+        }
+    }
+
     fn frame(&mut self, small: u64, large: u64) {
+        self.tape.reset_finished();
+        for again in std::mem::take(&mut self.again) {
+            // The GPU may have been done with it, so that it was reset.
+            if self.tape.submitted.contains_key(&again.list) {
+                self.tape.submit(again.queue, &[again.list], 2 * MS);
+            }
+        }
+        self.slow_lists();
         self.release_oldest();
+        let count = self.rng.between(1, 3);
+        let open = (0..count).map(|_| self.tape.open()).collect();
+        self.lists.entry(MAIN).or_default().open = open;
         let mut copies = false;
         for id in std::mem::take(&mut self.to_view) {
             if self.usable(id) {
@@ -426,54 +617,38 @@ impl World {
         if self.rng.percent(20)
             && let Some(id) = self.any_in_use()
         {
-            let kind = UseKind::Copy;
-            self.tape.event(
-                500,
-                Input::FirstUse {
-                    id,
-                    queue: self.copy(),
-                    kind,
-                },
-            );
+            self.record(id, self.copy(), Some(UseKind::Copy));
             copies = true;
         }
         self.pins();
-        if copies && self.rng.percent(2) {
-            // The resources stay, but nothing was uploaded.
-            self.tape.discard(self.copy());
-        } else if copies {
+        let copy = self.copy();
+        if copies && copy != MAIN {
             let delay = self.rng.between(500_000, 4 * MS);
-            self.tape.submit(self.copy(), delay);
-        }
-        for part in 0..self.rng.between(1, 2) {
-            if part > 0
-                && let Some(id) = self.any_in_use()
-            {
-                self.view(id);
+            let lists = &mut self.lists.entry(copy).or_default().open;
+            if self.rng.percent(2) {
+                // The resources stay, but nothing was uploaded.
+                for list in std::mem::take(lists) {
+                    self.throw_away(copy, list);
+                }
+            } else {
+                self.end_lists(copy, delay);
             }
-            let delay = self.rng.between(2 * MS, 14 * MS);
-            self.tape.submit(MAIN, delay);
         }
-        let held = self.held.contains(&self.tape.now);
-        // The first frame after that.
-        let over = !held && self.tape.now >= self.held.end && !self.held.is_empty();
-        if over {
-            self.held = 0..0;
+        if self.rng.percent(3) {
+            let lists = &mut self.lists.entry(MAIN).or_default().open;
+            if let Some(list) = lists.pop() {
+                self.throw_away(MAIN, list);
+            }
         }
+        let delay = self.rng.between(2 * MS, 14 * MS);
+        self.end_lists(MAIN, delay);
         for queue in (2..self.settings.layout.queues).map(QueueId) {
-            if over && self.rng.percent(50) {
-                self.tape.discard(queue);
-            }
             if self.rng.percent(50)
                 && let Some(id) = self.any_in_use()
             {
-                let kind = UseKind::View;
-                self.tape.event(500, Input::FirstUse { id, queue, kind });
-                if held {
-                    continue;
-                }
+                self.record(id, queue, Some(UseKind::View));
                 let delay = self.rng.between(MS, 20 * MS);
-                self.tape.submit(queue, delay);
+                self.end_lists(queue, delay);
             }
         }
     }
@@ -505,15 +680,7 @@ impl World {
     }
 
     fn view(&mut self, id: ResourceId) {
-        let kind = UseKind::View;
-        self.tape.event(
-            500,
-            Input::FirstUse {
-                id,
-                queue: MAIN,
-                kind,
-            },
-        );
+        self.record(id, MAIN, Some(UseKind::View));
     }
 
     /// Creates a resource, gives it a range and uses it for the first time.
@@ -612,6 +779,7 @@ impl World {
                 r.covered_by = Some(id);
                 self.live_bytes -= r.bytes;
                 self.covered.push(old);
+                self.again.retain(|again| !again.uses.contains(&old));
                 self.tape.event(500, Input::Covered { id: old, by: id });
             }
         }
@@ -621,19 +789,12 @@ impl World {
     fn first_use(&mut self, id: ResourceId, kind: Kind) -> bool {
         let streamed = kind != TARGET;
         if streamed && self.rng.percent(75) {
-            self.tape.event(
-                3_000,
-                Input::WholeUpload {
-                    id,
-                    queue: self.copy(),
-                },
-            );
+            self.record(id, self.copy(), None);
             self.to_view.push(id);
             return true;
         }
         if streamed && self.rng.percent(40) {
-            self.tape
-                .event(3_000, Input::WholeUpload { id, queue: MAIN });
+            self.record(id, MAIN, None);
             return false;
         }
         let kind = match self.rng.below(10) {
@@ -641,14 +802,7 @@ impl World {
             3..6 => UseKind::Upload,
             _ => UseKind::View,
         };
-        self.tape.event(
-            500,
-            Input::FirstUse {
-                id,
-                queue: MAIN,
-                kind,
-            },
-        );
+        self.record(id, MAIN, Some(kind));
         if kind != UseKind::View {
             self.to_view.push(id);
         }
@@ -682,13 +836,7 @@ impl World {
         self.tape.event(500, Input::Uncovered { id, by });
         self.take_range(id, start, start + bytes);
         if self.rng.percent(40) {
-            self.tape.event(
-                3_000,
-                Input::WholeUpload {
-                    id,
-                    queue: self.copy(),
-                },
-            );
+            self.record(id, self.copy(), None);
             self.to_view.push(id);
             return true;
         }
@@ -754,6 +902,7 @@ impl World {
         for _ in 0..self.resources.get(&id).map_or(0, |r| r.pins) {
             self.unpin(id);
         }
+        self.again.retain(|again| !again.uses.contains(&id));
         if let Some(r) = self.resources.remove(&id) {
             if r.covered_by.is_none() {
                 self.live_bytes -= r.bytes;
@@ -766,7 +915,8 @@ impl World {
 
 /// `waiting` resources that all died but are held back by one submission on the
 /// main queue that does not finish, while the copy queue goes on with a steady
-/// trickle: every 10 ms, two resources are created and the previous two released.
+/// trickle: every 10 ms, two resources are created and the previous two released. No
+/// command lists are named.
 ///
 /// Used to measure how the work of a maintenance step depends on the number of
 /// waiting resources.
@@ -799,11 +949,19 @@ pub fn waiting_plateau(seed: u64, waiting: u64, steps: u64) -> InputTrace {
     };
     let held: Vec<ResourceId> = (0..waiting).map(|_| create(&mut tape, &mut rng)).collect();
     for &id in &held {
-        tape.event(100, Input::WholeUpload { id, queue: MAIN });
+        let queue = MAIN;
+        tape.event(
+            100,
+            Input::WholeUpload {
+                id,
+                queue,
+                list: None,
+            },
+        );
     }
     // Long enough for everything below, whatever the seed.
     let plateau = waiting * 200 + steps * STEP + 20 * MS;
-    tape.submit(MAIN, plateau);
+    tape.submit(MAIN, &[], plateau);
     // They die in random order, so that sorting them is real work.
     let mut order = held;
     for i in (1..order.len()).rev() {
@@ -826,11 +984,12 @@ pub fn waiting_plateau(seed: u64, waiting: u64, steps: u64) -> InputTrace {
                 Input::WholeUpload {
                     id,
                     queue: layout.copy_queue(),
+                    list: None,
                 },
             );
             previous.push(id);
         }
-        tape.submit(layout.copy_queue(), MS);
+        tape.submit(layout.copy_queue(), &[], MS);
     }
     for id in previous {
         tape.event(500, Input::Released { id });

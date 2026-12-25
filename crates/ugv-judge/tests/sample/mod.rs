@@ -5,7 +5,9 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 use ugv_core::{
     Access, AccessKind, BackendError, Harness, MemoryReport, Placement, PlacementId, Subject, Work,
 };
-use ugv_trace::{HeapId, Input, Outcome, PoolId, QueueId, ResourceDesc, ResourceId, UseKind};
+use ugv_trace::{
+    HeapId, Input, ListId, Outcome, PoolId, QueueId, ResourceDesc, ResourceId, UseKind,
+};
 
 /// Dead resources are kept this long in case they come back.
 const GRACE: u64 = 100_000_000;
@@ -55,6 +57,8 @@ pub struct Design {
     pub zero_when_freed: bool,
     /// How many heaps make up one of the usual size.
     pub heaps_per_usual: u64,
+    /// Reports which slot a command list uses.
+    pub names_slots: bool,
     pub bug: Bug,
 }
 
@@ -64,6 +68,7 @@ pub const PLAIN: Design = Design {
     report_first: false,
     zero_when_freed: false,
     heaps_per_usual: 1,
+    names_slots: true,
     bug: Bug::None,
 };
 
@@ -82,7 +87,7 @@ struct Place {
 struct Resource {
     desc: Option<ResourceDesc>,
     place: Option<Place>,
-    /// Uses that are recorded but not submitted.
+    /// Uses in command lists that wait for their first submission.
     pending: u32,
     pins: u32,
     covered: bool,
@@ -112,7 +117,16 @@ struct Queue {
     done: u64,
     /// How far this queue waits for the others.
     waited: Vec<u64>,
-    pending: Vec<(ResourceId, AccessKind)>,
+}
+
+/// A command list, or what a queue gets without one.
+type ListKey = (QueueId, Option<ListId>);
+
+#[derive(Default)]
+struct List {
+    uses: Vec<(ResourceId, AccessKind)>,
+    /// It can be submitted again. Until then, it does not hold its resources.
+    submitted: bool,
 }
 
 #[derive(Default)]
@@ -120,6 +134,7 @@ struct State {
     resources: BTreeMap<ResourceId, Resource>,
     heaps: BTreeMap<HeapId, Heap>,
     queues: Vec<Queue>,
+    lists: BTreeMap<ListKey, List>,
     grace: VecDeque<(u64, ResourceId, u64)>,
     waiting: Vec<BTreeSet<(u64, ResourceId, u64)>>,
     /// About to be freed.
@@ -423,21 +438,45 @@ impl Sample {
         self.put_back(s, place.heap, place.offset, block);
     }
 
-    fn record(&self, id: ResourceId, q: QueueId, kind: AccessKind) {
+    fn record(&self, id: ResourceId, key: ListKey, kind: AccessKind) {
         self.harness.points.hit("use");
         let mut s = self.lock();
+        let list = s.lists.entry(key).or_default();
+        if list.submitted {
+            *list = List::default();
+        }
         if self.ensure(&mut s, id) {
-            s.queues[q.0 as usize].pending.push((id, kind));
+            s.lists.entry(key).or_default().uses.push((id, kind));
             if let Some(resource) = s.resources.get_mut(&id) {
                 resource.pending += 1;
+                if let Some(place) = resource.place.as_ref().filter(|_| self.design.names_slots) {
+                    self.harness.outcomes.report(Outcome::SlotUsed {
+                        resource: id,
+                        queue: key.0,
+                        list: key.1,
+                        heap: place.heap,
+                        offset: place.offset,
+                    });
+                }
             }
         }
     }
 
-    fn submit(&self, q: usize) {
+    fn discard(&self, key: ListKey) {
+        let mut s = self.lock();
+        let list = s.lists.remove(&key).filter(|list| !list.submitted);
+        for (id, _) in list.unwrap_or_default().uses {
+            if let Some(resource) = s.resources.get_mut(&id) {
+                resource.pending -= 1;
+            }
+        }
+    }
+
+    fn submit(&self, key: ListKey) {
         let mut s = self.lock();
         let s = &mut *s;
-        let uses = std::mem::take(&mut s.queues[q].pending);
+        let q = key.0.0 as usize;
+        let List { uses, submitted } = s.lists.remove(&key).unwrap_or_default();
         let mut accesses = Vec::new();
         for (id, kind) in &uses {
             let Some(place) = s.resources.get(id).and_then(|r| r.place.as_ref()) else {
@@ -466,18 +505,22 @@ impl Sample {
             accesses: &accesses,
             token: 0,
         };
-        let submitted = again(|| self.harness.backend.submit(queue(q), &work));
-        if submitted.is_ok() {
+        let accepted = again(|| self.harness.backend.submit(queue(q), &work));
+        if accepted.is_ok() {
             s.queues[q].count += 1;
         }
         let count = s.queues[q].count;
         for (id, _) in &uses {
             if let Some(resource) = s.resources.get_mut(id) {
-                resource.pending -= 1;
+                resource.pending -= u32::from(!submitted);
                 if let Some(place) = &mut resource.place {
                     place.last[q] = count;
                 }
             }
+        }
+        if key.1.is_some() {
+            let submitted = true;
+            s.lists.insert(key, List { uses, submitted });
         }
     }
 
@@ -583,18 +626,26 @@ impl Subject for Sample {
                 };
                 self.lock().resources.insert(id, resource);
             }
-            Input::FirstUse { id, queue, kind } => {
+            Input::FirstUse {
+                id,
+                queue,
+                kind,
+                list,
+            } => {
                 let kind = match kind {
                     UseKind::Upload => AccessKind::WritePart,
                     UseKind::View | UseKind::Copy => AccessKind::Read,
                     UseKind::Barrier => AccessKind::Touch,
                 };
-                self.record(id, queue, kind);
+                self.record(id, (queue, list), kind);
             }
-            Input::WholeUpload { id, queue } => self.record(id, queue, AccessKind::WriteAll),
-            Input::Submitted { queue, .. } => {
+            Input::WholeUpload { id, queue, list } => {
+                self.record(id, (queue, list), AccessKind::WriteAll);
+            }
+            Input::Discarded { queue, list } => self.discard((queue, list)),
+            Input::Submitted { queue, list, .. } => {
                 let q = queue.0 as usize;
-                self.submit(q);
+                self.submit((queue, list));
                 self.harness.points.hit("submitted");
                 self.signal(&mut self.lock(), q);
                 self.harness.points.hit("signaled");

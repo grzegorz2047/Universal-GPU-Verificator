@@ -20,6 +20,8 @@ pub(crate) struct Request<'a> {
     pub live_seconds: u64,
     /// How far dead memory may be off in the replay of the live run.
     pub live_allow_bytes: Option<u64>,
+    /// Where the recording of the live run goes.
+    pub live_recording: Option<PathBuf>,
     pub rules: RuleSettings,
     pub json: Option<PathBuf>,
 }
@@ -360,10 +362,7 @@ fn check_clean(
                 workload: run.map_or(WORK, |(scenario, _)| scenario.name()),
                 faults: run.map_or(Profile::None, |(_, p)| p).name(),
                 error: error.map(|e| e.to_string()),
-                verdict: VerdictReport::new(verdict.as_ref().unwrap_or(&Verdict {
-                    rules: Vec::new(),
-                    violations: Vec::new(),
-                })),
+                verdict: VerdictReport::new(&verdict.clone().unwrap_or_default()),
             });
         }
         for (rule, status) in verdict.iter().flat_map(|v| &v.rules) {
@@ -492,6 +491,10 @@ fn check_live(
             return Ok((check(FAILED, e), direct));
         }
     };
+    if let Some(path) = &request.live_recording {
+        let saved = live.save(path);
+        saved.map_err(|e| format!("{}: {e}", path.display()))?;
+    }
     let verdict = judge_recording(&live.recording, request.target, &request.rules);
     let verdict = verdict.map_err(|e| e.to_string())?;
     let passed = verdict.rules.iter();
@@ -611,6 +614,7 @@ mod tests {
             clean_seeds: 0,
             live_seconds: 1,
             live_allow_bytes: None,
+            live_recording: None,
             rules: RuleSettings::default(),
             json: None,
         };

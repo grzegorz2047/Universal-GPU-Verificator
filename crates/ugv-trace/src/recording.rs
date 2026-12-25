@@ -64,7 +64,7 @@ fn queue_of(input: &Input) -> Option<QueueId> {
         Input::FirstUse { queue, .. }
         | Input::WholeUpload { queue, .. }
         | Input::Submitted { queue, .. }
-        | Input::Discarded { queue }
+        | Input::Discarded { queue, .. }
         | Input::FenceCompleted { queue, .. } => Some(queue),
         _ => None,
     }
@@ -204,14 +204,18 @@ impl Recording {
             _ => Some(Content::Resources),
         });
         let outcomes = self.outcomes.records().iter().map(|r| match r.what {
-            Outcome::SlotAllocated { .. } | Outcome::SlotFreed { .. } => Content::Allocations,
-            Outcome::HeapCreated { .. } | Outcome::HeapDestroyed { .. } => Content::Heaps,
-            Outcome::ResourceEnded { .. } | Outcome::ResourceRevived { .. } => Content::Lifetimes,
-            Outcome::ZeroingIssued { .. } => Content::Zeroing,
-            Outcome::StepDone { .. } => Content::Steps,
-            Outcome::Snapshot(_) => Content::Snapshots,
+            Outcome::SlotAllocated { .. } | Outcome::SlotFreed { .. } => Some(Content::Allocations),
+            Outcome::HeapCreated { .. } | Outcome::HeapDestroyed { .. } => Some(Content::Heaps),
+            Outcome::ResourceEnded { .. } | Outcome::ResourceRevived { .. } => {
+                Some(Content::Lifetimes)
+            }
+            Outcome::ZeroingIssued { .. } => Some(Content::Zeroing),
+            Outcome::StepDone { .. } => Some(Content::Steps),
+            Outcome::Snapshot(_) => Some(Content::Snapshots),
+            // Only makes the uses more exact.
+            Outcome::SlotUsed { .. } => None,
         });
-        inputs.flatten().chain(outcomes).collect()
+        inputs.chain(outcomes).flatten().collect()
     }
 
     /// What a reader of a report should know about the recording.

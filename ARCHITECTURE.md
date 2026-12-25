@@ -40,6 +40,7 @@ Four decisions hold it together:
 | dedicated | committed resource | dedicated allocation | resource made by the device |
 | page-mapped | reserved (tiled) resource | sparse resource | sparse texture |
 | queue | `ID3D12CommandQueue` | `VkQueue` | `MTLCommandQueue` |
+| command list | `ID3D12GraphicsCommandList` | `VkCommandBuffer` | `MTLCommandBuffer` |
 | submission | `ExecuteCommandLists` | `vkQueueSubmit2` | `commit` |
 | fence with values | `ID3D12Fence` | timeline semaphore | `MTLSharedEvent` |
 | signal | queue `Signal` | signal operation of a submit | `encodeSignalEvent:value:` |
@@ -129,8 +130,8 @@ memory through its trait `MemoryDevice`; implementing that with `create_heap` an
 ### 3. Report what the code decides
 
 Call `OutcomeSink::report` where a decision takes effect: slot allocated and freed, heap
-created and destroyed, resource ended and revived, zeroing issued, step done. The judge
-compares these reports with what the GPU saw. Kinds of report that never come are not
+created and destroyed, resource ended and revived, slot used by a command list, zeroing
+issued, step done. The judge compares these reports with what the GPU saw. Kinds of report that never come are not
 compared, and rules that need them are skipped, so you can start with none.
 
 ### 4. Write the adapter
@@ -140,6 +141,29 @@ into a call of your code, `maintain` runs your regular work, `memory` returns yo
 figures, `finish` shuts down. In the example this is a `match` with one short arm per
 event ([`adapter.rs`](examples/attach-gpu-alloc/src/adapter.rs)). Ignore the events that
 mean nothing to your code.
+
+Three things are easily overlooked:
+
+* **Your side orders the queues.** The harness never makes one queue wait for another, and
+  a recording does not contain such waits. The fake GPU sees only the `queue_wait` calls
+  that arrive at it: a read has to wait for the last write on other queues, zeros included,
+  and a write for reads and writes. If your code does this itself, there is nothing to do.
+  If it leaves the order to its caller, for example a render graph, the adapter has to play
+  that part. The simplest way is to let each submission wait for everything that the other
+  queues have, as `submit` in [`cache.rs`](examples/attach-gpu-alloc/src/cache.rs) does.
+  Otherwise rules 1 and 2 blame your allocator for what its caller has forgotten.
+* **Several command lists are open for a queue at the same time.** `FirstUse`,
+  `WholeUpload`, `Submitted` and `Discarded` say which one is meant (`list`, or `None` in
+  recordings of programs that have only one). Keep the uses of each list apart, and submit
+  only those of the list that is named. A list can be submitted again: the same uses, in
+  the same slots. The generated workloads do all of this.
+* **`Discarded` means that a list was reset.** If it was not submitted, the GPU never sees
+  its work. So let go of every slot that your code keeps for this list, but not of those
+  that other lists use as well, and do not take an upload in it for done. A resource whose
+  only upload was thrown away still has old contents. If the list was submitted before, its
+  work goes on: wait for its fence as usual, and forget only that it can be submitted
+  again. Code that never holds anything for recorded work can ignore this event, but then
+  memory can be reused before a list that uses it is submitted, and rule 1 will say so.
 
 ### 5. Get the commands
 
@@ -213,6 +237,7 @@ status codes.
 | `InputLog::record` | function that takes the same record as `Subject::input` |
 | `Input`, `Outcome` | the 64-byte record of the [binary format](docs/FORMAT.md#the-binary-form), so there is one definition for files and calls |
 | `Settings` | its JSON text |
+| `Option<ListId>` | `uint64_t`, 0 for none |
 | `SyncPoints::hit` | function with a `const char *` |
 
 For example:

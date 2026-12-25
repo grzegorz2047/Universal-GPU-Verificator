@@ -12,20 +12,23 @@ mistake matters. `calibrate` asks for 80 % of 50 seeds.
 | Mistake | What goes wrong | Workload | Faults | Expected rule | 50 seeds | 200 seeds |
 |---|---|---|---|---|---|---|
 | `lost-revived-candidate` | a resource that came back is never reclaimed | `streaming` | none | 3 | 50 | 200 |
-| `early-return-after-signal-failure` | a failed signal leaves old fence values behind | `streaming` | failed signal | 1 | 40 | 174 |
-| `fence-published-before-signal` | others see a fence value before it is signalled | `streaming` | thread switch | 1 | 49 | 193 |
+| `early-return-after-signal-failure` | a failed signal leaves old fence values behind | `streaming` | failed signal | 1 | 45 | 183 |
+| `fence-published-before-signal` | others see a fence value before it is signalled | `streaming` | thread switch | 1 | 50 | 199 |
 | `rebuild-and-sort-every-step` | maintenance looks at everything that waits | `waiting` | none | 5 | 50 | 200 |
 | `reuse-without-zeroing` | reused memory is not cleared | `streaming` | none | 2 | 50 | 200 |
 | `leak-after-failed-placement` ¹ | a heap stays behind | `streaming` | flaky calls | 4 | 50 | 200 |
 | `upload-trusted-too-early` ¹ | memory counts as overwritten before the submission | `streaming` | flaky calls | 2 | 50 | 199 |
 | `last-queue-only` ¹ | a slot remembers only the last queue | `shared-queues` | late fence | 1 | 50 | 200 |
 | `clear-not-announced` | other queues do not wait for the zeros | `shared-queues` | none | 2 | 50 | 200 |
-| `revived-while-being-freed` | a decision to free is not checked again | `shared-queues` | thread switch | 1 | 50 | 200 |
+| `revived-while-being-freed` | a decision to free is not checked again | `shared-queues` | thread switch | 1 | 50 | 198 |
 | `pins-ignored` | views from outside do not count | `shared-queues` | none | 1 | 50 | 200 |
 | `one-unpin-ends-all` | taking back one of two pins takes back both | `shared-queues` | none | 1 | 50 | 200 |
-| `write-ignores-reads` | a write waits for the last write, not for reads | `shared-queues` | none | 1 | 50 | 199 |
-| `waits-in-order` | one list in order of death, stops at the first that waits | `shared-queues` | none | 3 | 49 | 199 |
-| `discarded-upload-trusted` | an upload counts although it was thrown away | `streaming` | none | 2 | 47 | 185 |
+| `write-ignores-reads` | a write waits for the last write, not for reads | `shared-queues` | none | 1 | 50 | 200 |
+| `waits-in-order` | one list in order of death, stops at the first that waits | `shared-queues` | none | 3 | 50 | 200 |
+| `discarded-upload-trusted` | an upload counts although it was thrown away | `streaming` | none | 2 | 49 | 190 |
+| `discard-drops-other-holds` | throwing one command list away drops the hold of others | `shared-queues` | none | 1 | 50 | 200 |
+| `write-ignores-writes` | a write waits for reads, not for a write | `shared-queues` | none | 1 | 50 | 200 |
+| `resubmission-forgotten` | a list that is submitted again is not waited for | `shared-queues` | none | 1 | 50 | 199 |
 
 ¹ Added after the first version of the judge by an author who did not know it.
 
@@ -33,8 +36,7 @@ The mistakes about fences, `last-queue-only` and `revived-while-being-freed` run
 grace period of 1 ms. With the usual 500 ms, little work runs long enough for them to do
 harm.
 
-`early-return-after-signal-failure` is at the limit with the first 50 seeds, and at 87 %
-with 200. In the other 26 seeds, no rule is broken.
+`early-return-after-signal-failure` is the rarest, with 183 of 200.
 
 **The judge has been changed since.** The numbers of the first version, 50, 41, 50, 50
 and 50 for the first five mistakes, came from a judge that had been finished before
@@ -58,7 +60,9 @@ them is late.
 What the workloads contain because a mistake was missed without it:
 
 * `shared-queues`: a second pin on half of the pinned resources; overwrites of resources
-  that other queues read; and one job of 4.5 to 6 s on one queue while the others go on.
+  that other queues read; one job of 4.5 to 6 s on one queue while the others go on; and
+  command lists that stay open for some frames next to others, of which some are thrown
+  away. Without these, the last three mistakes in the table were named rarely or never.
 * `streaming` with three queues: work that is recorded and submitted 2.5 to 3.5 s later.
   Half of it is thrown away instead, and some is still open at the end.
 * `streaming`: 2 % of the batches of uploads are thrown away, and the resources used
@@ -79,12 +83,31 @@ same submission, which looks like a move.
   rule 5. Four configurations take turns: two strategies, each with a grace period of
   500 ms and of 1 ms. Without a grace period, slots are reused as soon as possible, and
   that is where most mistakes in waiting show.
-* None in 9,800 replays with 700 seeds, and none in 1,400 of each example. These were run
-  once.
-* None in 252 recordings of each example. They were made from replays and then judged as
-  recordings.
-* None in 24,000 random recordings that were compared with a second, independent
-  implementation of rule 1. No mistake was missed there either.
+* None in 9,800 replays with 700 seeds and 700 runs for rule 5, and none in 1,400 replays
+  of each example. These were run once.
+
+### Recordings
+
+A recording is judged without running any code, so what it says about command lists and
+slots matters. The author of the judge wrote random programs that know themselves what they
+did wrong. They have up to three open lists for a queue, submit lists again, throw some
+away, move resources, and get memory late or not at all. A test runs 2,000 of them, and
+200,000 correct and 200,000 careless ones were run once for each row:
+
+| Recorded | Correct programs blamed | Wrong programs | Named with certainty | The rest |
+|---|---|---|---|---|
+| `list` and `slot-used` | 0 | 92,539 | 92,539 | |
+| `list` | 0 | 92,458 | 53,221 | open cases |
+| neither | 0 | 61,123 | 24,825 | open cases |
+
+A second generator, by the author of the reference implementation, agrees: with both
+fields, none of 1,200 correct programs was blamed and none of 537 mistakes missed; with
+less, nobody was blamed, and every mistake that was not named was counted as open.
+
+* None in 252 recordings of the reference implementation and of each example. They were
+  made from replays, faults included, and then judged as recordings. This found an error in
+  the judge that no other test had shown: rule 3 blamed memory that a busy queue was still
+  clearing.
 
 The workload with held back work found real errors in the judge: 90 false alarms in 840
 runs, all by rule 3, before it knew about recorded work, and one more in the cache of
@@ -100,13 +123,21 @@ Resources that share memory on purpose are not supported. Rule 4 calls that a mi
 The generated workloads do not pin a resource in the very moment in which it is being
 freed. Tests of the judge with written scripts do.
 
-Four more mistakes were put into a copy of the reference allocator. Two were never named
-in 672 runs each: a pin does not bring a dead resource back, and neither does uncovering
-it. The resource then loses its slot although it is needed, which to the judge looks
-like a move. The other two are named by rule 1. A slot that remembers only two of three
-queues: in all 112 runs of `shared-queues` with three queues and a grace period of 1 ms,
-and in 100 of 112 with the usual one. Thrown away work that takes the work of all other
-queues with it: in half of the runs of `streaming` with three queues.
+More mistakes were put into a private copy of the reference allocator, some of them by a
+reviewer. With correct code, 280 runs of this copy gave no alarm.
+
+| Mistake | Named in |
+|---|---|
+| a slot remembers only two of three queues | 57 of 280 |
+| maintenance does not look whether it is still the same death | 7 of 280 |
+| other queues wait for the fence value before the one that covers the zeros | 175 of 280 |
+| recorded work is protected by the grace period only | 165 of 280 |
+| the hold of a list that is thrown away is never dropped | 280 of 280 |
+| a resource whose last pin goes after its release is never queued | 140 of 280 |
+
+Two were never named in 672 runs each: a pin does not bring a dead resource back, and
+neither does uncovering it. The resource then loses its slot although it is needed, which
+to the judge looks like a move.
 
 The top of [`ugv-judge/src/lib.rs`](../crates/ugv-judge/src/lib.rs) lists what the judge
 does not see within its rules.
@@ -123,27 +154,81 @@ compared at every snapshot (every 2 s), and all decisions with their order.
 | Dead memory | 1 MiB (`--live-allow-mib`) | 1 MiB |
 
 If a figure never gets larger than its limit, the report says that the check means
-nothing for it. That is so for the dead memory of the cache in `attach-gpu-alloc`, which
-is never more than 0.4 MiB at a snapshot.
+nothing for it.
 
-64 runs, up to eight at a time, half of them with only two cores and three other busy
-programs:
+44 runs on Linux, eleven at a time:
 
 | Code | Runs | All decisions the same | Largest difference, heap | Dead memory | Most dead memory |
 |---|---|---|---|---|---|
-| region allocator, records under its lock | 16 | **16** | none | none | 1,051 MiB |
-| the same, recorded outside the lock | 8 | 1 | none | none | 1,051 MiB |
-| reference implementation | 24 | 2 | none | none | 176 MiB |
-| cache in `attach-gpu-alloc` | 16 | 0 | none | none | 0.4 MiB |
+| region allocator, records under its lock | 16 | **16** | none | none | 1,086 MiB |
+| the same, recorded outside the lock | 8 | 0 | none | none | 1,086 MiB |
+| reference implementation | 12 | 0 | none | none | 258 MiB |
+| cache in `attach-gpu-alloc` | 8 | 0 | none | none | 201 MiB |
 
+An earlier version of this table said 16 of 16 as well, and then the test failed on Windows.
+A run on an idle computer hits the bad moments rarely. So threads are now held up on
+purpose, for up to 7 ms at 15 % of the moments of one kind. All runs of the region allocator
+after the fix, 3 s each, with no more than 24 at once:
+
+| System | Threads held up | Runs | All decisions the same |
+|---|---|---|---|
+| Linux | between the recorded input and the call to the GPU | 96 | 96 |
+| Linux | before a submission | 96 | 96 |
+| Linux | between the submission and the signal | 96 | 96 |
+| Linux | after the record of a maintenance step | 48 | 48 |
+| Linux | after a step, before the fences move again | 48 | 48 |
+| Linux | after a refused heap | 96 | 96 |
+| Linux | around other calls to the GPU | 192 | 192 |
+| Linux | nowhere | 48 | 48 |
+| Windows in CI | six kinds of moments | 288 | 288 |
+| Windows in CI | nowhere | 48 | 48 |
+| Linux in CI | six kinds of moments | 288 | 288 |
+| Linux in CI | nowhere | 48 | 48 |
+
+The memory at the snapshots was the same in all of them, too. The runs in CI are the tests of
+the example, repeated 48 times on each system, eight of them at the same time. A normal run of
+CI does them once.
 **Why the decisions.** Memory alone does not show that the order is lost: the second row
 would pass. If two threads come within microseconds, a recorder outside of the lock does
-not know which of them got the lock first. The region allocator depends on that order. A
-test makes the same comparison, and fails if the allocator records before it takes its
-lock, or if two inputs are swapped.
+not know which of them got the lock first. The region allocator depends on that order. One
+test makes the same comparison and fails if two inputs are swapped, but it does not always
+notice that the allocator records outside of its lock. Another test does: it holds one
+thread just before or just after its record is written, and lets a second one overtake it
+if it can.
 
-**Why 1 MiB.** An input that arrives between the end of a maintenance step and the
-snapshot can count in one run and not in the other. Before the generated frames were
+**The failure on Windows.** One run of the region allocator took another way than its replay
+after 624 of 4,808 decisions. No record was missing. The gap was in the replay: it made
+periods out of the recorded refusals of memory, 1 ms longer on both sides, because a record
+marks only a moment. In the live run, a thread was a little late, and its request was granted
+less than 1 ms after a refused one. The replay refused it. With a pause of up to 1 ms after
+each refusal, 8 of 24 runs of the old version differed, on Linux too. For code that records
+its inputs, the replay now answers each request as it was answered while the same input was
+handled. Other code asks at other times, so for it the periods are still used.
+
+The work after that found two more gaps. Command lists that go to a queue together had only
+one common completion in the recording, although the first can be finished long before the
+last if a thread is held up in between. Now each has its own. And if a thread recorded an
+input between the answer of the code about its memory and the record of the snapshot, the
+snapshot stood behind that input. With threads held up there, dead memory at a snapshot
+differed now and then, by up to 0.94 MiB. The live run now asks again. Each of these has a test that holds up a thread there and fails without the fix.
+
+**What cannot be compared exactly**, also for code that records its inputs:
+
+* Code that clears memory with a copy of its own and gives the memory back before other work
+  reached that queue. No record says when such a copy is finished, so the replay can see the
+  fence earlier or later. A hand-made case with a pause of 7 ms made the same decisions in 9
+  of 15 runs. The generated workload has never contained this.
+* Code that looks at fences outside of its maintenance steps. It can see a fence that finished
+  after the recorded time of the input. This follows from the design and was not measured; no
+  attached code does it and records its inputs.
+* Code that asks how much memory is free. The answers are not recorded. No attached code does
+  this either.
+
+All three count as different; nothing is left out of the comparison for them.
+
+**Why 1 MiB.** This is for code that does not record its inputs itself. An input that arrives
+between the end of a maintenance step and the snapshot can count in one run and not in the
+other. Before the generated frames were
 moved away from the snapshots by 6 ms, 48 runs differed by up to 0.44 MiB for that
 reason. An earlier version allowed one heap (64 MiB) or 3 %, which would have passed
 every run from before the recording moved under the lock.
