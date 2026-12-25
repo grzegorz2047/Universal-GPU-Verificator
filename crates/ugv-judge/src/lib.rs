@@ -36,9 +36,9 @@
 //!   then. Work without a later fence is never held against the code. While a
 //!   resource is pinned it may stay, whatever the code has reported, and the time
 //!   starts again when the last pin is gone. The same goes for a resource with a
-//!   recorded use that is neither submitted nor thrown away. This rule trusts every pin, also those
-//!   that rule 1 does not: a pin after the release, or one in a recording that does
-//!   not contain `resources`.
+//!   recorded use that is neither submitted nor thrown away. This rule trusts every
+//!   pin, also those that rule 1 does not: a pin after the release, or one in a
+//!   recording that does not contain `resources`.
 //! * **Rule 4** compares reports with operations when no call is open. Within a
 //!   call, a report may come before or after its operation, but the reports among
 //!   themselves have to be in order: a slot is freed before it is given out again.
@@ -66,8 +66,13 @@
 //! * If the submission uses the resource in another place, the code has moved it and
 //!   changed the recorded work. That is fine.
 //! * Code may leave a use out of its submission, as long as it keeps the memory until
-//!   then. A use during which any call failed does not count at all, and neither does
-//!   one after which the resource has no memory.
+//!   then.
+//! * If any call failed during a use, or nothing is placed for the resource after it,
+//!   nobody knows whether the code has recorded the use. The same goes for all uses of
+//!   a queue if nothing reached the queue during the call for `Submitted`, as the code
+//!   may try again later. Such a use is not held against the code: the memory may be
+//!   freed, and rule 3 does not ask for it until the use is in a submission, or until
+//!   the next `Submitted` that reaches the queue or `Discarded`.
 //!
 //! In a recording, a slot may be freed early. The mistake is to give the memory to
 //! another resource, whether before the submission or after it but before the fence.
@@ -156,8 +161,10 @@
 //!   and loses the one that matters.
 //! * A pinned resource without any reported slot, and one whose memory only the CPU
 //!   has used.
-//! * Work that the code submits later than in the call for `Submitted`: recorded uses
-//!   end with this call.
+//! * Memory that is freed too early for work that the code submits later than in the
+//!   call for `Submitted`.
+//! * A leak of a resource with a use that the code may have recorded but did not, as
+//!   long as nothing more is submitted or discarded on that queue.
 //! * A resource that is destroyed while recorded work uses it and gets new memory for
 //!   a second use before the same submission. It looks like a move.
 //! * A revival after the slot is gone, as long as the code does not use the old
