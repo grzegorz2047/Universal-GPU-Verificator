@@ -26,9 +26,9 @@ A rule that had nothing to check is `SKIPPED`, with the reason. That is not a pa
 cargo run --release -p ugv-cli -- calibrate
 ```
 
-This takes about a minute and a half on 4 cores. It checks that `ugv` finds the mistakes built into the
-reference allocator, stays silent about the correct one, and gives the same results as
-a run in real time.
+This takes about a minute on 4 cores. It checks that `ugv` finds the mistakes built into
+the reference allocator, stays silent about the correct one, and gives the same results
+as a run in real time.
 
 ```bash
 cargo run --release -p ugv-cli -- replay --bug reuse-without-zeroing

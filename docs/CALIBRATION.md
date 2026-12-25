@@ -12,12 +12,12 @@ mistake matters. `calibrate` asks for 80 % of 50 seeds.
 | Mistake | What goes wrong | Workload | Faults | Expected rule | 50 seeds | 200 seeds |
 |---|---|---|---|---|---|---|
 | `lost-revived-candidate` | a resource that came back is never reclaimed | `streaming` | none | 3 | 50 | 200 |
-| `early-return-after-signal-failure` | a failed signal leaves old fence values behind | `streaming` | failed signal | 1 | 43 | 177 |
-| `fence-published-before-signal` | others see a fence value before it is signalled | `streaming` | thread switch | 1 | 50 | 199 |
+| `early-return-after-signal-failure` | a failed signal leaves old fence values behind | `streaming` | failed signal | 1 | 40 | 174 |
+| `fence-published-before-signal` | others see a fence value before it is signalled | `streaming` | thread switch | 1 | 49 | 193 |
 | `rebuild-and-sort-every-step` | maintenance looks at everything that waits | `waiting` | none | 5 | 50 | 200 |
 | `reuse-without-zeroing` | reused memory is not cleared | `streaming` | none | 2 | 50 | 200 |
 | `leak-after-failed-placement` ¹ | a heap stays behind | `streaming` | flaky calls | 4 | 50 | 200 |
-| `upload-trusted-too-early` ¹ | memory counts as overwritten before the submission | `streaming` | flaky calls | 2 | 44 | 181 |
+| `upload-trusted-too-early` ¹ | memory counts as overwritten before the submission | `streaming` | flaky calls | 2 | 50 | 199 |
 | `last-queue-only` ¹ | a slot remembers only the last queue | `shared-queues` | late fence | 1 | 50 | 200 |
 | `clear-not-announced` | other queues do not wait for the zeros | `shared-queues` | none | 2 | 50 | 200 |
 | `revived-while-being-freed` | a decision to free is not checked again | `shared-queues` | thread switch | 1 | 50 | 200 |
@@ -25,7 +25,7 @@ mistake matters. `calibrate` asks for 80 % of 50 seeds.
 | `one-unpin-ends-all` | taking back one of two pins takes back both | `shared-queues` | none | 1 | 50 | 200 |
 | `write-ignores-reads` | a write waits for the last write, not for reads | `shared-queues` | none | 1 | 50 | 199 |
 | `waits-in-order` | one list in order of death, stops at the first that waits | `shared-queues` | none | 3 | 49 | 199 |
-| `discarded-upload-trusted` | an upload counts although it was thrown away | `streaming` | none | 2 | D50 | 185 |
+| `discarded-upload-trusted` | an upload counts although it was thrown away | `streaming` | none | 2 | 47 | 185 |
 
 ¹ Added after the first version of the judge by an author who did not know it.
 
@@ -33,9 +33,12 @@ The mistakes about fences, `last-queue-only` and `revived-while-being-freed` run
 grace period of 1 ms. With the usual 500 ms, little work runs long enough for them to do
 harm.
 
+`early-return-after-signal-failure` is at the limit with the first 50 seeds, and at 87 %
+with 200. In the other 26 seeds, no rule is broken.
+
 **The judge has been changed since.** The numbers of the first version, 50, 41, 50, 50
 and 50 for the first five mistakes, came from a judge that had been finished before
-anybody saw a result. Two reviews then found errors in it. Pinned resources, recorded
+anybody saw a result. Later reviews found errors in it. Pinned resources, recorded
 work that is not submitted yet, and writes that overtake reads were added to rules 1 and
 3 because of them. The author of the judge was told which case is judged wrongly, but
 does not write the mistakes and has not read the reference implementation.
@@ -72,7 +75,16 @@ same submission, which looks like a move.
 
 ## False alarms
 
-FALSE_ALARMS
+* ✓ None in 2,800 replays (200 seeds, 2 workloads, 7 kinds of faults) and 200 runs for
+  rule 5. Four configurations take turns: two strategies, each with a grace period of
+  500 ms and of 1 ms. Without a grace period, slots are reused as soon as possible, and
+  that is where most mistakes in waiting show.
+* None in 9,800 replays with 700 seeds, and none in 1,400 of each example. These were run
+  once.
+* None in 252 recordings of each example. They were made from replays and then judged as
+  recordings.
+* None in 24,000 random recordings that were compared with a second, independent
+  implementation of rule 1. No mistake was missed there either.
 
 The workload with held back work found real errors in the judge: 90 false alarms in 840
 runs, all by rule 3, before it knew about recorded work, and one more in the cache of
@@ -87,6 +99,14 @@ Resources that share memory on purpose are not supported. Rule 4 calls that a mi
 
 The generated workloads do not pin a resource in the very moment in which it is being
 freed. Tests of the judge with written scripts do.
+
+Four more mistakes were put into a copy of the reference allocator. Two were never named
+in 672 runs each: a pin does not bring a dead resource back, and neither does uncovering
+it. The resource then loses its slot although it is needed, which to the judge looks
+like a move. The other two are named by rule 1. A slot that remembers only two of three
+queues: in all 112 runs of `shared-queues` with three queues and a grace period of 1 ms,
+and in 100 of 112 with the usual one. Thrown away work that takes the work of all other
+queues with it: in half of the runs of `streaming` with three queues.
 
 The top of [`ugv-judge/src/lib.rs`](../crates/ugv-judge/src/lib.rs) lists what the judge
 does not see within its rules.

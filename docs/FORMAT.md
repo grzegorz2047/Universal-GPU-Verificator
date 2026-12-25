@@ -173,7 +173,7 @@ its resource is not wanted any more but the memory cannot be reused yet.
 | 7 | `pinned` | `id` | Something outside the code under test refers to it, for example a view. Its memory has to stay, even if it is covered or released. Pins count. |
 | 8 | `unpinned` | `id` | One pin is over. |
 | 9 | `released` | `id` | The application gave it up for good. |
-| 10 | `submitted` | `queue`, `submission` | Everything recorded for the queue so far was submitted. |
+| 10 | `submitted` | `queue`, `submission` | Everything recorded for the queue so far was submitted. If the submission failed, record `discarded` instead. Otherwise the judge waits for a fence that never comes. |
 | 11 | `fence-completed` | `queue`, `submission`, `delay_ns` | The GPU finished it, this long after the submission. |
 | 12 | `out-of-memory` | `pool` (0), `requested_bytes` | The system refused to provide memory. Record every refusal: in a replay, those less than 40 ms apart make one period in which requests of this size or more fail. |
 | 13 | `maintenance` | | The code under test gets time for its regular work now, for example once per frame. Fences recorded right after it, up to 1 ms later, finished while that work ran. Without any of these, a replay does it every 10 ms. |
