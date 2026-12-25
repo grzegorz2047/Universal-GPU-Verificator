@@ -17,8 +17,6 @@ pub const NAME: &str = "regions.recycle-empty";
 struct Region {
     living: BTreeSet<ResourceId>,
     slots: usize,
-    /// For each queue, the last work here.
-    last: QueuePoints,
     /// When the region could have been recycled, if it can be.
     idle_since: Option<Nanos>,
     blamed: bool,
@@ -27,6 +25,8 @@ struct Region {
 #[derive(Default)]
 struct State {
     regions: BTreeMap<HeapId, Region>,
+    /// For each region, the last work of each queue in it, also when it is cleared.
+    work: BTreeMap<HeapId, QueuePoints>,
     homes: BTreeMap<ResourceId, HeapId>,
     placements: BTreeMap<PlacementId, HeapId>,
     /// Uses that are recorded but not submitted, with the regions they can be in.
@@ -55,6 +55,12 @@ impl RecycleEmpty {
     fn lock(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
+}
+
+fn raise(points: &mut QueuePoints, queue: QueueId, point: u64) {
+    let queue = queue.0 as usize;
+    points.resize(points.len().max(queue + 1), 0);
+    points[queue] = point;
 }
 
 impl State {
@@ -87,20 +93,20 @@ impl State {
                 accesses,
                 ..
             } => {
-                let queue = queue.0 as usize;
                 for access in accesses {
-                    let heap = self.placements.get(&access.placement);
-                    if let Some(region) = heap.and_then(|h| self.regions.get_mut(h)) {
-                        region.last.resize(region.last.len().max(queue + 1), 0);
-                        region.last[queue] = *point;
+                    if let Some(heap) = self.placements.get(&access.placement) {
+                        raise(self.work.entry(*heap).or_default(), *queue, *point);
                     }
                 }
             }
+            BackendOp::ZerosCopied {
+                queue, point, heap, ..
+            } => raise(self.work.entry(*heap).or_default(), *queue, *point),
+            BackendOp::HeapDestroyed { heap, .. } => {
+                self.work.remove(heap);
+            }
             BackendOp::FenceReached { queue, point, .. } => {
-                let queue = queue.0 as usize;
-                let known = self.finished.len();
-                self.finished.resize(known.max(queue + 1), 0);
-                self.finished[queue] = *point;
+                raise(&mut self.finished, *queue, *point);
             }
             _ => {}
         }
@@ -154,12 +160,13 @@ impl State {
         let recorded = self.recorded.values().flat_map(BTreeMap::values);
         let recorded: BTreeSet<HeapId> = recorded.flatten().copied().collect();
         for (heap, region) in &mut self.regions {
+            let work = self.work.get(heap).map_or(&[][..], |work| work);
             let finished = |(queue, point): (usize, &u64)| {
                 *point <= self.finished.get(queue).copied().unwrap_or(0)
             };
             let idle = region.living.is_empty()
                 && !recorded.contains(heap)
-                && region.last.iter().enumerate().all(finished);
+                && work.iter().enumerate().all(finished);
             if !idle {
                 region.idle_since = None;
                 continue;

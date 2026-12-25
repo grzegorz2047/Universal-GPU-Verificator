@@ -3,102 +3,87 @@
 Measured with the reference implementation on Linux with 4 cores.
 `ugv calibrate` repeats the parts marked with ✓ and prints current numbers.
 
-## Mistakes that were planned from the start ✓
+## The mistakes ✓
 
-The rule that has to be named was fixed for each before the judge was finished. The
-seeds take turns with three memory layouts and the configurations in which the mistake
-matters.
+Each mistake is built into the reference allocator and has a rule that has to name it.
+The seeds take turns with three memory layouts and the configurations in which the
+mistake matters. `calibrate` asks for 80 % of 50 seeds.
 
-| Mistake | Faults | Expected rule | Named in |
-|---|---|---|---|
-| `lost-revived-candidate` | none | 3 reclaim-in-time | 50 of 50 seeds |
-| `early-return-after-signal-failure` | failed signal | 1 reuse-after-fence | 41 of 50 |
-| `fence-published-before-signal` | thread switch | 1 reuse-after-fence | 50 of 50 |
-| `rebuild-and-sort-every-step` | none | 5 bounded-work | 50 of 50 |
-| `reuse-without-zeroing` | none | 2 clean-before-read | 50 of 50 |
+| Mistake | What goes wrong | Workload | Faults | Expected rule | 50 seeds | 200 seeds |
+|---|---|---|---|---|---|---|
+| `lost-revived-candidate` | a resource that came back is never reclaimed | `streaming` | none | 3 | 50 | 200 |
+| `early-return-after-signal-failure` | a failed signal leaves old fence values behind | `streaming` | failed signal | 1 | 43 | 177 |
+| `fence-published-before-signal` | others see a fence value before it is signalled | `streaming` | thread switch | 1 | 50 | 199 |
+| `rebuild-and-sort-every-step` | maintenance looks at everything that waits | `waiting` | none | 5 | 50 | 200 |
+| `reuse-without-zeroing` | reused memory is not cleared | `streaming` | none | 2 | 50 | 200 |
+| `leak-after-failed-placement` ¹ | a heap stays behind | `streaming` | flaky calls | 4 | 50 | 200 |
+| `upload-trusted-too-early` ¹ | memory counts as overwritten before the submission | `streaming` | flaky calls | 2 | 44 | 181 |
+| `last-queue-only` ¹ | a slot remembers only the last queue | `shared-queues` | late fence | 1 | 50 | 200 |
+| `clear-not-announced` | other queues do not wait for the zeros | `shared-queues` | none | 2 | 50 | 200 |
+| `revived-while-being-freed` | a decision to free is not checked again | `shared-queues` | thread switch | 1 | 50 | 200 |
+| `pins-ignored` | views from outside do not count | `shared-queues` | none | 1 | 50 | 200 |
+| `one-unpin-ends-all` | taking back one of two pins takes back both | `shared-queues` | none | 1 | 50 | 200 |
+| `write-ignores-reads` | a write waits for the last write, not for reads | `shared-queues` | none | 1 | 50 | 199 |
+| `waits-in-order` | one list in order of death, stops at the first that waits | `shared-queues` | none | 3 | 49 | 199 |
 
-The two fence mistakes run with a grace period of 1 ms. With the usual 500 ms, no work
-of the generator runs long enough for them to do harm under rule 1, and what remains is
-mostly found by rule 2.
+¹ Added after the first version of the judge by an author who did not know it.
 
-## Mistakes the judge was not written for ✓
+The mistakes about fences, `last-queue-only` and `revived-while-being-freed` run with a
+grace period of 1 ms. With the usual 500 ms, little work runs long enough for them to do
+harm.
 
-After the judge was finished, three more were added by an author who did not know it
-and had fixed the expected rule before anybody saw a result. The judge was not changed
-afterwards.
+**The judge has been changed since.** The numbers of the first version, 50, 41, 50, 50
+and 50 for the first five mistakes, came from a judge that had been finished before
+anybody saw a result. Two reviews then found errors in it. Pinned resources, recorded
+work that is not submitted yet, and writes that overtake reads were added to rules 1 and
+3 because of them. The author of the judge was told which case is judged wrongly, but
+does not write the mistakes and has not read the reference implementation.
 
-| Mistake | Faults | Expected rule | Named in |
-|---|---|---|---|
-| `leak-after-failed-placement` | flaky calls | 4 books-balance | 50 of 50 seeds |
-| `upload-trusted-too-early` | flaky calls | 2 clean-before-read | 47 of 50 |
+## The workloads ✓
 
-A third, `last-queue-only`, was named in only 6 of 50 seeds at first; see the next
-section.
+| Workload | Layouts (memory unit, queues, pools) |
+|---|---|
+| `streaming` | 4 KiB, 2, 2 · 64 KiB, 3, 2 · 2 MiB, 1, 1 |
+| `shared-queues` | 4 KiB, 2, 2 · 64 KiB, 3, 2 · 2 MiB, 3, 2 |
 
-The author's own observer was compared with the judge for 200 seeds of each. No seed was
-found in which a lifetime mistake did harm without being named.
+`streaming` rarely uses one resource on two queues at the same time. It named
+`last-queue-only` in 6 of 50 seeds and `clear-not-announced` in 4 of 50, which is why
+`shared-queues` exists: there, two or three queues use the same resources and one of
+them is late.
 
-## Mistakes that need a workload of their own ✓
+What the workloads contain because a mistake was missed without it:
 
-The workload `streaming` rarely uses one resource on two queues at the same time, so it
-seldom provokes two mistakes. `last-queue-only`, for example, did harm in 25 of 200 seeds,
-and the judge named the rule in exactly these 25.
-In the workload `shared-queues`, two or three queues use the same resources and one of
-them is late. The judge was not changed for it.
+* `shared-queues`: a second pin on half of the pinned resources; overwrites of resources
+  that other queues read; and one job of 4.5 to 6 s on one queue while the others go on.
+* `streaming` with three queues: work that is recorded and submitted 2.5 to 3.5 s later.
+  Half of it is thrown away instead, and some is still open at the end.
 
-| Mistake | Faults | Expected rule | `streaming` | `shared-queues` |
-|---|---|---|---|---|
-| `last-queue-only` | late fence | 1 reuse-after-fence | 6 of 50 | **50 of 50** |
-| `clear-not-announced` | none | 2 clean-before-read | 4 of 50 | **50 of 50** |
-
-`last-queue-only`: the slot remembers only the queue that used it last.
-`clear-not-announced`: memory is cleared on one queue, and the others are not told to
-wait for it.
-
-Two more also use `shared-queues`:
-
-| Mistake | Faults | Expected rule | Named in |
-|---|---|---|---|
-| `revived-while-being-freed` | thread switch | 1 reuse-after-fence | 50 of 50 |
-| `pins-ignored` | none | 1 reuse-after-fence | 50 of 50 |
-
-`revived-while-being-freed`: maintenance decides under a lock what to free, lets go of
-the lock, and frees without looking again. A forced switch lets the next inputs of the
-recording arrive in between. At first, a switch delivered 1 to 64 inputs, and the
-mistake was named in 40 of 50 seeds. In the others, the resource came back but the work
-that uses it was not submitted before the slot was freed, so no rule was broken.
-A switch now delivers up to 24 to 128 inputs, which is mostly the rest of a frame. The
-next maintenance step ends it in any case.
-
-`pins-ignored`: a view outside of the code still refers to a resource, and the code frees
-it as soon as it is covered or released. The author of the judge added this case to
-rule 1 without knowing the mistake; it was written by somebody else, who did not know
-how the judge does it. All other numbers were the same before and after.
+**A thread switch in maintenance** hands over the next 24 to 128 inputs, but the next
+maintenance step ends it, so it covers about the rest of one frame. A switch used to
+hand over 1 to 64 inputs, and `revived-while-being-freed` was named in 40 of 50 seeds.
+One reason was an error in the judge, which forgot recorded work if its slot was freed
+before the submission. Without this error, the old number finds the mistake in 168 of
+200 seeds. In 31 of the other 32, no slot was taken away from recorded work, so no rule
+was broken. In the last one, the resource got new memory for a second use before the
+same submission, which looks like a move.
 
 ## False alarms
 
-* ✓ None in 5,600 replays (200 seeds, 2 workloads, 7 kinds of faults, 2 configurations)
-  and 400 runs for rule 5.
-* None in 2,800 replays of `streaming` with a grace period of 1 ms, and none in 5,600
-  with four designs written by the author of the judge. These were run once.
+FALSE_ALARMS
+
+The workload with held back work found real errors in the judge: 90 false alarms in 840
+runs, all by rule 3, before it knew about recorded work, and one more in the cache of
+`attach-gpu-alloc` after that.
 
 ## Known gaps
 
 No rule covers this mistake yet: free neighbours are never merged, so memory fragments.
 The books still add up; look at the curves of `ugv compare`.
 
+Resources that share memory on purpose are not supported. Rule 4 calls that a mistake.
+
 The generated workloads do not pin a resource in the very moment in which it is being
 freed. Tests of the judge with written scripts do.
-
-A review of phase 1 found these errors, which are not fixed yet:
-
-* `ugv judge` ignores work on queues numbered 1024 and above, without a word. Rule 1 can
-  then pass a recording that breaks it. `ugv replay` refuses such a recording.
-* `ugv judge` forgets a recorded use if the slot is freed before the submission that
-  contains the use. Rule 1 then misses that the slot is reused too early.
-* A recording that ends with a use that was never submitted, for example because it was
-  cut off, makes rule 3 blame correct code in a replay.
-* A recording without an end record that promises `shutdown` is reported as a leak.
 
 The top of [`ugv-judge/src/lib.rs`](../crates/ugv-judge/src/lib.rs) lists what the judge
 does not see within its rules.
@@ -160,4 +145,6 @@ attached. Rule 2 found both:
 The long job in `shared-queues` showed a third, by rule 3. The cache kept its dead
 textures in one list and stopped at the first one that had to wait. While one queue was
 busy for five seconds, everything that died after that waited as well, also what this
-queue had never used. A texture now waits only for the work that uses it.
+queue had never used. A texture now waits only for the work that uses it. The region
+allocator in `examples/attach-regions` did the same with its regions, and its own rule
+found it in 2 of 2,800 runs.

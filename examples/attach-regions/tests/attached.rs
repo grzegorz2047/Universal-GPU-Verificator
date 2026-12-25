@@ -177,3 +177,32 @@ fn a_long_job_holds_back_only_what_it_uses() {
         assert_eq!(judged.verdict.violations, [], "{config}");
     }
 }
+
+/// The zeros for a region wait behind a long job. The region cannot be used again until
+/// they are written, although no other work in it is left.
+#[test]
+fn a_region_waits_for_its_zeros() {
+    let text = r#"{"ugv": 1, "contains": ["resources", "uses", "submissions", "fences"]}
+{"t": 0, "type": "resource-created", "id": 1, "desc": {"bytes": 65536}}
+{"t": 0, "type": "first-use", "id": 1, "queue": 1, "kind": "view"}
+{"t": 0, "type": "submitted", "queue": 1, "submission": 1}
+{"t": 1000000, "type": "fence-completed", "queue": 1, "submission": 1, "delay_ns": 1000000}
+{"t": 2000000, "type": "released", "id": 1}
+{"t": 100000000, "type": "resource-created", "id": 2, "desc": {"bytes": 50331648}}
+{"t": 100000000, "type": "first-use", "id": 2, "queue": 0, "kind": "view"}
+{"t": 100000000, "type": "submitted", "queue": 0, "submission": 2}
+{"t": 101000000, "type": "resource-created", "id": 3, "desc": {"bytes": 65536}}
+{"t": 101000000, "type": "first-use", "id": 3, "queue": 1, "kind": "view"}
+{"t": 101000000, "type": "discarded", "queue": 1}
+{"t": 102000000, "type": "released", "id": 3}
+{"t": 5100000000, "type": "fence-completed", "queue": 0, "submission": 2, "delay_ns": 5000000000}
+"#;
+    let recording = Recording::read(text.as_bytes()).unwrap();
+    let rules = RuleSettings::parse(RULES).unwrap();
+    for config in RegionTarget.configs() {
+        let checker = Checker::new(&RegionTarget, &config, None, &rules).unwrap();
+        let judged = checker.replay(&recording.inputs, &ReplayConfig::default());
+        judged.summary.unwrap();
+        assert_eq!(judged.verdict.violations, [], "{config}");
+    }
+}

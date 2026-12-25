@@ -1,8 +1,12 @@
 //! The attached cache keeps all rules, and `ugv` notices if it does not.
 
 use attach_gpu_alloc::adapter::CacheTarget;
+use std::sync::{Arc, Mutex};
 use ugv_cli::{Checker, RuleSettings, Target};
-use ugv_core::{FaultPlan, Profile, ReplayConfig};
+use ugv_core::{
+    BackendError, BackendOp, Call, Event, FailCall, FaultPlan, Observed, Observer, PlacementId,
+    Profile, ReplayConfig, replay,
+};
 use ugv_judge::{Rule, Status};
 use ugv_trace::Recording;
 use ugv_trace::synth::Scenario;
@@ -75,51 +79,137 @@ fn pinned_resources_keep_their_memory() {
     }
 }
 
-/// The first upload of a texture is thrown away. Its memory still has what an earlier
-/// texture left there, so the next use has to clear it.
-#[test]
-fn an_upload_that_was_thrown_away_leaves_no_old_contents() {
+/// Forty textures lie where older ones were, and `steps` happen to each of them.
+fn second_owners(steps: &[&str]) -> Recording {
     let mut text = r#"{"ugv":1,"contains":["resources","uses","submissions","fences"]}"#.to_owned();
-    let mut add = |ms: u64, record: String| {
-        text += &format!("\n{{\"t\":{},{record}}}", ms * 1_000_000);
+    let mut add = |us: u64, record: &str| {
+        text += &format!("\n{{\"t\":{},{record}}}", us * 1000);
     };
-    let create = |id| format!(r#""type":"resource-created","id":{id},"desc":{{"bytes":65536}}"#);
-    let upload = |id| format!(r#""type":"whole-upload","id":{id},"queue":0"#);
-    let submit = |n| format!(r#""type":"submitted","queue":0,"submission":{n}"#);
+    let create = r#""type":"resource-created","id":ID,"desc":{"bytes":65536}"#;
+    let upload = r#""type":"whole-upload","id":ID,"queue":0"#;
     for id in 0..40 {
-        add(0, create(id));
-        add(0, upload(id));
+        add(0, &create.replace("ID", &id.to_string()));
+        add(0, &upload.replace("ID", &id.to_string()));
     }
-    add(0, submit(1));
+    add(0, r#""type":"submitted","queue":0,"submission":1"#);
     // Some stay, so that the heap does.
     for id in (0..40).filter(|id| id % 4 > 0) {
-        add(20, format!(r#""type":"released","id":{id}"#));
+        add(20_000, &format!(r#""type":"released","id":{id}"#));
     }
-    for id in 40..80 {
-        add(100, create(id));
-        add(100, upload(id));
+    // Between two maintenance steps.
+    for (at, step) in (101_000..).step_by(500).zip([create].iter().chain(steps)) {
+        if step.contains("ID") {
+            for id in 40..80 {
+                add(at, &step.replace("ID", &id.to_string()));
+            }
+        } else {
+            add(at, step);
+        }
     }
-    add(100, r#""type":"discarded","queue":0"#.to_owned());
-    for id in 40..80 {
-        add(
-            110,
-            format!(r#""type":"first-use","id":{id},"queue":0,"kind":"view""#),
-        );
-    }
-    add(110, submit(2));
     text += "\n";
-    let recording = Recording::read(text.as_bytes()).unwrap();
+    Recording::read(text.as_bytes()).unwrap()
+}
+
+/// The first upload of a texture does not take place, or only after the texture has
+/// died and come back. The next use must not find what an older one left there, and
+/// must not lose the upload either.
+#[test]
+fn the_first_upload_is_not_trusted_too_early() {
+    let upload = r#""type":"whole-upload","id":ID,"queue":0"#;
+    let covered = r#""type":"covered","id":ID,"by":99"#;
+    let pinned = r#""type":"pinned","id":ID"#;
+    let discarded = r#""type":"discarded","queue":0"#;
+    let view = r#""type":"first-use","id":ID,"queue":0,"kind":"view""#;
+    let other_view = r#""type":"first-use","id":ID,"queue":1,"kind":"view""#;
+    let submitted = r#""type":"submitted","queue":0,"submission":2"#;
+    let again = r#""type":"submitted","queue":0,"submission":3"#;
+    let other = r#""type":"submitted","queue":1,"submission":4"#;
+    let fails = FaultPlan {
+        failing_calls: vec![FailCall {
+            call: Call::Submit,
+            nth: 1,
+            error: BackendError::OutOfMemory,
+        }],
+        ..FaultPlan::default()
+    };
+    let none = FaultPlan::default;
+    let cases = [
+        (
+            "thrown away",
+            vec![upload, discarded, view, submitted],
+            none(),
+        ),
+        (
+            "thrown away while dead",
+            vec![upload, covered, discarded, pinned, view, submitted],
+            none(),
+        ),
+        (
+            "submitted while dead",
+            vec![upload, covered, submitted, pinned, other_view, other],
+            none(),
+        ),
+        ("refused", vec![upload, submitted, view, again], fails),
+    ];
     let rules = RuleSettings::default();
-    for config in CacheTarget.configs() {
-        let checker = Checker::new(&CacheTarget, &config, None, &rules).unwrap();
-        let judged = checker.replay(&recording.inputs, &ReplayConfig::default());
-        judged.summary.unwrap();
-        assert_eq!(judged.verdict.violations, [], "{config}");
-        let clean = &judged.verdict.rules[1];
-        assert!(
-            matches!(clean, (Rule::CleanBeforeRead, Status::Passed { .. })),
-            "{clean:?}"
+    for (name, steps, faults) in cases {
+        let recording = second_owners(&steps);
+        for config in CacheTarget.configs() {
+            let checker = Checker::new(&CacheTarget, &config, None, &rules).unwrap();
+            let replay = ReplayConfig {
+                faults: faults.clone(),
+                ..ReplayConfig::default()
+            };
+            let judged = checker.replay(&recording.inputs, &replay);
+            judged.summary.unwrap();
+            assert_eq!(judged.verdict.violations, [], "{name}, {config}");
+            let clean = &judged.verdict.rules[1];
+            assert!(
+                matches!(clean, (Rule::CleanBeforeRead, Status::Passed { .. })),
+                "{name}: {clean:?}"
+            );
+        }
+    }
+}
+
+/// Two textures with the same name wait, each for another queue. A pin brings back the
+/// newer one, which has the current contents.
+#[test]
+fn a_pin_brings_back_the_newest_texture() {
+    #[derive(Default)]
+    struct Destroyed(Mutex<Vec<PlacementId>>);
+    impl Observer for Destroyed {
+        fn observe(&self, event: &Event) {
+            if let Observed::Op(BackendOp::Unplaced { placement }) = event.what {
+                self.0.lock().unwrap().push(placement);
+            }
+        }
+    }
+    for (first, second) in [(0, 1), (1, 0)] {
+        let text = format!(
+            r#"{{"ugv":1,"contains":["resources","uses","submissions","fences"]}}
+{{"t":0,"type":"resource-created","id":1,"desc":{{"bytes":65536}}}}
+{{"t":0,"type":"whole-upload","id":1,"queue":{first}}}
+{{"t":0,"type":"submitted","queue":{first},"submission":1}}
+{{"t":1000000,"type":"covered","id":1,"by":9}}
+{{"t":30000000,"type":"whole-upload","id":1,"queue":{second}}}
+{{"t":30000000,"type":"submitted","queue":{second},"submission":2}}
+{{"t":31000000,"type":"covered","id":1,"by":9}}
+{{"t":60000000,"type":"pinned","id":1}}
+{{"t":1000000000,"type":"fence-completed","queue":{first},"submission":1,"delay_ns":1000000000}}
+{{"t":1030000000,"type":"fence-completed","queue":{second},"submission":2,"delay_ns":1000000000}}
+"#
         );
+        let inputs = Recording::read(text.as_bytes()).unwrap().inputs;
+        for config in CacheTarget.configs() {
+            let factory = CacheTarget.factory(&config, None).unwrap();
+            let destroyed = Arc::new(Destroyed::default());
+            let watch: [Arc<dyn Observer>; 1] = [destroyed.clone()];
+            replay(&inputs, &ReplayConfig::default(), &*factory, &watch).unwrap();
+            // The second one follows at shutdown.
+            let order = destroyed.0.lock().unwrap().clone();
+            assert_eq!(order, [PlacementId(1), PlacementId(2)], "{config}, {first}");
+        }
     }
 }
 

@@ -453,6 +453,18 @@ fn check_repeatable(checkers: &[Checker<'_>]) -> Check {
 ///
 /// The second check judges the recording as it is, like one from a program in
 /// another language. The rules have to come to the same result there.
+fn dead_limit(request: &Request<'_>) -> u64 {
+    request.live_allow_bytes.unwrap_or(LIVE_DEAD_BYTES)
+}
+
+fn live_status(compared: &LiveComparison) -> &'static str {
+    match compared.fine() {
+        None => SKIPPED,
+        Some(true) => PASSED,
+        Some(false) => FAILED,
+    }
+}
+
 fn check_live(
     request: &Request<'_>,
     checker: &Checker<'_>,
@@ -490,16 +502,11 @@ fn check_live(
         None if passed.is_empty() => direct(SKIPPED, "no rule could be applied".to_owned()),
         None => direct(PASSED, format!("checked: {}", passed.join(", "))),
     };
-    let dead_bytes = request.live_allow_bytes.unwrap_or(LIVE_DEAD_BYTES);
-    let compared = match live.compare(checker, dead_bytes) {
+    let compared = match live.compare(checker, dead_limit(request)) {
         Ok(compared) => compared,
         Err(e) => return Ok((check(FAILED, e.to_string()), direct)),
     };
-    let status = match compared.fine() {
-        None => SKIPPED,
-        Some(true) => PASSED,
-        Some(false) => FAILED,
-    };
+    let status = live_status(&compared);
     // No measured numbers here: they are part of `timing`.
     let detail = compared.detail();
     timing.live = Some(compared);
@@ -588,4 +595,44 @@ fn text(report: &Report<Calibration, Timing>) -> String {
     );
     text.push_str(&limits());
     text
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ReferenceTarget;
+    use crate::live::tests::off;
+
+    #[test]
+    fn a_bad_live_run_fails_the_check() {
+        let request = Request {
+            target: &ReferenceTarget,
+            bug_seeds: 0,
+            clean_seeds: 0,
+            live_seconds: 1,
+            live_allow_bytes: None,
+            rules: RuleSettings::default(),
+            json: None,
+        };
+        assert_eq!(dead_limit(&request), 1 << 20);
+        for own in [true, false] {
+            assert_eq!(live_status(&off(own, 0, 0)), PASSED);
+            assert_eq!(live_status(&off(own, 0, 28 << 20)), FAILED);
+        }
+        let none = LiveComparison {
+            snapshots: 0,
+            ..off(true, 0, 0)
+        };
+        assert_eq!(live_status(&none), SKIPPED);
+    }
+
+    /// Most mistakes in waiting only show without a grace period, so correct code has to
+    /// be checked there, too.
+    #[test]
+    fn correct_code_is_checked_with_and_without_a_grace_period() {
+        let configs = ReferenceTarget.configs();
+        let (short, usual): (Vec<_>, Vec<_>) =
+            configs.iter().partition(|c| c.contains("grace-ms=1"));
+        assert_eq!((short.len(), usual.len()), (2, 2), "{configs:?}");
+    }
 }

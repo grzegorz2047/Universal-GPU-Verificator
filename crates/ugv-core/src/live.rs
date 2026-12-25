@@ -317,10 +317,13 @@ pub fn run_and_record<W: Write + Send + 'static>(
         outcomes: journal.clone(),
         points: SyncPoints::none(),
         inputs: InputLog::new({
-            let (tap, clock) = (tap.clone(), clock.clone());
+            let (tap, clock, backend) = (tap.clone(), clock.clone(), backend.clone());
             Arc::new(move |input| {
                 tap.logged.add(input);
                 tap.record(clock.now(), input);
+                if *input == Input::Maintenance {
+                    backend.fix_fences(true);
+                }
             })
         }),
     });
@@ -432,8 +435,10 @@ impl<W: Write + Send + 'static> Live<'_, W> {
             self.handed.add(&Input::Maintenance);
             if !self.subject.records_inputs() {
                 self.tap.record(self.clock.now(), &Input::Maintenance);
+                self.backend.fix_fences(true);
             }
             self.subject.maintain();
+            self.backend.fix_fences(false);
             // A replay decides by the recorded beginning of the step, too. The end
             // can be past the mark in a step that began before it.
             if self.tap.last_step.load(Ordering::SeqCst) >= snapshots * config.snapshot_ns {

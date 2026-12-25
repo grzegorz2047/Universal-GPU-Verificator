@@ -61,10 +61,22 @@ fn without_zeroing_old_contents_are_read() {
     assert!(share(bug, Profile::None, DEFAULT, stale) > 0);
 }
 
+/// Two queues have to use one resource at the same time, which `streaming` does in only
+/// about 1 of 25 runs.
 #[test]
 fn a_forgotten_queue_leads_to_early_reuse() {
-    let reused = |f: &Findings| f.early_reuse > 0;
-    assert!(share(Bug::LastQueueOnly, Profile::LateFence, SHORT, reused) > 0);
+    let config = Config {
+        bug: Some(Bug::LastQueueOnly),
+        grace_ns: SHORT,
+        ..Config::default()
+    };
+    let hit = |seed: &u64| {
+        let trace = Scenario::Sharing.quick(*seed);
+        let plan = FaultPlan::seeded(Profile::LateFence, *seed, trace.queues(), 3_000 * MS);
+        run(&trace, config, plan).0.early_reuse > 0
+    };
+    let count = (0..20).filter(hit).count();
+    assert!(count >= 18, "{count} of 20");
 }
 
 /// Only visible if an input arrives in the middle of a maintenance step.
@@ -149,6 +161,13 @@ fn one_long_job_holds_everything_back() {
     let more = |seed: &u64| dead(Some(Bug::WaitsInOrder), *seed) > 3 * dead(None, *seed);
     let count = (0..12).filter(more).count();
     assert!(count >= 10, "{count} of 12");
+}
+
+#[test]
+fn after_a_discarded_upload_old_contents_are_read() {
+    let stale = |f: &Findings| f.stale_reads > 0;
+    let bug = Bug::DiscardedUploadTrusted;
+    assert!(share(bug, Profile::None, DEFAULT, stale) > 0);
 }
 
 #[test]

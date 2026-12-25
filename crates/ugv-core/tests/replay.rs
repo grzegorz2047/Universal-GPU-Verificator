@@ -659,3 +659,66 @@ fn a_wrong_use_of_the_input_log_is_an_error() {
         assert!(message.contains(expected), "{message}");
     }
 }
+
+/// In a real run, time passes while a step looks at one queue after the other. It sees
+/// the same fences all the time, unless it waits for one, because in a replay it does.
+#[test]
+fn a_live_step_sees_one_state_of_the_gpu() {
+    struct Slow(Arc<dyn Backend>, Mutex<u64>, Arc<Mutex<[u64; 3]>>);
+    impl Subject for Slow {
+        fn input(&self, input: &Input) {
+            if let Input::Submitted { .. } = input {
+                let mut value = self.1.lock().unwrap();
+                let work = Work {
+                    accesses: &[],
+                    token: 0,
+                };
+                self.0.submit(QueueId(0), &work).unwrap();
+                *value += 1;
+                self.0.signal(QueueId(0), *value).unwrap();
+            }
+        }
+        fn maintain(&self) {
+            let look = || self.0.completed(QueueId(0)).unwrap();
+            let first = look();
+            std::thread::sleep(std::time::Duration::from_millis(4));
+            let second = look();
+            let next = *self.1.lock().unwrap();
+            self.0.wait(QueueId(0), next).unwrap();
+            let mut count = self.2.lock().unwrap();
+            count[0] += 1;
+            count[1] += u64::from(first != second);
+            count[2] += u64::from(look() < next);
+        }
+        fn memory(&self) -> MemoryReport {
+            MemoryReport::default()
+        }
+        fn finish(&self) {}
+    }
+    let inputs = (0..500).map(|i| {
+        let queue = QueueId(0);
+        let submission = SubmissionId(i);
+        (i * 2 * MS, Input::Submitted { queue, submission })
+    });
+    let done = (0..500).map(|i| Input::FenceCompleted {
+        queue: QueueId(0),
+        submission: SubmissionId(i),
+        delay_ns: MS,
+    });
+    let records = inputs.chain(done.map(|d| (1000 * MS, d)));
+    let records = (0..)
+        .zip(records)
+        .map(|(seq, (at_ns, what))| Recorded { seq, at_ns, what });
+    let script = streaming(Streaming::quick(3));
+    let script = InputTrace::new(script.settings().clone(), records.collect(), 0);
+    let recorder = Recorder::new(Vec::new(), &settings(&script), DEFAULT_MEMORY_BYTES);
+    let recorder = Arc::new(recorder.unwrap());
+    let count = Arc::new(Mutex::new([0; 3]));
+    let make = |h: Harness| -> Box<dyn Subject> {
+        Box::new(Slow(h.backend, Mutex::new(0), count.clone()))
+    };
+    run_and_record(&script, LiveConfig::default(), &make, &recorder).unwrap();
+    let [steps, changed, too_early] = *count.lock().unwrap();
+    assert!(steps > 20, "{steps}");
+    assert_eq!((changed, too_early), (0, 0), "in {steps} steps");
+}

@@ -95,8 +95,8 @@ impl Target for ReferenceTarget {
 
     fn bugs(&self) -> Vec<KnownBug> {
         const ALL: &[&str] = &[];
-        // The usual grace period is longer than any work of the generator, so memory
-        // is never reused too early, even if the code forgets to wait.
+        // The usual grace period is longer than almost all work of the generator, so
+        // memory is rarely reused too early, even if the code forgets to wait.
         const NO_GRACE: &[&str] = &["first-fit,grace-ms=1", "fullest-heap,grace-ms=1"];
         // The rule for each bug was fixed before the judge was finished, or, for the
         // blind ones, before the judge had seen them.
@@ -119,6 +119,7 @@ impl Target for ReferenceTarget {
             Bug::WriteIgnoresReads => (Rule::ReuseAfterFence, Profile::None, ALL),
             Bug::OneUnpinEndsAll => (Rule::ReuseAfterFence, Profile::None, ALL),
             Bug::WaitsInOrder => (Rule::ReclaimInTime, Profile::None, ALL),
+            Bug::DiscardedUploadTrusted => (Rule::CleanBeforeRead, Profile::None, ALL),
         };
         let scenario = |bug| match bug {
             // These need several queues that use the same memory.

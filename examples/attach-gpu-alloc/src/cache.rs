@@ -12,7 +12,7 @@ use gpu_alloc::{
     MemoryBlock, MemoryDevice, MemoryHeap, MemoryPropertyFlags, MemoryType, OutOfMemory, Request,
     UsageFlags,
 };
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ptr::NonNull;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -127,14 +127,13 @@ fn retry<T>(mut call: impl FnMut() -> Result<T, BackendError>) -> Result<T, Back
     call()
 }
 
-/// In [`Texture::upload_on`]: the upload was thrown away.
-const NOBODY: usize = usize::MAX;
-
 struct Texture {
+    /// Later textures have higher numbers.
+    number: u64,
     placement: PlacementId,
     block: MemoryBlock<DeviceMemory>,
-    /// The queue whose next submission fills the memory for the first time.
-    upload_on: Option<usize>,
+    /// The queue and the batch that fill the memory for the first time.
+    upload: Option<(usize, u64)>,
     /// For each queue, the last batch that uses the texture.
     used: Vec<u64>,
 }
@@ -153,8 +152,8 @@ struct Queue {
     waiting: BTreeMap<u64, Vec<(Key, Texture)>>,
     /// Uses that wait for the next submission.
     pending: Vec<Access>,
-    /// Textures that the next submission fills for the first time.
-    uploads: Vec<Key>,
+    /// Batches that were thrown away or could not be submitted.
+    lost: BTreeSet<u64>,
     /// The last value that was signalled.
     signaled: u64,
     /// Work was submitted, but its signal failed.
@@ -170,6 +169,8 @@ pub struct TextureCache {
     queues: Vec<Queue>,
     unit: u64,
     textures: BTreeMap<Key, Texture>,
+    /// How many textures were created.
+    created: u64,
     /// Thrown away since the last maintenance.
     fresh: Vec<(Key, Texture)>,
     live_bytes: u64,
@@ -233,6 +234,7 @@ impl TextureCache {
             queues: (0..queues).map(|_| Queue::default()).collect(),
             unit,
             textures: BTreeMap::new(),
+            created: 0,
             fresh: Vec::new(),
             live_bytes: 0,
             dead_bytes: 0,
@@ -257,15 +259,14 @@ impl TextureCache {
         };
         let texture = &self.textures[&key];
         let placement = texture.placement;
-        if texture.upload_on.is_some_and(|other| other != queue) {
-            // This queue may get there before the upload does.
+        if self.lacks_contents(texture, queue) {
             let block = &texture.block;
             let (heap, offset, bytes) = (block.memory().heap, block.offset(), block.size());
             if self.clear(queue, heap, offset, bytes).is_err() {
                 return;
             }
             if let Some(texture) = self.textures.get_mut(&key) {
-                texture.upload_on = None;
+                texture.upload = None;
             }
         }
         let batch = self.queues[queue].closed + 1;
@@ -273,6 +274,15 @@ impl TextureCache {
             texture.used[queue] = batch;
         }
         self.queues[queue].pending.push(Access { placement, kind });
+    }
+
+    /// Whether work on `queue` would find what an older texture left in the memory.
+    fn lacks_contents(&self, texture: &Texture, queue: usize) -> bool {
+        texture.upload.is_some_and(|(on, batch)| {
+            // If the upload is not submitted yet, another queue may get there first.
+            let open = batch > self.queues[on].closed;
+            open && on != queue || self.queues[on].lost.contains(&batch)
+        })
     }
 
     fn create(&mut self, key: Key, shape: Shape, queue: usize, how: Use) -> Option<Texture> {
@@ -292,9 +302,9 @@ impl TextureCache {
             token: key,
         };
         let placed = retry(|| self.device.gpu.place(&place)).and_then(|placement| {
-            if how == Use::Upload {
-                self.queues[queue].uploads.push(key);
-            } else if let Err(error) = self.clear(queue, heap, offset, bytes) {
+            if how != Use::Upload
+                && let Err(error) = self.clear(queue, heap, offset, bytes)
+            {
                 let _ = retry(|| self.device.gpu.unplace(placement));
                 return Err(error);
             }
@@ -306,16 +316,19 @@ impl TextureCache {
             return None;
         };
         self.live_bytes += bytes;
+        self.created += 1;
         self.device.outcomes.report(Outcome::SlotAllocated {
             resource: ResourceId(key),
             heap,
             offset,
             bytes,
         });
+        let batch = self.queues[queue].closed + 1;
         Some(Texture {
+            number: self.created,
             placement,
             block,
-            upload_on: (how == Use::Upload).then_some(queue),
+            upload: (how == Use::Upload).then_some((queue, batch)),
             used: vec![0; self.queues.len()],
         })
     }
@@ -361,16 +374,19 @@ impl TextureCache {
         if self.textures.contains_key(&key) {
             return;
         }
-        // The fresh ones first: there can be an older texture with the same name.
+        // The newest one: there can be older textures with the same name.
         let waiting = self.queues.iter_mut();
-        let waiting = waiting.flat_map(|q| q.waiting.values_mut().rev());
+        let waiting = waiting.flat_map(|q| q.waiting.values_mut());
         let found = std::iter::once(&mut self.fresh)
             .chain(waiting)
-            .find_map(|list| {
-                let index = list.iter().rposition(|(k, _)| *k == key)?;
-                Some(list.remove(index).1)
-            });
-        if let Some(texture) = found {
+            .filter_map(|list| {
+                let same = (0..list.len()).filter(|i| list[*i].0 == key);
+                let index = same.max_by_key(|i| list[*i].1.number)?;
+                Some((list[index].1.number, list, index))
+            })
+            .max_by_key(|(number, ..)| *number);
+        if let Some((_, list, index)) = found {
+            let (_, texture) = list.remove(index);
             let bytes = texture.block.size();
             self.dead_bytes -= bytes;
             self.live_bytes += bytes;
@@ -385,22 +401,17 @@ impl TextureCache {
     /// Forgets the uses noted for `queue`.
     pub fn throw_away(&mut self, queue: usize) {
         self.queues[queue].pending.clear();
-        for key in std::mem::take(&mut self.queues[queue].uploads) {
-            // The memory still has old contents. The next use clears it.
-            if let Some(texture) = self.textures.get_mut(&key)
-                && texture.upload_on == Some(queue)
-            {
-                texture.upload_on = Some(NOBODY);
-            }
-        }
-        self.close_batch(queue);
+        self.close_batch(queue, false);
     }
 
     /// The batch of `queue` is on its way, or will never be. In both cases, everything
     /// that the queue has got so far ends before the next signal.
-    fn close_batch(&mut self, queue: usize) {
+    fn close_batch(&mut self, queue: usize, submitted: bool) {
         let q = &mut self.queues[queue];
         q.closed += 1;
+        if !submitted {
+            q.lost.insert(q.closed);
+        }
         let value = q.signaled + u64::from(q.owes_signal);
         q.running.push_back((q.closed, value));
     }
@@ -423,15 +434,9 @@ impl TextureCache {
             token: 0,
         };
         let gpu = &self.device.gpu;
-        if retry(|| gpu.submit(id, &work)).is_ok() {
-            self.queues[queue].owes_signal = true;
-            for key in std::mem::take(&mut self.queues[queue].uploads) {
-                if let Some(texture) = self.textures.get_mut(&key) {
-                    texture.upload_on = None;
-                }
-            }
-        }
-        self.close_batch(queue);
+        let submitted = retry(|| gpu.submit(id, &work)).is_ok();
+        self.queues[queue].owes_signal |= submitted;
+        self.close_batch(queue, submitted);
         self.signal(queue);
     }
 

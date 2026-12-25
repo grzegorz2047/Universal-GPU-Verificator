@@ -81,11 +81,14 @@ pub enum Bug {
     /// Dead resources wait in one list, in the order in which they died. Maintenance
     /// stops at the first one that the GPU still uses.
     WaitsInOrder,
+    /// An upload counts as done when its batch is closed, also if the batch was
+    /// thrown away.
+    DiscardedUploadTrusted,
 }
 
 impl Bug {
     /// All bugs.
-    pub const ALL: [Self; 14] = [
+    pub const ALL: [Self; 15] = [
         Self::LostRevivedCandidate,
         Self::EarlyReturnAfterSignalFailure,
         Self::FencePublishedBeforeSignal,
@@ -100,6 +103,7 @@ impl Bug {
         Self::WriteIgnoresReads,
         Self::OneUnpinEndsAll,
         Self::WaitsInOrder,
+        Self::DiscardedUploadTrusted,
     ];
 
     /// Those that were added after the judge was finished, by somebody who had not
@@ -127,6 +131,7 @@ impl Bug {
             Self::WriteIgnoresReads => "write-ignores-reads",
             Self::OneUnpinEndsAll => "one-unpin-ends-all",
             Self::WaitsInOrder => "waits-in-order",
+            Self::DiscardedUploadTrusted => "discarded-upload-trusted",
         }
     }
 }

@@ -100,7 +100,19 @@ fn invalid(why: &'static str) -> Problem {
 /// Queues and positions on them.
 type QueueReads = Vec<(QueueId, u64)>;
 
+/// Which fences a call sees.
+#[derive(Clone, Copy)]
+enum Sight {
+    /// All until now.
+    Now,
+    /// All until now, and later calls the same ones.
+    Fix,
+    /// Those until then.
+    Fixed(Nanos),
+}
+
 struct State {
+    sight: Sight,
     queues: Vec<Queue>,
     heaps: BTreeMap<HeapId, Heap>,
     placements: BTreeMap<PlacementId, Placed>,
@@ -167,6 +179,7 @@ impl FakeBackend {
         };
         let failures = faults.failing_calls.iter();
         let state = State {
+            sight: Sight::Now,
             queues: (0..queues).map(queue).collect(),
             heaps: BTreeMap::new(),
             placements: BTreeMap::new(),
@@ -209,6 +222,13 @@ impl FakeBackend {
         self.lock().run_until(now, &self.journal);
     }
 
+    /// From the next call on, no further fence is reached until this is switched off or
+    /// the code waits for one. In a run in real time, a maintenance step then sees the
+    /// same fences at each of its looks, as in a replay, where a step takes no time.
+    pub(crate) fn fix_fences(&self, on: bool) {
+        self.lock().sight = if on { Sight::Fix } else { Sight::Now };
+    }
+
     /// Runs a call: lets the GPU catch up, injects a planned failure or does the
     /// work, and reports an error.
     fn call<T>(
@@ -220,7 +240,8 @@ impl FakeBackend {
     ) -> Result<T, BackendError> {
         let mut state = self.lock();
         let now = self.clock.now();
-        state.run_until(now, &self.journal);
+        let seen = state.sight(now);
+        state.run_until(seen, &self.journal);
         let count = state.calls.entry(call).or_default();
         let nth = *count;
         *count += 1;
@@ -274,6 +295,16 @@ impl State {
     fn queue(&mut self, queue: QueueId) -> Result<&mut Queue, Problem> {
         let q = self.queues.get_mut(queue.0 as usize);
         q.ok_or(invalid("unknown queue"))
+    }
+
+    fn sight(&mut self, now: Nanos) -> Nanos {
+        if let Sight::Fix = self.sight {
+            self.sight = Sight::Fixed(now);
+        }
+        match self.sight {
+            Sight::Fixed(seen) => seen,
+            _ => now,
+        }
     }
 
     fn run_until(&mut self, now: Nanos, journal: &Journal) {
@@ -558,10 +589,10 @@ impl Backend for FakeBackend {
     }
 
     fn wait(&self, queue: QueueId, value: u64) -> Result<(), BackendError> {
-        let until = self.call(Call::Wait, None, 0, |s, now| {
+        let until = self.call(Call::Wait, None, 0, |s, _| {
             let q = s.queue(queue)?;
             if q.value() >= value {
-                return Ok(now);
+                return Ok(0);
             }
             let signal = q
                 .signal_for(value)
@@ -570,7 +601,11 @@ impl Backend for FakeBackend {
         })?;
         self.clock.sleep_until(until);
         let mut state = self.lock();
-        state.run_until(self.clock.now(), &self.journal);
+        if let Sight::Fixed(seen) = &mut state.sight {
+            *seen = until.max(*seen);
+        }
+        let seen = state.sight(self.clock.now());
+        state.run_until(seen, &self.journal);
         self.observe(&mut state, queue)
             .map(drop)
             .map_err(|p| p.error)

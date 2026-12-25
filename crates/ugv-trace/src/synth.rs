@@ -438,7 +438,10 @@ impl World {
             copies = true;
         }
         self.pins();
-        if copies {
+        if copies && self.rng.percent(2) {
+            // The resources stay, but nothing was uploaded.
+            self.tape.discard(self.copy());
+        } else if copies {
             let delay = self.rng.between(500_000, 4 * MS);
             self.tape.submit(self.copy(), delay);
         }

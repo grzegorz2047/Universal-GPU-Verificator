@@ -78,26 +78,30 @@ fn is_decision(outcome: &Outcome) -> bool {
     !matches!(outcome, Outcome::StepDone { .. } | Outcome::Snapshot(_))
 }
 
+/// The workload of a live run.
+fn script(seconds: u64) -> InputTrace {
+    let script = streaming(Streaming {
+        // Long enough for the last snapshot to be taken.
+        duration_ms: seconds * 1000 + 100,
+        small: seconds * 700,
+        large: seconds * 3,
+        live_bytes: 128 << 20,
+        address_space: 256 << 20,
+        ..Streaming::quick(1)
+    });
+    let later = |r: &Recorded<Input>| Recorded {
+        at_ns: r.at_ns + FRAMES_LATER_NS,
+        ..*r
+    };
+    let records = script.records().iter().map(later).collect();
+    InputTrace::new(script.settings().clone(), records, 0)
+}
+
 impl LiveRun {
     /// Runs the code of `checker` for so many seconds, with a workload of small and
     /// large resources that keeps two queues and a maintenance thread busy.
     pub fn record(checker: &Checker<'_>, seconds: u64) -> Result<Self, String> {
-        let script = streaming(Streaming {
-            // Long enough for the last snapshot to be taken.
-            duration_ms: seconds * 1000 + 100,
-            small: seconds * 700,
-            large: seconds * 3,
-            live_bytes: 128 << 20,
-            address_space: 256 << 20,
-            ..Streaming::quick(1)
-        });
-        let later = |r: &Recorded<Input>| Recorded {
-            at_ns: r.at_ns + FRAMES_LATER_NS,
-            ..*r
-        };
-        let records = script.records().iter().map(later).collect();
-        let script = InputTrace::new(script.settings().clone(), records, 0);
-        Self::of_script(checker, &script).map_err(|e| e.to_string())
+        Self::of_script(checker, &script(seconds)).map_err(|e| e.to_string())
     }
 
     fn of_script(
@@ -187,17 +191,22 @@ impl LiveRun {
 }
 
 impl LiveComparison {
-    /// Whether the replay is close enough. None if there was nothing to compare.
+    /// Whether the replay is close enough. None if there was nothing to compare: no
+    /// snapshot, or neither memory nor decisions in the live run.
     pub fn fine(&self) -> Option<bool> {
+        let nothing = self.heap_bytes + self.dead_bytes == 0 && self.decisions == 0;
         let close = self.heap_difference.exceeded + self.dead_difference.exceeded == 0;
         let same = !self.records_inputs || self.same_decisions == self.decisions;
-        (self.snapshots > 0).then_some(close && same)
+        (self.snapshots > 0 && !nothing).then_some(close && same)
     }
 
     /// What was asked for, without measured numbers.
     pub(crate) fn detail(&self) -> String {
         if self.snapshots == 0 {
             return "too short for a snapshot".to_owned();
+        }
+        if self.fine().is_none() {
+            return "the code reports neither memory nor decisions".to_owned();
         }
         let dead = format!("dead memory within {} MiB", mib(self.allowed.dead.bytes));
         let asked = if self.records_inputs {
@@ -225,10 +234,10 @@ impl LiveComparison {
         );
         let _ = write!(text, "  decisions: the first {}", self.same_decisions);
         let _ = write!(text, " of {} are the same", self.decisions);
-        text.push_str(if self.records_inputs {
-            "\n"
-        } else {
-            " (not checked)\n"
+        text.push_str(match (self.records_inputs, self.decisions) {
+            (true, 0) => "\n        NOTE: the code reports none, so this check means nothing\n",
+            (true, _) => "\n",
+            (false, _) => " (not checked)\n",
         });
         for (name, d, most, allowed) in [
             (
@@ -250,7 +259,7 @@ impl LiveComparison {
                 mib(most),
                 mib(d.bytes),
                 d.percent,
-                if most <= allowed.bytes && allowed.bytes > 0 {
+                if most <= allowed.bytes {
                     "\n        NOTE: this is too little for the check to mean anything; \
                      a replay without any would pass, too"
                 } else {
@@ -263,14 +272,14 @@ impl LiveComparison {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::{ReferenceTarget, RuleSettings, Target};
 
     const MIB: u64 = 1 << 20;
 
     /// A comparison in which heap and dead memory are off by this much.
-    fn off(records_inputs: bool, heap: u64, dead: u64) -> LiveComparison {
+    pub(crate) fn off(records_inputs: bool, heap: u64, dead: u64) -> LiveComparison {
         let target = ReferenceTarget;
         let rules = RuleSettings::default();
         let checker = Checker::new(&target, &target.configs()[0], None, &rules).unwrap();
@@ -344,5 +353,39 @@ mod tests {
             ..small
         };
         assert_eq!(none.fine(), None);
+    }
+
+    /// What comes at the same time as a snapshot counts in one run and not in the other.
+    #[test]
+    fn nothing_happens_near_a_snapshot() {
+        let snapshot = LiveConfig::default().snapshot_ns;
+        // Fences do not matter: a step sees the recorded ones.
+        let near = |r: &&Recorded<Input>| {
+            let fence = matches!(r.what, Input::FenceCompleted { .. });
+            !fence && (r.at_ns + 1_000_000) % snapshot < 4_000_000
+        };
+        let script = script(12);
+        let near: Vec<_> = script.records().iter().skip(1).filter(near).collect();
+        assert!(near.is_empty(), "{near:?}");
+    }
+
+    /// Code that reports nothing does not pass.
+    #[test]
+    fn nothing_to_compare_is_not_a_pass() {
+        let silent = LiveComparison {
+            heap_bytes: 0,
+            dead_bytes: 0,
+            ..off(true, 0, 0)
+        };
+        assert_eq!(silent.text().matches("NOTE").count(), 2);
+        assert_eq!(silent.fine(), Some(true));
+        let silent = LiveComparison {
+            decisions: 0,
+            same_decisions: 0,
+            ..silent
+        };
+        assert_eq!(silent.text().matches("NOTE").count(), 3);
+        assert_eq!(silent.fine(), None);
+        assert!(silent.detail().contains("neither memory nor decisions"));
     }
 }

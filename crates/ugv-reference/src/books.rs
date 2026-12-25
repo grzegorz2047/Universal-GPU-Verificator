@@ -774,6 +774,11 @@ impl Books {
             if kind == AccessKind::WriteAll {
                 slot.old_bytes = 0;
             }
+        } else if self.config.bug == Some(Bug::DiscardedUploadTrusted)
+            && kind == AccessKind::WriteAll
+            && let Some(slot) = &mut r.slot
+        {
+            slot.old_bytes = 0;
         }
         if r.open == 0
             && std::mem::take(&mut r.parked)

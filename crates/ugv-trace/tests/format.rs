@@ -440,11 +440,13 @@ fn shared_queues_have_a_long_job_second_pins_and_overwrites() {
 /// Uses can wait for their submission for seconds, or never get there.
 #[test]
 fn streaming_holds_work_back_and_throws_some_away() {
-    let (mut held, mut discarded) = (0, 0);
+    let (mut held, mut discarded, mut uploads, mut twice) = (0, 0, 0, 0);
     for seed in [1, 4, 7, 10, 13, 16] {
         let settings = Streaming::quick(seed);
         assert_eq!(settings.layout.queues, 3);
         let mut since = None;
+        let mut uploading = false;
+        let mut pinned = None;
         for r in streaming(settings).records() {
             match r.what {
                 Input::FirstUse { queue, .. } if queue.0 == 2 => {
@@ -453,13 +455,22 @@ fn streaming_holds_work_back_and_throws_some_away() {
                 Input::Submitted { queue, .. } if queue.0 == 2 => {
                     held += u32::from(since.take().is_some_and(|t| r.at_ns - t > 2_000_000_000));
                 }
-                Input::Discarded { .. } => {
+                Input::Discarded { queue } if queue.0 == 2 => {
                     discarded += 1;
                     since = None;
+                }
+                Input::WholeUpload { queue, .. } if queue.0 == 1 => uploading = true,
+                Input::Submitted { queue, .. } if queue.0 == 1 => uploading = false,
+                Input::Discarded { .. } => {
+                    uploads += u32::from(std::mem::take(&mut uploading));
+                }
+                Input::Pinned { id } => {
+                    twice += u32::from(pinned.replace(id) == Some(id));
                 }
                 _ => {}
             }
         }
     }
     assert!(held > 0 && discarded > 0, "{held}, {discarded}");
+    assert!(uploads > 0 && twice > 0, "{uploads}, {twice}");
 }
