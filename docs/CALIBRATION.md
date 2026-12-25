@@ -91,27 +91,27 @@ same submission, which looks like a move.
 A recording is judged without running any code, so what it says about command lists and
 slots matters. The author of the judge wrote random programs that know themselves what they
 did wrong. They have up to three open lists for a queue, submit lists again, throw some
-away, move resources, and get memory late or not at all. Half of them last longer than 2 s,
-so that rule 3 has something to check. Some use a submission number again, write one
-`fence-completed` for each list, do not measure `delay_ns`, or name a slot that does not
-exist. A test runs 2,000 of them, and 200,000 correct and 200,000 careless ones were run
+away, move resources, have several slots for one resource, and get memory late or not at all.
+Half of them last longer than 2 s, so that rule 3 has something to check. Some use the `id` of
+a resource or a submission number again, write one `fence-completed` for each list, round
+`delay_ns` or do not measure it, or name a wrong slot, list or queue. A test runs 2,000 of them, and 200,000 correct and 200,000 careless ones were run
 once for each recording:
 
 | Recorded | Rule | Correct programs blamed | With open cases | Careless programs that broke the rule | Named with certainty | Open cases only |
 |---|---|---|---|---|---|---|
-| `list` and `slot-used` | 1 | 0 | 11,837 | 60,436 | 57,637 | 2,799 |
-| | 3 | 0 | 1,387 | 7,540 | 7,291 | 249 |
-| `list` | 1 | 0 | 72,492 | 60,808 | 31,168 | 29,640 |
-| | 3 | 0 | 10,413 | 7,668 | 6,530 | 1,138 |
-| neither | 1 | 0 | 96,739 | 37,678 | 14,444 | 23,234 |
-| | 3 | 0 | 8,097 | 11,138 | 7,747 | 3,391 |
+| `list` and `slot-used` | 1 | 0 | 16,404 | 59,433 | 55,902 | 3,531 |
+| | 3 | 0 | 3,004 | 11,267 | 9,663 | 1,604 |
+| `list` | 1 | 0 | 81,647 | 59,629 | 28,864 | 30,765 |
+| | 3 | 0 | 17,235 | 11,256 | 7,579 | 3,677 |
+| neither | 1 | 0 | 104,563 | 36,170 | 14,017 | 22,153 |
+| | 3 | 0 | 12,875 | 15,233 | 9,104 | 6,129 |
 
-With both fields, the open cases come from the programs with wrong names, left out uses,
-completions that are not measured, or slots that are chosen late. No mistake was passed over
+With both fields, the open cases come from programs that name wrong slots, leave uses out, do
+not measure how long work took, use an `id` again, or choose slots late. No mistake was passed over
 without a word.
 
 A list that is submitted again and again costs memory only once. A recording of 1,000 uses in
-one list and 10,000 submissions needed 320 MB before, and needs 15 MB now.
+one list and 10,000 submissions needs 13 MiB. Before, it was 318 MiB.
 
 A second generator, by the author of the reference implementation, agrees: with both
 fields, none of 1,200 correct programs was blamed and none of 537 mistakes missed; with
@@ -147,6 +147,8 @@ reviewer. With correct code, 280 runs of this copy gave no alarm.
 | recorded work is protected by the grace period only | 165 of 280 |
 | the hold of a list that is thrown away is never dropped | 280 of 280 |
 | a resource whose last pin goes after its release is never queued | 140 of 280 |
+| only the last use of a submission gets the fence value | 264 of 280 |
+| closing one use of a resource drops all holds on it | 138 of 280 |
 
 Two were never named in 672 runs each: a pin does not bring a dead resource back, and
 neither does uncovering it. The resource then loses its slot although it is needed, which
@@ -200,7 +202,8 @@ repeated 48 times on each, eight of them at the same time in the end:
 |---|---|---|---|
 | held up as above | 288 | 288 | 576 |
 | not held up | 48 | 48 | 96 |
-| cut off while work is running | 96 | 96 | 192 |
+| cut off while work is running | 144 | 144 | 288 |
+| two lists submitted together, one much longer | 48 | 48 | 96 |
 
 A program that is not part of the repository chose at random instead: at one kind of moment,
 15 % of the threads were held up, for any time up to 7 ms. On Linux, with 24 runs of 3 s at
@@ -248,7 +251,7 @@ last if a thread is held up in between. Now each has its own. And if a thread re
 input between the answer of the code about its memory and the record of the snapshot, the
 snapshot stood behind that input. With threads held up there, dead memory at a snapshot
 differed now and then, by up to 0.94 MiB. The live run now asks again. Each of these has a
-test that holds up a thread there and fails without the fix.
+test that fails without the fix.
 
 **What cannot be compared exactly**, also for code that records its inputs:
 
@@ -264,8 +267,8 @@ test that holds up a thread there and fails without the fix.
 * Code that reads the clock after it has recorded an input. The replay has the recorded time,
   and the live run is already a little later. In a maintenance step it can be the other way
   round: a replay begins the step at the time of the last fence that it saw in the live run.
-  If a limit lies in between, the decision differs. This follows from the design, too. The reference implementation and the cache read the
-  clock, but neither records its inputs.
+  If a limit lies in between, the decision differs. This follows from the design, too. The
+  reference implementation and the cache read the clock, but neither records its inputs.
 
 All of them count as different; nothing is left out of the comparison for them.
 
