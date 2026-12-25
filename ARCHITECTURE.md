@@ -154,13 +154,15 @@ fn main() -> ExitCode {
 Now `calibrate`, `replay` and `compare` work with your code. Begin with
 `replay`, then run `calibrate`, which adds faults, 200 seeds and a run in real time.
 
-The run in real time is compared with its replay. Memory may differ by 3 % or by one
-heap, whichever is more; `--live-allow-mib` changes the fixed amount. If your allocator
-depends on which of two threads comes first, record the inputs under its lock: call
+The run in real time is compared with its replay. Dead memory may differ by 1 MiB
+(`--live-allow-mib`), and heaps by 3 % or by one heap, whichever is more. If your
+allocator depends on which of two threads comes first, record the inputs under its lock.
+Then the replay has to make every decision of the run in the same order, and the heaps
+may not differ at all. For that, call
 `Harness::inputs.record(input)` right after taking the lock, the same with
 `Input::Maintenance` in `maintain`, and return true from `Subject::records_inputs`. The
-region example does this ([`adapter.rs`](examples/attach-regions/src/adapter.rs)); what
-it changed is in [`docs/CALIBRATION.md`](docs/CALIBRATION.md).
+region example does this ([`adapter.rs`](examples/attach-regions/src/adapter.rs)); the
+measurements are in [`docs/CALIBRATION.md`](docs/CALIBRATION.md).
 
 ### 6. Mark the dangerous moments (optional)
 

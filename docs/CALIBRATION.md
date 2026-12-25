@@ -106,42 +106,44 @@ does not see within its rules.
 ## Replay against a run in real time ✓
 
 A run of 12 s with real threads is recorded and replayed. Heap and dead memory are
-compared at every snapshot (every 2 s). They may differ by 3 % or by a fixed amount,
-whichever is more. The amount is one heap (64 MiB here) unless `--live-allow-mib` says
-otherwise, and the report prints both. Four runs each, three programs at a time:
+compared at every snapshot (every 2 s), and all decisions with their order.
 
-| Code | Heap | Dead memory | Runs over 3 % | Runs over the limit |
-|---|---|---|---|---|
-| reference implementation | equal | up to 8.4 MiB (8.6 %) | 1 of 4 | 0 of 4 |
-| cache in `attach-gpu-alloc` | equal | up to 0.12 MiB (12.5 %) | 2 of 4 | 0 of 4 |
-| region allocator in `attach-regions` | equal | up to 0.06 MiB (0.01 %) | 0 of 4 | 0 of 4 |
-
-One heap is a generous limit. The cache never has as much dead memory at a snapshot, so
-for its dead memory the check says nothing; for the heaps of all three it does.
-
-**Recording inside the lock.** The recorder usually sits outside of the lock of the code
-under test. If two threads come within microseconds, the recording does not tell which
-of them got the lock first. The region allocator depends on that order, so it now
-records its inputs itself, under its lock. 36 runs each way:
-
-| | Outside the lock | Inside |
+| | Code that records its inputs itself | Other code |
 |---|---|---|
-| Runs whose replay made the same decisions in the same order (over 15,000) | 0 | **36** |
-| Runs with a difference at a snapshot | 16 | 10 |
-| Largest difference, heap | 64 MiB | none |
-| Largest difference, dead memory | 28 MiB | 24 MiB |
+| Decisions | all the same, in the same order | the number of equal ones is only printed |
+| Heap | no difference | 3 % or one heap, whichever is more |
+| Dead memory | 1 MiB (`--live-allow-mib`) | 1 MiB |
 
-So the differences in what the code does disappear. What remains is the moment of the
-snapshot: an input can arrive between the end of a maintenance step and the snapshot.
-The generated workload gives up 24 MiB at the very moment of the first snapshot, and
-sometimes these count already in one of the two runs. The limit of one heap allows that.
+If a figure never gets larger than its limit, the report says that the check means
+nothing for it.
 
-The lock alone was not enough on slower machines. In CI, the heap was still off by 64 MiB
-once. A fence can finish after a maintenance step was recorded and before the code looks
-at the fence. With a pause of 0.5 ms put in between, 6 of 6 runs differed from their
-replay. The recording does show such a fence, and a replayed step now sees fences that
-finished up to 1 ms after its beginning, if nothing else was recorded before them. After
-that, 8 of 8 runs with the pause made the same decisions.
+64 runs, up to eight at a time, half of them with only two cores and three other busy
+programs:
+
+| Code | Runs | All decisions the same | Largest difference, heap | Dead memory | Most dead memory |
+|---|---|---|---|---|---|
+| region allocator, records under its lock | 16 | **16** | none | none | 1,068 MiB |
+| the same, recorded outside the lock | 8 | 2 | none | none | 1,068 MiB |
+| reference implementation | 24 | 2 | none | none | 190 MiB |
+| cache in `attach-gpu-alloc` | 16 | 2 | none | none | 44 MiB |
+
+**Why the decisions.** Memory alone does not show that the order is lost: the second row
+would pass. If two threads come within microseconds, a recorder outside of the lock does
+not know which of them got the lock first. The region allocator depends on that order. A
+test makes the same comparison, and fails if the allocator records before it takes its
+lock, or if two inputs are swapped.
+
+**Why 1 MiB.** An input that arrives between the end of a maintenance step and the
+snapshot can count in one run and not in the other. Before the generated frames were
+moved away from the snapshots by 6 ms, 48 runs differed by up to 0.44 MiB for that
+reason. An earlier version allowed one heap (64 MiB) or 3 %, which would have passed
+every run from before the recording moved under the lock.
+
+**A fence in the middle of a step.** A fence can finish after a maintenance step was
+recorded and before the code looks at the fence. With a pause of 0.5 ms put in between,
+6 of 6 runs differed from their replay. The recording does show such a fence, and a
+replayed step sees fences that finished after its beginning, if nothing else was
+recorded before them.
 
 CI runs this check for the reference implementation and both examples.
 
@@ -154,3 +156,8 @@ attached. Rule 2 found both:
   not wait for the zeros.
 * It did not clear memory whose first use was an upload, although another queue could
   read the texture before the upload was submitted. This showed for some seeds only.
+
+The long job in `shared-queues` showed a third, by rule 3. The cache kept its dead
+textures in one list and stopped at the first one that had to wait. While one queue was
+busy for five seconds, everything that died after that waited as well, also what this
+queue had never used. A texture now waits only for the work that uses it.
