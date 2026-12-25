@@ -19,6 +19,9 @@ const AROUND: usize = 5;
 /// Without further runs, a difference has to be so many times the movement within a run.
 pub(crate) const MOVEMENTS: f64 = 4.0;
 
+/// How often chance alone makes a difference look like more than the scatter.
+pub(crate) const CHANCE: f64 = 0.01;
+
 /// The quantile 0.995 of Student's t for 1, 2, 3, … runs beyond the first one of each kind. The
 /// difference of two averages is within so many of its standard deviations in 99 of 100 cases,
 /// if there is no other difference than the scatter.
@@ -50,8 +53,8 @@ pub(crate) struct Sides {
     pub limits: Averages,
 }
 
-/// Puts runs of the same kind together: those of A, those of B, and those that could be both.
-pub(crate) fn between_runs(groups: &[Vec<&Averages>; 3]) -> Sides {
+/// Puts the runs of each side together, those of A and those of B.
+pub(crate) fn between_runs(groups: &[Vec<&Averages>; 2]) -> Sides {
     let known = |group: &[&Averages], i: usize| -> Vec<f64> {
         group.iter().filter_map(|run| run[i]).collect()
     };
@@ -104,11 +107,7 @@ mod tests {
     fn the_scatter_is_the_deviation_within_the_groups() {
         let run = |value: f64| vec![Some(value); STEPS];
         let runs = [10.0, 12.0, 100.0, 102.0].map(run);
-        let groups = [
-            vec![&runs[0], &runs[1]],
-            vec![&runs[2], &runs[3]],
-            Vec::new(),
-        ];
+        let groups = [vec![&runs[0], &runs[1]], vec![&runs[2], &runs[3]]];
         let sides = between_runs(&groups);
         assert_eq!(
             (sides.means[0][7], sides.means[1][7]),
@@ -117,7 +116,7 @@ mod tests {
         // The deviation of one run is the square root of 2, and that of the difference of two
         // averages of two runs is the same.
         assert!((sides.limits[50].unwrap() - 2f64.sqrt() * 9.925).abs() < 1e-9);
-        let alone = [vec![&runs[0]], vec![&runs[2]], Vec::new()];
+        let alone = [vec![&runs[0]], vec![&runs[2]]];
         assert_eq!(between_runs(&alone).limits[0], None);
         assert!((1..100).all(|further| quantile(further + 1) <= quantile(further)));
     }

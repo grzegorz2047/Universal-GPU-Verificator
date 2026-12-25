@@ -1,13 +1,16 @@
 //! What two runs have in common, and where they part.
 
-use crate::curve::{Curve, STEPS};
+use crate::curve::{Curve, Point, STEPS};
 use crate::read::{Better, Kind, Run, Series};
-use crate::scatter::{Averages, Basis, MOVEMENTS, Sides, between_runs};
+use crate::scatter::{Averages, Basis, CHANCE, MOVEMENTS, Sides, between_runs};
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Two runs part if they differ in at least so many steps at the end.
 const LASTING: usize = 3;
+
+/// A difference that goes away again is reported if it lasts for so many steps.
+const PASSING: usize = 10;
 
 /// About how many rows the table has.
 const ROWS: f64 = 8.0;
@@ -31,8 +34,10 @@ pub struct Comparison {
 pub struct Report {
     /// The two runs.
     pub runs: [RunReport; 2],
-    /// Further runs of the same kind as A, as B, and as both.
-    pub further: [Vec<String>; 3],
+    /// Further runs of the same kind as A, and as B.
+    pub further: [Vec<String>; 2],
+    /// Further runs with other settings than their side, and which ones.
+    pub other_settings: Vec<(String, Vec<String>)>,
     /// What measures the progress.
     pub axis: String,
     /// The unit of the axis.
@@ -49,8 +54,38 @@ pub struct Report {
     pub not_compared: Vec<(String, String)>,
     /// All figures that were compared.
     pub figures: Vec<FigureReport>,
+    /// How many of them were checked for a difference.
+    pub checked: usize,
+    /// How many differences chance alone would give among them, if that is known.
+    pub by_chance: Option<f64>,
     /// The marks of both runs.
     pub marks: Vec<MarkReport>,
+    /// The last and the extreme values of each run by itself. They are not compared.
+    pub ends: [Vec<EndReport>; 2],
+}
+
+/// The last and the extreme values of a figure over a whole run.
+#[derive(Debug, Serialize)]
+pub struct EndReport {
+    /// The name of the figure.
+    pub name: String,
+    /// The last value.
+    pub last: Extreme,
+    /// The lowest and the highest value. Only for a level.
+    pub range: Option<[Extreme; 2]>,
+}
+
+/// A value and when it was reached for the first time.
+#[derive(Clone, Copy, Debug, Serialize)]
+pub struct Extreme {
+    /// The value.
+    pub value: f64,
+    /// The seconds since the beginning.
+    pub seconds: f64,
+    /// The progress, if it is known at that time.
+    pub progress: Option<f64>,
+    /// The last progress that is known before that.
+    pub after: Option<f64>,
 }
 
 /// One run.
@@ -122,8 +157,10 @@ pub struct FigureReport {
     pub basis: Basis,
     /// Whether enough was measured to tell if the two part.
     pub judged: bool,
-    /// Where they part, if they do.
-    pub parting: Option<Parting>,
+    /// Where they part, if they do: from here to the end, they differ.
+    pub parting: Option<Stretch>,
+    /// The longest difference that went away again.
+    pub passing: Option<Stretch>,
     /// A lasting difference that is larger than this would have been noticed.
     pub noticeable: Option<f64>,
     /// What is missing in each run.
@@ -143,14 +180,16 @@ pub struct Row {
     pub ranges: [Option<(f64, f64)>; 2],
 }
 
-/// Where two runs part.
+/// A stretch of the axis in which two runs differ by more than the scatter.
 #[derive(Debug, Serialize)]
-pub struct Parting {
-    /// From here on they differ.
+pub struct Stretch {
+    /// Where it begins.
     pub from: f64,
+    /// Where it ends.
+    pub to: f64,
     /// They were last seen together here, if there is a gap before `from`.
     pub gap_since: Option<f64>,
-    /// How much larger B is on average from there on, with its further runs, if there are any.
+    /// How much larger B is there on average, with its further runs, if there are any.
     pub difference: f64,
     /// The same in per cent of A, if A is not 0.
     pub percent: Option<f64>,
@@ -278,11 +317,18 @@ impl Progress {
         Ok(Self { curve, first, last })
     }
 
+    /// The progress at a time, if it is known, and the last one that is known before that.
+    fn at(&self, t: f64) -> (Option<f64>, Option<f64>) {
+        let before = self.curve.index(t).checked_sub(1);
+        let before = before.map(|before| self.curve.points[before].y);
+        (self.curve.at(t), before)
+    }
+
     /// The pauses up to `to`, the longest ones first.
     fn pauses(&self, to: f64) -> Vec<Pause> {
         let points = &self.curve.points;
         let still = points.chunk_by(|a, b| a.y == b.y);
-        let pause = |points: &[crate::curve::Point]| Pause {
+        let pause = |points: &[Point]| Pause {
             at: points[0].y,
             seconds: points[points.len() - 1].x - points[0].x,
         };
@@ -295,9 +341,8 @@ impl Progress {
     }
 }
 
-/// Compares `a` with `b`. `further` runs tell how much runs of the same kind differ; each
-/// belongs to the side with the same settings. `axis` is the name of a total, or `time`;
-/// without it, the files have to name one.
+/// Compares `a` with `b`. The `further` runs of A and of B tell how much runs of the same kind
+/// differ. `axis` is the name of a total, or `time`; without it, the files have to name one.
 ///
 /// # Errors
 ///
@@ -305,7 +350,7 @@ impl Progress {
 pub fn compare(
     a: &Run,
     b: &Run,
-    further: &[Run],
+    further: [&[Run]; 2],
     axis: Option<&str>,
 ) -> Result<Comparison, String> {
     let axis = choose_axis([a, b], axis)?;
@@ -319,9 +364,8 @@ pub fn compare(
             a.first, a.last, b.first, b.last
         ));
     }
-    let groups = sort_by_kind([a, b], further)?;
     let mut of_further = BTreeMap::new();
-    for run in groups.iter().flatten() {
+    for run in further.iter().copied().flatten() {
         let twice = [&a.file, &b.file].contains(&&run.file);
         let last = of_further.insert(run.file.as_str(), Progress::new(run, &axis)?);
         if twice || last.is_some() {
@@ -347,9 +391,8 @@ pub fn compare(
                 pauses,
             }
         }),
-        further: groups
-            .each_ref()
-            .map(|runs| runs.iter().map(|run| run.file.clone()).collect()),
+        further: further.map(|runs| runs.iter().map(|run| run.file.clone()).collect()),
+        other_settings: other_settings([a, b], further),
         axis_unit: if axis == TIME {
             Some("s".to_owned())
         } else {
@@ -361,7 +404,11 @@ pub fn compare(
         only_in: Default::default(),
         not_compared: Vec::new(),
         figures: Vec::new(),
+        checked: 0,
+        by_chance: None,
         marks: marks([a, b], &progress),
+        ends: [(a, &progress[0]), (b, &progress[1])]
+            .map(|(run, progress)| ends(run, &axis, progress)),
         axis,
     };
     let mut curves = Vec::new();
@@ -396,9 +443,9 @@ pub fn compare(
             known(along(a, &progress[0])?),
             known(along(b, &progress[1])?),
         ];
-        let mut others: [Vec<Averages>; 3] = Default::default();
-        for (runs, others) in groups.iter().zip(&mut others) {
-            for run in runs {
+        let mut others: [Vec<Averages>; 2] = Default::default();
+        for (runs, others) in further.iter().zip(&mut others) {
+            for run in *runs {
                 let curve = along(run, &of_further[run.file.as_str()])?;
                 others.extend(curve.map(|curve| curve.averages(from, to)));
             }
@@ -421,9 +468,9 @@ pub fn compare(
             ..Curve::default()
         };
         let pair = progress.each_ref().map(time);
-        let mut others: [Vec<Averages>; 3] = Default::default();
-        for (runs, others) in groups.iter().zip(&mut others) {
-            let averages = |run: &&Run| time(&of_further[run.file.as_str()]).averages(from, to);
+        let mut others: [Vec<Averages>; 2] = Default::default();
+        for (runs, others) in further.iter().zip(&mut others) {
+            let averages = |run: &Run| time(&of_further[run.file.as_str()]).averages(from, to);
             others.extend(runs.iter().map(averages));
         }
         report.figures.push(FigureReport {
@@ -434,11 +481,15 @@ pub fn compare(
         });
         curves.push(pair);
     }
+    let checked = || report.figures.iter().filter(|figure| figure.judged);
+    report.checked = checked().count();
+    let known = checked().all(|figure| figure.basis == Basis::BetweenRuns);
+    report.by_chance = known.then_some(report.checked as f64 * CHANCE);
     Ok(Comparison { report, curves })
 }
 
-fn turned(point: crate::curve::Point) -> crate::curve::Point {
-    crate::curve::Point {
+fn turned(point: Point) -> Point {
+    Point {
         x: point.y,
         y: point.x,
         ..point
@@ -482,33 +533,33 @@ fn choose_axis(runs: [&Run; 2], given: Option<&str>) -> Result<String, String> {
     })
 }
 
-/// Those of the same kind as A, as B, and as both.
-fn sort_by_kind<'a>(runs: [&Run; 2], further: &'a [Run]) -> Result<[Vec<&'a Run>; 3], String> {
-    let mut groups: [Vec<&Run>; 3] = Default::default();
+/// Gives each further run to the side with the same settings.
+///
+/// # Errors
+///
+/// If the settings of a run fit both sides or none.
+pub fn sort_by_settings(a: &Run, b: &Run, further: Vec<Run>) -> Result<[Vec<Run>; 2], String> {
+    let mut sides: [Vec<Run>; 2] = Default::default();
     for run in further {
-        let group = match runs.map(|side| side.settings == run.settings) {
-            [true, true] => 2,
+        let side = match [a, b].map(|side| side.settings == run.settings) {
             [true, false] => 0,
             [false, true] => 1,
-            [false, false] => {
-                let other = |side: &Run| {
-                    let differ = settings([side, run]);
-                    let names: Vec<String> =
-                        differ.iter().map(|s| format!("`{}`", s.name)).collect();
-                    names.join(", ")
+            [both, _] => {
+                let fits = if both {
+                    "both A and B"
+                } else {
+                    "neither A nor B"
                 };
                 return Err(format!(
-                    "{}: a further run needs the same settings as A or as B. Different from A: \
-                     {}; from B: {}",
-                    run.file,
-                    other(runs[0]),
-                    other(runs[1])
+                    "{}: its settings are those of {fits}, so it is not clear to which side it \
+                     belongs. Use --same-a or --same-b instead of --same",
+                    run.file
                 ));
             }
         };
-        groups[group].push(run);
+        sides[side].push(run);
     }
-    Ok(groups)
+    Ok(sides)
 }
 
 fn settings(runs: [&Run; 2]) -> Vec<SettingReport> {
@@ -544,6 +595,51 @@ fn differ(a: &Series, b: &Series) -> Option<String> {
     other.then(|| "more is better in one run and less in the other".to_owned())
 }
 
+/// Further runs whose settings are not those of their side.
+fn other_settings(runs: [&Run; 2], further: [&[Run]; 2]) -> Vec<(String, Vec<String>)> {
+    let mut found = Vec::new();
+    for (side, further) in runs.iter().zip(further) {
+        for run in further {
+            let names: Vec<String> = settings([side, run]).into_iter().map(|s| s.name).collect();
+            if !names.is_empty() {
+                found.push((run.file.clone(), names));
+            }
+        }
+    }
+    found
+}
+
+/// The last and the extreme values of all figures but the axis, over the whole run.
+fn ends(run: &Run, axis: &str, progress: &Progress) -> Vec<EndReport> {
+    let mut ends = Vec::new();
+    for (name, series) in run.figures.iter().filter(|(name, _)| *name != axis) {
+        let points = Curve::of_time(series, run.known_for).points;
+        let extreme = |point: &Point| {
+            let (at, after) = progress.at(point.x);
+            Extreme {
+                value: point.y,
+                seconds: point.x,
+                progress: at,
+                after,
+            }
+        };
+        let Some(last) = points.last().map(extreme) else {
+            continue;
+        };
+        // The first one of equal values.
+        let low = points.iter().min_by(|a, b| a.y.total_cmp(&b.y));
+        let high = points.iter().rev().max_by(|a, b| a.y.total_cmp(&b.y));
+        let level = series.about.kind.unwrap_or(Kind::Level) == Kind::Level;
+        let range = low.zip(high).filter(|_| level);
+        ends.push(EndReport {
+            name: name.clone(),
+            last,
+            range: range.map(|(low, high)| [extreme(low), extreme(high)]),
+        });
+    }
+    ends
+}
+
 fn marks(runs: [&Run; 2], progress: &[Progress; 2]) -> Vec<MarkReport> {
     let mut found: Vec<MarkReport> = Vec::new();
     for (side, run) in runs.iter().enumerate() {
@@ -566,17 +662,34 @@ fn marks(runs: [&Run; 2], progress: &[Progress; 2]) -> Vec<MarkReport> {
                 found.len() - 1
             });
             found[i].seconds[side] = Some(*t);
-            let curve = &progress[side].curve;
-            found[i].progress[side] = curve.at(*t);
-            let before = curve.index(*t).checked_sub(1);
-            found[i].after[side] = before.map(|before| curve.points[before].y);
+            (found[i].progress[side], found[i].after[side]) = progress[side].at(*t);
         }
     }
     found
 }
 
+/// The number of a step, both averages, and how large the difference has to be.
+type Known = (usize, f64, f64, f64);
+
+/// Sums up steps in which the runs differ. `before` is the first step after the last known one.
+fn stretch(steps: &[Known], before: usize, (from, to): (f64, f64)) -> Stretch {
+    let edge = |i: usize| from + (to - from) * (i as f64 / STEPS as f64);
+    let mean = |value: fn(&Known) -> f64| steps.iter().map(value).sum::<f64>() / steps.len() as f64;
+    let difference = mean(|(_, a, b, _)| b - a);
+    let of_a = mean(|(_, a, ..)| *a);
+    let first = steps[0].0;
+    Stretch {
+        from: edge(first),
+        to: edge(steps[steps.len() - 1].0 + 1),
+        gap_since: (before < first).then(|| edge(before)),
+        difference,
+        percent: (of_a != 0.0).then(|| difference / of_a.abs() * 100.0),
+        scatter: mean(|(.., scatter)| *scatter),
+    }
+}
+
 /// Everything about a figure but its name and what the files say about it.
-fn figure(pair: &[Curve; 2], further: &[Vec<Averages>; 3], range: (f64, f64)) -> FigureReport {
+fn figure(pair: &[Curve; 2], further: &[Vec<Averages>; 2], range: (f64, f64)) -> FigureReport {
     let (from, to) = range;
     let averages = pair.each_ref().map(|curve| curve.averages(from, to));
     let mut groups = further
@@ -594,34 +707,30 @@ fn figure(pair: &[Curve; 2], further: &[Vec<Averages>; 3], range: (f64, f64)) ->
         let moves = pair.each_ref().map(|curve| curve.movement(from, to));
         scatter.fill(Some(moves[0].max(moves[1]) * MOVEMENTS));
     }
-    let known: Vec<(usize, f64, f64, f64)> = (0..STEPS)
+    let known: Vec<Known> = (0..STEPS)
         .filter_map(|i| Some((i, means[0][i]?, means[1][i]?, scatter[i]?)))
         // Rounding is no difference.
         .map(|(i, a, b, scatter)| (i, a, b, scatter.max(a.abs().max(b.abs()) * 1e-9)))
         .collect();
-    let last_sign = known.last().map(|(_, a, b, _)| b > a);
-    let differs =
-        |(_, a, b, s): &&(usize, f64, f64, f64)| (b - a).abs() > *s && Some(b > a) == last_sign;
-    let lasting = known.iter().rev().take_while(differs).count();
-    let (together, apart) = known.split_at(known.len() - lasting);
-    let parting = (lasting >= LASTING).then(|| {
-        let edge = |i: usize| from + (to - from) * (i as f64 / STEPS as f64);
-        let count = apart.len() as f64;
-        let mean = |value: fn(&(usize, f64, f64, f64)) -> f64| {
-            apart.iter().map(value).sum::<f64>() / count
-        };
-        let difference = mean(|(_, a, b, _)| b - a);
-        let of_a = mean(|(_, a, ..)| *a);
-        let first = apart[0].0;
-        let before = together.last().map_or(0, |(i, ..)| i + 1);
-        Parting {
-            from: edge(first),
-            gap_since: (before < first).then(|| edge(before)),
-            difference,
-            percent: (of_a != 0.0).then(|| difference / of_a.abs() * 100.0),
-            scatter: mean(|(.., scatter)| *scatter),
+    // Neighbouring steps with a difference to the same side.
+    let side = |step: &Known| {
+        let (_, a, b, scatter) = *step;
+        ((b - a).abs() > scatter).then_some(b > a)
+    };
+    let mut stretches = Vec::new();
+    let mut before = 0;
+    for steps in known.chunk_by(|one, next| side(one) == side(next)) {
+        if side(&steps[0]).is_some() {
+            stretches.push((stretch(steps, before, range), steps.len()));
         }
-    });
+        before = steps[steps.len() - 1].0 + 1;
+    }
+    let differ_at_the_end = known.last().is_some_and(|last| side(last).is_some());
+    let last = stretches.pop_if(|_| differ_at_the_end);
+    let parting = last.filter(|(_, steps)| *steps >= LASTING);
+    let passing = stretches.into_iter().filter(|(_, steps)| *steps >= PASSING);
+    // The first one of those with the same length.
+    let passing = passing.rev().max_by_key(|(_, steps)| *steps);
     let at = |at: f64| Row {
         at,
         values: pair.each_ref().map(|curve| curve.at(at)),
@@ -635,7 +744,8 @@ fn figure(pair: &[Curve; 2], further: &[Vec<Averages>; 3], range: (f64, f64)) ->
         rows: points(from, to).into_iter().map(at).collect(),
         basis,
         judged: known.len() >= LASTING,
-        parting,
+        parting: parting.map(|(stretch, _)| stretch),
+        passing: passing.map(|(stretch, _)| stretch),
         noticeable: known.iter().map(|(.., scatter)| *scatter).reduce(f64::max),
         gaps: pair.each_ref().map(|curve| gaps(curve, range)),
         steps: Steps {

@@ -1,6 +1,6 @@
 //! The report as text.
 
-use crate::compare::{Comparison, FigureReport, Gaps, Parting, Report, RunReport};
+use crate::compare::{Comparison, FigureReport, Gaps, Report, RunReport, Stretch};
 use crate::curve::STEPS;
 use crate::read::{Better, Kind};
 use crate::scatter::Basis;
@@ -12,8 +12,8 @@ const LIMITS: [&str; 5] = [
     "it knows only what the program wrote down, and not what happened between two samples",
     "nothing is said about what comes after the end of the shorter run",
     "an equal picture or equal work is not checked, only equal progress on the axis",
-    "a difference that does not last until the end of the compared part is not reported as one; \
-     look at the table and the curves for those",
+    "of the differences that go away again, it names only the longest one, and none that is \
+     shorter than a tenth of the compared part",
 ];
 
 /// So many decimals that a value of this size has about four digits.
@@ -96,38 +96,48 @@ impl FigureReport {
             Basis::BetweenRuns => "",
             Basis::WithinOneRun => " within one run",
         };
-        let Some(parting) = &self.parting else {
-            let noticeable = self.noticeable.map(short).unwrap_or_default();
-            return format!(
-                "no difference that can be told from the scatter{within}; one of more than \
-                 {noticeable} that lasts would show"
-            );
-        };
-        let Parting {
-            from, difference, ..
-        } = *parting;
-        let mut text = if from <= report.compared.0 {
-            "from the beginning".to_owned()
+        let mut parts = Vec::new();
+        if let Some(parting) = &self.parting {
+            let from = if parting.from <= report.compared.0 {
+                "from the beginning".to_owned()
+            } else {
+                format!("from {} on", report.at(parting.from))
+            };
+            parts.push(from + &self.difference(parting, report, "is", within));
         } else {
-            format!("from {} on", report.at(from))
-        };
-        if let Some(since) = parting.gap_since {
-            let _ = write!(
-                text,
-                ", or earlier: nothing is known since {}",
-                report.at(since)
-            );
+            let noticeable = self.noticeable.map(short).unwrap_or_default();
+            parts.push(format!(
+                "no difference that can be told from the scatter{within} lasts until the end; one \
+                 of more than {noticeable} would show"
+            ));
         }
+        if let Some(passing) = &self.passing {
+            let (from, to) = (report.at(passing.from), report.at(passing.to));
+            let difference = self.difference(passing, report, "was", within);
+            parts.push(format!(
+                "from {from} to {to}{difference}. Later the two were together again"
+            ));
+        }
+        parts.join(". Also ")
+    }
+
+    /// How much two runs differ in a stretch.
+    fn difference(&self, stretch: &Stretch, report: &Report, is: &str, within: &str) -> String {
+        let mut text = String::new();
+        if let Some(since) = stretch.gap_since {
+            let since = report.at(since);
+            let _ = write!(text, ", or earlier: nothing is known since {since}");
+        }
+        let difference = stretch.difference;
         let side = if difference > 0.0 { "higher" } else { "lower" };
         let _ = write!(
             text,
-            ": B is {side} by {} on average ({})",
+            ": B {is} {side} by {} on average ({})",
             short(difference.abs()),
-            percent(parting.percent)
+            percent(stretch.percent)
         );
         if let Some(better) = self.better {
-            let more = difference > 0.0;
-            let good = more == (better == Better::More);
+            let good = (difference > 0.0) == (better == Better::More);
             text.push_str(if good {
                 ", which is better"
             } else {
@@ -135,11 +145,8 @@ impl FigureReport {
             });
         }
         // As exact as the difference, and no more.
-        let scatter = number(parting.scatter, decimals(difference));
-        let _ = write!(
-            text,
-            ". A difference of more than {scatter} is more than the scatter{within}"
-        );
+        let scatter = number(stretch.scatter, decimals(difference));
+        let _ = write!(text, ". The scatter{within} explains up to {scatter}");
         text
     }
 }
@@ -234,6 +241,12 @@ impl Report {
                 ));
             }
         }
+        for (file, names) in &self.other_settings {
+            let names = names.join(", ");
+            warnings.push(format!(
+                "{file} counts as a run of the same kind, but it has other settings: {names}."
+            ));
+        }
         let [a, b] = self.runs.each_ref().map(|run| run.progress.0);
         if (a - b).abs() > (self.compared.1 - self.compared.0) / STEPS as f64 {
             warnings.push(format!(
@@ -252,11 +265,10 @@ impl Report {
         for (letter, run) in ["A", "B"].iter().zip(&self.runs) {
             facts.extend(run.notes.iter().map(|note| format!("{letter}: {note}")));
         }
-        let of = ["as A", "as B", "as both"];
-        for (runs, of) in self.further.iter().zip(of) {
+        for (runs, of) in self.further.iter().zip(["A", "B"]) {
             if !runs.is_empty() {
                 facts.push(format!(
-                    "Further runs of the same kind {of}: {}",
+                    "Further runs of the same kind as {of}: {}",
                     runs.join(", ")
                 ));
             }
@@ -300,16 +312,57 @@ impl Report {
         missing
     }
 
-    /// What section 3 is about if there are further runs.
-    pub(crate) fn judged_by(&self) -> Option<String> {
-        let [a, b, both] = self.further.each_ref().map(Vec::len);
-        if a + b > 0 {
-            let (a, b) = (a + 1, b + 1);
-            return Some(format!(
-                "By the averages of the runs of each side, {a} and {b}:"
-            ));
+    /// How the figures were checked.
+    pub(crate) fn checked(&self) -> String {
+        let count = self.checked;
+        let figures = if count == 1 { "figure" } else { "figures" };
+        let mut text = format!("{count} {figures} checked. ");
+        let [a, b] = self.further.each_ref().map(|runs| runs.len() + 1);
+        let _ = match self.by_chance {
+            Some(differences) => write!(
+                text,
+                "Each one is judged by the averages of the runs of its side, {a} of A and {b} of \
+                 B. Chance alone would give about {} differences.",
+                short(differences)
+            ),
+            None => write!(
+                text,
+                "How many differences chance alone would give is not known, because the scatter \
+                 between runs is not."
+            ),
+        };
+        text
+    }
+
+    /// The last and the extreme values of a run, with their head.
+    pub(crate) fn end_table(&self, side: usize) -> Vec<Vec<String>> {
+        let head = ["", "last", "at", "lowest", "at", "highest", "at"];
+        let mut rows = vec![head.map(str::to_owned).to_vec()];
+        for end in &self.ends[side] {
+            let extremes = [
+                Some(end.last),
+                end.range.map(|r| r[0]),
+                end.range.map(|r| r[1]),
+            ];
+            let most = extremes.iter().flatten().map(|e| e.value.abs());
+            let decimals = decimals(most.fold(0.0, f64::max));
+            let mut cells = vec![end.name.clone()];
+            for extreme in extremes.into_iter().flatten() {
+                cells.push(number(extreme.value, decimals));
+                cells.push(self.place(extreme.progress, extreme.after));
+            }
+            rows.push(cells);
         }
-        (both > 0).then(|| "By A and B alone:".to_owned())
+        rows
+    }
+
+    /// The progress at some moment, as far as it is known.
+    fn place(&self, progress: Option<f64>, after: Option<f64>) -> String {
+        match (progress, after) {
+            (Some(at), _) => self.at(at),
+            (None, Some(last)) => format!("after {}", self.at(last)),
+            (None, None) => "unknown".to_owned(),
+        }
     }
 
     /// How far apart two values can be.
@@ -400,11 +453,9 @@ impl Report {
         for mark in &self.marks {
             let mut cells = vec![mark.name.clone()];
             for (side, t) in mark.seconds.iter().enumerate() {
-                cells.push(match (mark.progress[side], mark.after[side], t) {
-                    (Some(at), ..) => self.at(at),
-                    (None, Some(last), Some(_)) => format!("after {}", self.at(last)),
-                    (None, None, Some(_)) => "unknown".to_owned(),
-                    (None, _, None) => "not reached".to_owned(),
+                cells.push(match t {
+                    Some(_) => self.place(mark.progress[side], mark.after[side]),
+                    None => "not reached".to_owned(),
                 });
                 cells.push(t.map_or("-".to_owned(), |t| format!("{t:.1} s")));
             }
@@ -433,6 +484,11 @@ impl Report {
                 run.paused_seconds,
                 longest.join(", ")
             ));
+        }
+        if self.runs.iter().any(|run| !run.pauses.is_empty()) {
+            let first = "Where it stood still, the first value counts: what the run had when it \
+                         got there. The lowest and highest values after that include all.";
+            lines.push(first.to_owned());
         }
         lines
     }
@@ -521,9 +577,7 @@ impl Comparison {
             line(&table(&figure.table(r)));
         }
         line("3. WHERE THEY PART");
-        if let Some(judged) = r.judged_by() {
-            line(&format!("  {judged}"));
-        }
+        line(&format!("  {}", r.checked()));
         for figure in &r.figures {
             line(&format!("  {}: {}", figure.name, figure.verdict(r)));
         }
@@ -536,7 +590,13 @@ impl Comparison {
         for pause in r.pauses() {
             line(&format!("  {pause}"));
         }
-        line("\n5. WHAT WAS NOT MEASURED");
+        line("\n5. HOW EACH RUN ENDED");
+        line("  Each run by itself, over its whole length. This is not compared.");
+        for (side, letter) in ["A", "B"].iter().enumerate() {
+            line(&format!("  {letter}: {}", r.runs[side].end()));
+            line(table(&r.end_table(side)).trim_end_matches('\n'));
+        }
+        line("\n6. WHAT WAS NOT MEASURED");
         let missing = r.missing();
         if missing.is_empty() {
             line("  There are no gaps in the compared part.");

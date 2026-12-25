@@ -12,7 +12,7 @@
 //!     let text = format!("{first}\n{}\n", lines.join("\n"));
 //!     ugv_runs::Run::read("example", text.as_bytes(), None).unwrap()
 //! };
-//! let comparison = ugv_runs::compare(&run(100), &run(80), &[], None).unwrap();
+//! let comparison = ugv_runs::compare(&run(100), &run(80), [&[], &[]], None).unwrap();
 //! assert_eq!(comparison.report.figures[0].parting.as_ref().unwrap().difference, -20.0);
 //! ```
 
@@ -24,8 +24,8 @@ mod scatter;
 mod text;
 
 pub use compare::{
-    Bound, Comparison, FigureReport, Gaps, MarkReport, Parting, Pause, Report, Row, RunReport,
-    SettingReport, Steps, compare,
+    Bound, Comparison, EndReport, Extreme, FigureReport, Gaps, MarkReport, Pause, Report, Row,
+    RunReport, SettingReport, Steps, Stretch, compare, sort_by_settings,
 };
 pub use read::{Better, Figure, Kind, Run};
 pub use scatter::Basis;

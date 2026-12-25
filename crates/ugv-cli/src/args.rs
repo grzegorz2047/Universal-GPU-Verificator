@@ -145,10 +145,16 @@ enum Runs {
         a: PathBuf,
         /// The second run.
         b: PathBuf,
-        /// More runs, each with the same settings as the first or the second one. They
-        /// tell how much two runs differ without any change.
-        #[arg(long, num_args = 1..)]
+        /// More runs of either side. They tell how much two runs differ without any
+        /// change. Each belongs to the side with the same settings.
+        #[arg(long, num_args = 1.., value_name = "FILE")]
         same: Vec<PathBuf>,
+        /// More runs of the first side, whatever their settings are.
+        #[arg(long, num_args = 1.., value_name = "FILE")]
+        same_a: Vec<PathBuf>,
+        /// More runs of the second side, whatever their settings are.
+        #[arg(long, num_args = 1.., value_name = "FILE")]
+        same_b: Vec<PathBuf>,
         /// The total that measures the progress, or `time` [default: what the files say].
         #[arg(long)]
         axis: Option<String>,
@@ -343,6 +349,8 @@ fn run(target: &dyn Target, command: Command) -> Result<bool, String> {
                     a,
                     b,
                     same,
+                    same_a,
+                    same_b,
                     axis,
                     fail_if,
                     json,
@@ -351,6 +359,7 @@ fn run(target: &dyn Target, command: Command) -> Result<bool, String> {
         } => runs::run(&runs::Request {
             sides: [a, b],
             same,
+            same_as: [same_a, same_b],
             axis,
             bounds: fail_if,
             json,

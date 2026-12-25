@@ -9,6 +9,7 @@ const SCRIPT: &str = include_str!("page.js");
 
 const STYLE: &str = "\
 .parting { stroke: var(--ink); stroke-width: 1; stroke-dasharray: 4 3; }
+.passing { fill: var(--grid); }
 .note { fill: var(--ink); font-size: 12px; }
 td:first-child, th:first-child { text-align: left; }
 .wide { overflow-x: auto; }
@@ -55,10 +56,11 @@ fn pieces(curve: &Curve, (from, to): (f64, f64)) -> Vec<Vec<(f64, f64)>> {
         }
         now.clear();
     };
-    let begin = curve.at(from).map(|y| (from, y));
-    flush(&mut now, true);
-    now.extend(begin);
     let (first, last) = (curve.index(from), curve.index(to));
+    flush(&mut now, true);
+    if curve.points.get(first).is_some_and(|point| point.x > from) {
+        now.extend(curve.at(from).map(|y| (from, y)));
+    }
     for point in &curve.points[first..last] {
         if !point.joined {
             flush(&mut now, false);
@@ -121,6 +123,19 @@ fn chart(report: &Report, figure: &FigureReport, curves: &[Curve; 2]) -> String 
         "<figure><figcaption>{title}</figcaption>\n<svg viewBox=\"0 0 {WIDTH} {HEIGHT}\" \
          role=\"img\" aria-label=\"{title} against {axis}\" tabindex=\"0\">\n"
     );
+    if let Some(passing) = &figure.passing {
+        let (left, right) = (scale.x(passing.from), scale.x(passing.to));
+        let _ = writeln!(
+            svg,
+            "<rect class=\"passing\" x=\"{left:.1}\" y=\"{TOP}\" width=\"{:.1}\" \
+             height=\"{:.1}\"/><text class=\"note\" x=\"{:.1}\" y=\"{:.1}\" \
+             text-anchor=\"middle\">apart for a while</text>",
+            right - left,
+            HEIGHT - TOP - BOTTOM,
+            f64::midpoint(left, right),
+            TOP - 4.0
+        );
+    }
     let places = decimals(step).saturating_sub(3);
     let mut tick = bottom;
     while tick <= top {
@@ -287,9 +302,7 @@ impl Comparison {
             page.push_str(&table(&figure.table(r)));
         }
         page.push_str("<div id=\"readout\" hidden></div>\n<h2>3. Where they part</h2>\n");
-        if let Some(judged) = r.judged_by() {
-            let _ = writeln!(page, "<p>{judged}</p>");
-        }
+        let _ = writeln!(page, "<p>{}</p>", r.checked());
         let verdict = |figure: &FigureReport| format!("{}: {}", figure.name, figure.verdict(r));
         page.push_str(&list(&r.figures.iter().map(verdict).collect::<Vec<_>>()));
         page.push_str("<h2>4. Marks and pauses</h2>\n");
@@ -299,7 +312,15 @@ impl Comparison {
             page.push_str(&table(&r.mark_table()));
         }
         page.push_str(&list(&r.pauses()));
-        page.push_str("<h2>5. What was not measured</h2>\n");
+        page.push_str(
+            "<h2>5. How each run ended</h2>\n<p>Each run by itself, over its whole length. This \
+             is not compared.</p>\n",
+        );
+        for (side, letter) in ["A", "B"].iter().enumerate() {
+            let _ = writeln!(page, "<h3>{letter}: {}</h3>", escape(r.runs[side].end()));
+            page.push_str(&table(&r.end_table(side)));
+        }
+        page.push_str("<h2>6. What was not measured</h2>\n");
         let mut missing = r.missing();
         if missing.is_empty() {
             missing.push("There are no gaps in the compared part.".to_owned());

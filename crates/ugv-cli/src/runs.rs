@@ -6,11 +6,13 @@ use serde::Serialize;
 use std::path::{Path, PathBuf};
 use ugv_core::Clock;
 use ugv_core::live::SystemClock;
-use ugv_runs::{Bound, Run, compare};
+use ugv_runs::{Bound, Run, compare, sort_by_settings};
 
 pub(crate) struct Request {
     pub sides: [PathBuf; 2],
     pub same: Vec<PathBuf>,
+    /// Those of the first and of the second side.
+    pub same_as: [Vec<PathBuf>; 2],
     pub axis: Option<String>,
     pub bounds: Vec<Bound>,
     pub json: Option<PathBuf>,
@@ -41,8 +43,15 @@ pub(crate) fn run(request: &Request) -> Result<bool, String> {
     let clock = SystemClock::new();
     let [a, b] = &request.sides;
     let (a, b) = (read(a)?, read(b)?);
-    let same: Result<Vec<Run>, String> = request.same.iter().map(|path| read(path)).collect();
-    let comparison = compare(&a, &b, &same?, request.axis.as_deref())?;
+    let all = |paths: &Vec<PathBuf>| -> Result<Vec<Run>, String> {
+        paths.iter().map(|path| read(path)).collect()
+    };
+    let mut further = sort_by_settings(&a, &b, all(&request.same)?)?;
+    for (further, paths) in further.iter_mut().zip(&request.same_as) {
+        further.extend(all(paths)?);
+    }
+    let further = further.each_ref().map(Vec::as_slice);
+    let comparison = compare(&a, &b, further, request.axis.as_deref())?;
     let mut fine = true;
     let mut exceeded = Vec::new();
     for bound in &request.bounds {
