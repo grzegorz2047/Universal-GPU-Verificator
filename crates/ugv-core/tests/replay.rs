@@ -8,6 +8,8 @@ use ugv_core::*;
 use ugv_trace::synth::{Streaming, streaming};
 use ugv_trace::*;
 
+const MS: Nanos = 1_000_000;
+
 /// The simplest code there is: a heap for every resource, and it waits for the
 /// GPU before it frees one.
 struct Naive {
@@ -230,6 +232,7 @@ fn a_forced_switch_runs_maintenance_on_another_thread() {
                 point: Some("here"),
                 first: 2,
                 every: 4,
+                inputs: 0,
             }],
             ..FaultPlan::default()
         },
@@ -241,6 +244,106 @@ fn a_forced_switch_runs_maintenance_on_another_thread() {
     let seen = seen.lock().unwrap();
     assert_eq!(seen.len(), expected);
     assert!(!seen.contains(&std::thread::current().id()));
+}
+
+/// At a point inside a maintenance step, another thread delivers the next inputs:
+/// in order, at their own times, each once, and none beyond the next step.
+#[test]
+fn a_forced_switch_delivers_inputs_during_maintenance() {
+    type Seen = Vec<(&'static str, u64, bool)>;
+    struct Pointed {
+        clock: Arc<dyn Clock>,
+        points: SyncPoints,
+        seen: Arc<Mutex<Seen>>,
+        test: std::thread::ThreadId,
+    }
+    impl Pointed {
+        fn note(&self, what: &'static str) {
+            let here = std::thread::current().id() == self.test;
+            let mut seen = self.seen.lock().unwrap();
+            seen.push((what, self.clock.now() / MS, here));
+        }
+    }
+    impl Subject for Pointed {
+        fn input(&self, input: &Input) {
+            self.note(match input {
+                Input::Pinned { .. } => "pin",
+                Input::Unpinned { .. } => "unpin",
+                _ => "other",
+            });
+            self.points.hit("ignored during a switch");
+        }
+        fn maintain(&self) {
+            self.note("decide");
+            self.points.hit("decided");
+            self.note("act");
+        }
+        fn memory(&self) -> MemoryReport {
+            MemoryReport::default()
+        }
+        fn finish(&self) {}
+    }
+    let file = r#"{"ugv":1}
+        {"t":0,"type":"resource-created","id":1,"desc":{"bytes":4096}}
+        {"t":0,"type":"first-use","id":1,"queue":0,"kind":"view"}
+        {"t":0,"type":"submitted","queue":0,"submission":1}
+        {"t":12000000,"type":"pinned","id":1}
+        {"t":13000000,"type":"unpinned","id":1}
+        {"t":14000000,"type":"pinned","id":1}
+        {"t":21000000,"type":"unpinned","id":1}"#;
+    let trace = Recording::read(file.as_bytes()).unwrap().inputs;
+    let run = |inputs| {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let make = |h: Harness| -> Box<dyn Subject> {
+            Box::new(Pointed {
+                clock: h.clock,
+                points: h.points,
+                seen: seen.clone(),
+                test: std::thread::current().id(),
+            })
+        };
+        let config = ReplayConfig {
+            settle_ns: 0,
+            faults: FaultPlan {
+                switches: vec![Switch {
+                    point: Some("decided"),
+                    first: 0,
+                    every: 1,
+                    inputs,
+                }],
+                ..FaultPlan::default()
+            },
+            ..ReplayConfig::default()
+        };
+        let summary = replay(&trace, &config, &make, &[]).unwrap();
+        assert_eq!((summary.inputs, summary.steps), (7, 2));
+        let seen = seen.lock().unwrap().clone();
+        seen[3..].to_vec()
+    };
+    if !cfg!(feature = "sync-points") {
+        assert_eq!(run(2)[1], ("act", 10, true));
+        return;
+    }
+    // The next step is due at 20 ms, and again at 30 ms.
+    let all = [
+        ("decide", 10, true),
+        ("pin", 12, false),
+        ("unpin", 13, false),
+        ("pin", 14, false),
+        ("act", 14, true),
+        ("decide", 20, true),
+        ("unpin", 21, false),
+        ("act", 21, true),
+    ];
+    assert_eq!(run(100), all);
+    let two = [
+        ("decide", 10, true),
+        ("pin", 12, false),
+        ("unpin", 13, false),
+        ("act", 13, true),
+        ("pin", 14, true),
+    ];
+    assert_eq!(run(2)[..5], two);
 }
 
 #[test]

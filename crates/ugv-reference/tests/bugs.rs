@@ -67,6 +67,27 @@ fn a_forgotten_queue_leads_to_early_reuse() {
     assert!(share(Bug::LastQueueOnly, Profile::LateFence, SHORT, reused) > 0);
 }
 
+/// Only visible if an input arrives in the middle of a maintenance step.
+#[test]
+fn a_resource_that_comes_back_too_late_loses_its_slot() {
+    let config = Config {
+        bug: Some(Bug::RevivedWhileBeingFreed),
+        grace_ns: SHORT,
+        ..Config::default()
+    };
+    let harm = |profile| {
+        let hit = |seed: &u64| {
+            let trace = Scenario::Sharing.quick(*seed);
+            let plan = FaultPlan::seeded(profile, *seed, trace.queues(), 3_000 * MS);
+            run(&trace, config, plan).0.early_unplace > 0
+        };
+        (0..20).filter(hit).count()
+    };
+    assert_eq!(harm(Profile::None), 0);
+    let count = harm(Profile::ThreadSwitch);
+    assert!(count >= 16, "{count} of 20");
+}
+
 /// With resources that several queues share, both mistakes about other queues do
 /// harm for every seed.
 #[test]

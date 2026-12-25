@@ -109,10 +109,13 @@ impl Target for ReferenceTarget {
             Bug::LeakAfterFailedPlacement => (Rule::BooksBalance, Profile::FlakyCalls, ALL),
             Bug::UploadTrustedTooEarly => (Rule::CleanBeforeRead, Profile::FlakyCalls, ALL),
             Bug::ClearNotAnnounced => (Rule::CleanBeforeRead, Profile::None, ALL),
+            Bug::RevivedWhileBeingFreed => (Rule::ReuseAfterFence, Profile::ThreadSwitch, NO_GRACE),
         };
         let scenario = |bug| match bug {
             // These need several queues that use the same memory.
             Bug::LastQueueOnly | Bug::ClearNotAnnounced => Scenario::Sharing,
+            // Resources have to come back at about the time they are freed.
+            Bug::RevivedWhileBeingFreed => Scenario::Sharing,
             _ => Scenario::Streaming,
         };
         let known = |bug: Bug| {

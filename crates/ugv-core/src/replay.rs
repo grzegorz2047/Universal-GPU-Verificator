@@ -7,12 +7,12 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::hash::{Hash, Hasher};
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
 use std::thread;
 use std::time::Duration;
-use ugv_trace::{Content, Input, InputTrace, Outcome, QueueId, Snapshot, SubmissionId};
+use ugv_trace::{Content, Input, InputTrace, Outcome, QueueId, Recorded, Snapshot, SubmissionId};
 
 const MS: Nanos = 1_000_000;
 
@@ -205,10 +205,26 @@ pub fn replay(
     ));
     backend.refuse_memory(refusals(inputs));
 
-    let seq = AtomicU64::new(0);
+    let recorded_steps = has(|i| matches!(i, Input::Maintenance));
+    let feed = Arc::new(Feed {
+        inputs: inputs.clone(),
+        next: AtomicUsize::new(0),
+        delays: delays(inputs),
+        clock: clock.clone(),
+        backend: backend.clone(),
+        journal: journal.clone(),
+        seq: AtomicU64::new(0),
+        streamed_bytes: AtomicU64::new(0),
+        maintaining: AtomicBool::new(false),
+        next_step: AtomicU64::new(if recorded_steps {
+            Nanos::MAX
+        } else {
+            config.step_ns.max(1)
+        }),
+    });
     let run = AssertUnwindSafe(|| {
         let switcher = Arc::new(Switcher {
-            journal: journal.clone(),
+            feed: feed.clone(),
             switches: config.faults.switches.clone(),
             hits: Mutex::default(),
             subject: OnceLock::new(),
@@ -231,36 +247,34 @@ pub fn replay(
         let _ = switcher.subject.set(Arc::downgrade(&subject));
         let mut driver = Driver {
             config,
-            clock: &clock,
-            backend: &backend,
-            journal: &journal,
+            feed: &feed,
             subject: &*subject,
             steps: 0,
-            next_step: config.step_ns.max(1),
-            streamed_bytes: 0,
             snapshots: Vec::new(),
         };
-        let delays = delays(inputs);
-        let recorded_steps = has(|i| matches!(i, Input::Maintenance));
-        if recorded_steps {
-            driver.next_step = Nanos::MAX;
-        }
-        for r in inputs.records() {
+        while let Some((index, r)) = feed.peek() {
             driver.run_until(r.at_ns);
-            seq.store(r.seq, Ordering::Relaxed);
-            journal.set_seq(r.seq);
-            driver.input(&r.what, &delays);
+            // A forced switch during one of the steps may have delivered it.
+            if feed.peek().is_some_and(|(now, _)| now == index) {
+                if r.what == Input::Maintenance {
+                    feed.advance(r);
+                    driver.step(crate::Clock::now(&*clock));
+                } else {
+                    feed.deliver(r, &*subject);
+                }
+            }
         }
         let end = inputs.records().last().map_or(0, |r| r.at_ns);
         if recorded_steps {
-            driver.next_step = end + config.step_ns.max(1);
+            let first = end + config.step_ns.max(1);
+            feed.next_step.store(first, Ordering::SeqCst);
         }
         driver.run_until(end + config.settle_ns);
         staged(&journal, Stage::Finish, || subject.finish());
         (driver.steps, driver.snapshots)
     });
     let (steps, snapshots) = catch_unwind(run).map_err(|panic| ReplayError::Panicked {
-        seq: seq.load(Ordering::Relaxed),
+        seq: feed.seq.load(Ordering::SeqCst),
         message: panic_message(&*panic),
     })?;
     Ok(ReplaySummary {
@@ -285,38 +299,30 @@ fn panic_message(panic: &(dyn Any + Send)) -> String {
         .unwrap_or_else(|| "(no message)".to_owned())
 }
 
-struct Driver<'a> {
-    config: &'a ReplayConfig,
-    clock: &'a VirtualClock,
-    backend: &'a FakeBackend,
-    journal: &'a Journal,
-    subject: &'a dyn Subject,
-    steps: u64,
+/// The inputs and how they reach the code under test. The thread of the replay and
+/// the one for forced switches share it, but only one of them runs at a time.
+struct Feed {
+    inputs: InputTrace,
+    /// The position of the next input.
+    next: AtomicUsize,
+    delays: BTreeMap<(QueueId, SubmissionId), Nanos>,
+    clock: Arc<VirtualClock>,
+    backend: Arc<FakeBackend>,
+    journal: Arc<Journal>,
+    /// The sequence number of the last input.
+    seq: AtomicU64,
+    streamed_bytes: AtomicU64,
+    /// The thread of the replay is inside a maintenance step.
+    maintaining: AtomicBool,
     /// When the next step is due that the recording does not contain.
-    next_step: Nanos,
-    streamed_bytes: u64,
-    snapshots: Vec<(Nanos, Snapshot)>,
+    next_step: AtomicU64,
 }
 
-impl Driver<'_> {
-    /// Moves time to `to`, with all maintenance steps on the way.
-    fn run_until(&mut self, to: Nanos) {
-        while self.next_step <= to {
-            self.move_clock(self.next_step);
-            self.step(self.next_step);
-            self.next_step += self.config.step_ns.max(1);
-        }
-        self.move_clock(to);
-    }
-
-    /// A maintenance step, and a snapshot if one is due.
-    fn step(&mut self, now: Nanos) {
-        staged(self.journal, Stage::Maintain, || self.subject.maintain());
-        self.steps += 1;
-        let taken = self.snapshots.len() as u64;
-        if now >= (taken + 1) * self.config.snapshot_ns.max(1) {
-            self.snapshot(now);
-        }
+impl Feed {
+    /// The next input and its position.
+    fn peek(&self) -> Option<(usize, &Recorded<Input>)> {
+        let index = self.next.load(Ordering::SeqCst);
+        Some((index, self.inputs.records().get(index)?))
     }
 
     fn move_clock(&self, to: Nanos) {
@@ -325,39 +331,113 @@ impl Driver<'_> {
         self.clock.advance_to(to);
     }
 
-    fn snapshot(&mut self, at: Nanos) {
-        let memory = self.subject.memory();
-        let snapshot = Snapshot {
-            streamed_bytes: self.streamed_bytes,
-            heap_bytes: memory.heap_bytes,
-            dead_bytes: memory.dead_bytes,
-            free_bytes: memory.free_bytes,
-        };
-        self.snapshots.push((at, snapshot));
-        self.journal.report(Outcome::Snapshot(snapshot));
+    /// Goes on to the input after `r`, which is the next one.
+    fn advance(&self, r: &Recorded<Input>) {
+        self.next.fetch_add(1, Ordering::SeqCst);
+        self.seq.store(r.seq, Ordering::SeqCst);
+        self.journal.set_seq(r.seq);
     }
 
-    fn input(&mut self, input: &Input, delays: &BTreeMap<(QueueId, SubmissionId), Nanos>) {
-        match *input {
-            Input::FenceCompleted { .. } | Input::OutOfMemory { .. } => return,
-            Input::Maintenance => return self.step(crate::Clock::now(self.clock)),
+    /// Hands over the next input, `r`. Returns false if it is not one that the code
+    /// under test hears of.
+    fn deliver(&self, r: &Recorded<Input>, subject: &dyn Subject) -> bool {
+        self.advance(r);
+        match r.what {
+            Input::FenceCompleted { .. } | Input::OutOfMemory { .. } | Input::Maintenance => {
+                return false;
+            }
             Input::ResourceCreated { desc, .. } => {
-                self.streamed_bytes = self.streamed_bytes.saturating_add(desc.bytes);
+                let sum = self.streamed_bytes.load(Ordering::SeqCst);
+                let sum = sum.saturating_add(desc.bytes);
+                self.streamed_bytes.store(sum, Ordering::SeqCst);
             }
             Input::Submitted { queue, submission } => {
-                if let Some(&delay) = delays.get(&(queue, submission)) {
+                if let Some(&delay) = self.delays.get(&(queue, submission)) {
                     self.backend.set_latency(queue, delay);
                 }
             }
             _ => {}
         }
-        staged(self.journal, Stage::Input, || self.subject.input(input));
+        staged(&self.journal, Stage::Input, || subject.input(&r.what));
+        true
+    }
+
+    /// The next input, if it comes before the next maintenance step.
+    fn before_next_step(&self) -> Option<&Recorded<Input>> {
+        let (_, r) = self.peek()?;
+        let limit = self.next_step.load(Ordering::SeqCst);
+        (r.at_ns < limit && r.what != Input::Maintenance).then_some(r)
+    }
+
+    /// Delivers up to `count` inputs in the middle of a maintenance step. They come
+    /// at their own times.
+    fn deliver_during_step(&self, count: u64, subject: &dyn Subject) {
+        let mut delivered = 0;
+        while delivered < count
+            && let Some(r) = self.before_next_step()
+        {
+            self.move_clock(r.at_ns);
+            delivered += u64::from(self.deliver(r, subject));
+        }
     }
 }
 
-/// Runs a maintenance step on another thread at chosen points.
+struct Driver<'a> {
+    config: &'a ReplayConfig,
+    feed: &'a Feed,
+    subject: &'a dyn Subject,
+    steps: u64,
+    snapshots: Vec<(Nanos, Snapshot)>,
+}
+
+impl Driver<'_> {
+    /// Moves time to `to`, with all maintenance steps on the way.
+    fn run_until(&mut self, to: Nanos) {
+        let next_step = &self.feed.next_step;
+        loop {
+            let now = next_step.load(Ordering::SeqCst);
+            if now > to {
+                break;
+            }
+            next_step.store(now + self.config.step_ns.max(1), Ordering::SeqCst);
+            self.feed.move_clock(now);
+            self.step(now);
+        }
+        self.feed.move_clock(to);
+    }
+
+    /// A maintenance step, and a snapshot if one is due.
+    fn step(&mut self, now: Nanos) {
+        let maintaining = &self.feed.maintaining;
+        maintaining.store(true, Ordering::SeqCst);
+        staged(&self.feed.journal, Stage::Maintain, || {
+            self.subject.maintain();
+        });
+        maintaining.store(false, Ordering::SeqCst);
+        self.steps += 1;
+        let taken = self.snapshots.len() as u64;
+        if now >= (taken + 1) * self.config.snapshot_ns.max(1) {
+            self.snapshot(now);
+        }
+    }
+
+    fn snapshot(&mut self, at: Nanos) {
+        let memory = self.subject.memory();
+        let snapshot = Snapshot {
+            streamed_bytes: self.feed.streamed_bytes.load(Ordering::SeqCst),
+            heap_bytes: memory.heap_bytes,
+            dead_bytes: memory.dead_bytes,
+            free_bytes: memory.free_bytes,
+        };
+        self.snapshots.push((at, snapshot));
+        self.feed.journal.report(Outcome::Snapshot(snapshot));
+    }
+}
+
+/// Lets another thread run at chosen points: a maintenance step while an input is
+/// handled, and the next inputs during a maintenance step.
 struct Switcher {
-    journal: Arc<Journal>,
+    feed: Arc<Feed>,
     switches: Vec<Switch>,
     hits: Mutex<BTreeMap<&'static str, u64>>,
     subject: OnceLock<Weak<dyn Subject>>,
@@ -367,39 +447,50 @@ struct Switcher {
     helper: Mutex<Option<Helper>>,
 }
 
+/// What the other thread does.
+#[derive(Clone, Copy)]
+enum Job {
+    Maintain,
+    /// Delivers up to so many inputs.
+    Inputs(u64),
+}
+
 struct Helper {
-    steps: Sender<Arc<dyn Subject>>,
+    jobs: Sender<(Job, Arc<dyn Subject>)>,
     results: Receiver<thread::Result<()>>,
 }
 
 impl Helper {
-    fn start(journal: Arc<Journal>) -> Self {
-        let (steps, requests) = channel::<Arc<dyn Subject>>();
+    fn start(feed: Arc<Feed>) -> Self {
+        let (jobs, requests) = channel::<(Job, Arc<dyn Subject>)>();
         let (done, results) = channel();
         thread::spawn(move || {
-            for subject in requests {
-                let step = AssertUnwindSafe(|| {
-                    staged(&journal, Stage::Maintain, || subject.maintain());
+            for (job, subject) in requests {
+                let run = AssertUnwindSafe(|| match job {
+                    Job::Maintain => {
+                        staged(&feed.journal, Stage::Maintain, || subject.maintain());
+                    }
+                    Job::Inputs(count) => feed.deliver_during_step(count, &*subject),
                 });
-                let result = catch_unwind(step);
+                let result = catch_unwind(run);
                 drop(subject);
                 if done.send(result).is_err() {
                     break;
                 }
             }
         });
-        Self { steps, results }
+        Self { jobs, results }
     }
 }
 
 impl Switcher {
-    /// Counts the hit and decides whether to switch.
-    fn wanted(&self, name: &'static str) -> bool {
+    /// Counts the hit and returns the switch that applies, if any.
+    fn wanted(&self, name: &'static str) -> Option<&Switch> {
         let mut hits = self.hits.lock().unwrap_or_else(PoisonError::into_inner);
         *hits.entry(name).or_default() += 1;
         let here = hits[name];
         let all: u64 = hits.values().sum();
-        self.switches.iter().any(|s| {
+        self.switches.iter().find(|s| {
             let count = match s.point {
                 Some(point) if point == name => here,
                 Some(_) => return false,
@@ -412,16 +503,26 @@ impl Switcher {
 
 impl SyncHook for Switcher {
     fn reached(&self, name: &'static str) {
-        if self.busy.load(Ordering::SeqCst) || !self.wanted(name) {
+        if self.busy.load(Ordering::SeqCst) {
             return;
         }
+        let Some(switch) = self.wanted(name) else {
+            return;
+        };
+        let (job, what) = if !self.feed.maintaining.load(Ordering::SeqCst) {
+            (Job::Maintain, "a maintenance step")
+        } else if switch.inputs > 0 && self.feed.before_next_step().is_some() {
+            (Job::Inputs(switch.inputs), "an input")
+        } else {
+            return;
+        };
         let Some(subject) = self.subject.get().and_then(Weak::upgrade) else {
             return;
         };
         self.busy.store(true, Ordering::SeqCst);
         let mut helper = self.helper.lock().unwrap_or_else(PoisonError::into_inner);
-        let helper = helper.get_or_insert_with(|| Helper::start(self.journal.clone()));
-        let _ = helper.steps.send(subject);
+        let helper = helper.get_or_insert_with(|| Helper::start(self.feed.clone()));
+        let _ = helper.jobs.send((job, subject));
         // The limit only turns a deadlock into a message. It cannot change the
         // result of a run that completes.
         let result = helper.results.recv_timeout(Duration::from_secs(20));
@@ -430,8 +531,8 @@ impl SyncHook for Switcher {
             Ok(Ok(())) => {}
             Ok(Err(panic)) => resume_unwind(panic),
             Err(RecvTimeoutError::Timeout | RecvTimeoutError::Disconnected) => panic!(
-                "a maintenance step started at the point `{name}` did not return within 20 s; \
-                 a lock that maintenance needs is probably held at that point"
+                "{what} that another thread began at the point `{name}` did not return within \
+                 20 s; a lock that it needs is probably held at that point"
             ),
         }
     }

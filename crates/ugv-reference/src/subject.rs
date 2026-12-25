@@ -117,7 +117,7 @@ impl Subject for Reference {
 
         for entry in due {
             examined += 1;
-            self.books().free_due(entry);
+            self.books().free_decided(entry);
         }
         self.books().destroy_unwanted(&mut examined);
         self.harness.outcomes.report(Outcome::StepDone { examined });

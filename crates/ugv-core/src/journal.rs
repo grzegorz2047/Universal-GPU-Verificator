@@ -176,7 +176,8 @@ pub enum Stage {
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Observed {
     /// The code under test was called. Calls can nest when a thread switch is
-    /// forced: a maintenance step then runs inside another call.
+    /// forced: a maintenance step then runs while an input is handled, or inputs are
+    /// handled inside a maintenance step.
     Begin(Stage),
     /// The call returned.
     End(Stage),

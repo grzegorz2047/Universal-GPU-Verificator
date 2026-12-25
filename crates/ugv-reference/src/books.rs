@@ -544,6 +544,15 @@ impl Books {
         }
     }
 
+    /// The same for one that [`take_due`](Self::take_due) returned a moment ago.
+    pub fn free_decided(&mut self, entry: Entry) {
+        if self.has(Bug::RevivedWhileBeingFreed) {
+            self.free(entry.id);
+        } else {
+            self.free_due(entry);
+        }
+    }
+
     /// Fills all lists anew, in the order in which the resources died. Returns those
     /// whose slots can be freed now.
     fn rebuild(&mut self, examined: &mut u64) -> Vec<Entry> {

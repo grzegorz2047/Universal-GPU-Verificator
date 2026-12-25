@@ -34,7 +34,7 @@ pub struct MemoryReport {
 ///
 /// It translates recorded inputs into calls of that code. All methods take
 /// `&self`, because the harness may run [`maintain`](Self::maintain) on a second
-/// thread while an input is being handled.
+/// thread while an input is being handled, and the other way round.
 pub trait Subject: Send + Sync {
     /// The application did something.
     ///

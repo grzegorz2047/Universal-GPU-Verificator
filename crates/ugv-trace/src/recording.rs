@@ -5,11 +5,12 @@ use crate::{
 };
 use std::sync::Arc;
 
-/// The inputs of a recording, in sequence order, with its settings.
+/// The inputs of a recording, in sequence order, with its settings. Clones share
+/// the records.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct InputTrace {
     settings: Arc<Settings>,
-    records: Vec<Recorded<Input>>,
+    records: Arc<[Recorded<Input>]>,
     dropped: u64,
 }
 
@@ -30,7 +31,7 @@ impl InputTrace {
         records.sort_by_key(|r| r.seq);
         Self {
             settings: settings.into(),
-            records,
+            records: records.into(),
             dropped,
         }
     }

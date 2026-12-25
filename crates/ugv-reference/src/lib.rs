@@ -66,11 +66,15 @@ pub enum Bug {
     /// A queue clears a reused slot, but the slot does not remember that. Other
     /// queues do not wait for the zeros.
     ClearNotAnnounced,
+    /// Maintenance decides under the lock which slots to free, lets go of it, and
+    /// frees them without looking again. A resource that came back in between loses
+    /// its slot.
+    RevivedWhileBeingFreed,
 }
 
 impl Bug {
     /// All bugs.
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 10] = [
         Self::LostRevivedCandidate,
         Self::EarlyReturnAfterSignalFailure,
         Self::FencePublishedBeforeSignal,
@@ -80,6 +84,7 @@ impl Bug {
         Self::LeakAfterFailedPlacement,
         Self::UploadTrustedTooEarly,
         Self::ClearNotAnnounced,
+        Self::RevivedWhileBeingFreed,
     ];
 
     /// Those that were added after the judge was finished, by somebody who had not
@@ -102,6 +107,7 @@ impl Bug {
             Self::LeakAfterFailedPlacement => "leak-after-failed-placement",
             Self::UploadTrustedTooEarly => "upload-trusted-too-early",
             Self::ClearNotAnnounced => "clear-not-announced",
+            Self::RevivedWhileBeingFreed => "revived-while-being-freed",
         }
     }
 }
