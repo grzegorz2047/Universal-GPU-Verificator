@@ -13,7 +13,7 @@ matters.
 |---|---|---|---|
 | `lost-revived-candidate` | none | 3 reclaim-in-time | 50 of 50 seeds |
 | `early-return-after-signal-failure` | failed signal | 1 reuse-after-fence | 41 of 50 |
-| `fence-published-before-signal` | thread switch | 1 reuse-after-fence | 49 of 50 |
+| `fence-published-before-signal` | thread switch | 1 reuse-after-fence | 50 of 50 |
 | `rebuild-and-sort-every-step` | none | 5 bounded-work | 50 of 50 |
 | `reuse-without-zeroing` | none | 2 clean-before-read | 50 of 50 |
 
@@ -60,7 +60,7 @@ Two more also use `shared-queues`:
 | Mistake | Faults | Expected rule | Named in |
 |---|---|---|---|
 | `revived-while-being-freed` | thread switch | 1 reuse-after-fence | 50 of 50 |
-| `pins-ignored` | none | 1 reuse-after-fence | @PINS@ |
+| `pins-ignored` | none | 1 reuse-after-fence | 50 of 50 |
 
 `revived-while-being-freed`: maintenance decides under a lock what to free, lets go of
 the lock, and frees without looking again. A forced switch lets the next inputs of the
@@ -68,6 +68,11 @@ recording arrive in between. At first, a switch delivered 1 to 64 inputs, and th
 mistake was named in 40 of 50 seeds. In the others, the resource came back but the work
 that uses it was not submitted before the slot was freed, so no rule was broken.
 A switch now delivers 24 to 128 inputs, about one to five frames.
+
+`pins-ignored`: a view outside of the code still refers to a resource, and the code frees
+it as soon as it is covered or released. The author of the judge added this case to
+rule 1 without knowing the mistake; it was written by somebody else, who did not know
+how the judge does it. All other numbers were the same before and after.
 
 ## False alarms
 
@@ -80,6 +85,9 @@ A switch now delivers 24 to 128 inputs, about one to five frames.
 
 No rule covers this mistake yet: free neighbours are never merged, so memory fragments.
 The books still add up; look at the curves of `ugv compare`.
+
+The generated workloads do not pin a resource in the very moment in which it is being
+freed. Tests of the judge with written scripts do.
 
 A review of phase 1 found these errors, which are not fixed yet:
 
