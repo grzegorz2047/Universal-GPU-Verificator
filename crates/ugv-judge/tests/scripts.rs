@@ -1778,6 +1778,114 @@ fn rule_3_waits_for_work_whose_submission_failed() {
     kept_until(&s, |s| s.told(submitted(Q0), try_again));
 }
 
+fn released_and_created_again(s: &Script) {
+    s.told(released(1), |s| s.ended(1));
+    s.told(created(1), |_| {});
+}
+
+/// The new resource 1 is used at 8192.
+fn use_the_new_one(s: &Script) {
+    s.told(viewed(1), |s| {
+        s.slot(1, 8192, 4096);
+        s.place(2, 8192, 4096);
+    });
+}
+
+fn submit_the_new_one(s: &Script) {
+    s.submit(Q0, 2, 2, AccessKind::Read, [0, 0]);
+}
+
+#[test]
+fn a_new_resource_with_the_same_id_does_not_take_over_a_recorded_use() {
+    for early in [false, true] {
+        let s = Script::new();
+        s.told(created(1), |_| {});
+        s.told(viewed(1), slot_and_place);
+        s.told(released(1), |s| s.ended(1));
+        if early {
+            s.stage(Stage::Maintain, free_one);
+        }
+        s.told(created(1), |_| {});
+        use_the_new_one(&s);
+        if !early {
+            s.stage(Stage::Maintain, free_one);
+        }
+        s.told(submitted(Q0), submit_the_new_one);
+        assert_eq!(s.times(Rule::ReuseAfterFence), 1, "{early}");
+    }
+}
+
+#[test]
+fn rule_3_leaves_time_for_recorded_work_of_a_resource_whose_id_is_used_again() {
+    for used in [false, true] {
+        let s = Script::new();
+        s.told(created(1), |_| {});
+        s.told(viewed(1), slot_and_place);
+        released_and_created_again(&s);
+        if used {
+            use_the_new_one(&s);
+        }
+        s.idle(500);
+        s.clean();
+        s.told(submitted(Q0), |s| {
+            s.submit(Q0, 1, 1, AccessKind::Read, [0, 0]);
+            s.reached(Q0, 1);
+        });
+        s.idle(210);
+        assert_eq!(s.times(Rule::ReclaimInTime), 1);
+    }
+}
+
+#[test]
+fn a_dead_slot_is_due_while_its_resource_is_used_in_another_one() {
+    let s = Script::new();
+    s.call(slot_and_place);
+    s.call(|s| s.ended(1));
+    use_the_new_one(&s);
+    for frame in 1..10 {
+        s.told(submitted(Q0), |s| {
+            s.submit(Q0, frame, 2, AccessKind::Read, [0, 0]);
+        });
+        s.idle(50);
+        s.told(viewed(1), |_| {});
+    }
+    assert_eq!(s.times(Rule::ReclaimInTime), 1);
+    // Also while the work with the other one is not submitted.
+    let s = Script::new();
+    s.call(slot_and_place);
+    s.call(|s| s.ended(1));
+    use_the_new_one(&s);
+    s.idle(500);
+    assert_eq!(s.times(Rule::ReclaimInTime), 1);
+}
+
+#[test]
+fn a_dead_slot_may_go_although_a_use_was_recorded_if_the_code_does_not_revive_it() {
+    let s = one_in_use();
+    s.call(|s| {
+        s.known(Q0, [1, 0]);
+        s.ended(1);
+    });
+    s.told(viewed(1), |_| {});
+    s.stage(Stage::Maintain, free_one);
+    // There is no memory for a new slot.
+    s.told(submitted(Q0), submit_other);
+    s.clean();
+}
+
+#[test]
+fn code_may_submit_a_use_at_once() {
+    let s = Script::new();
+    s.told(viewed(1), |s| {
+        slot_and_place(s);
+        s.submit(Q0, 1, 1, AccessKind::WriteAll, [0, 0]);
+    });
+    s.call(|s| s.known(Q0, [1, 0]));
+    s.stage(Stage::Maintain, free_one);
+    s.told(submitted(Q0), submit_other);
+    s.clean();
+}
+
 // Rule 1, writes that do not wait for reads
 
 fn unordered(s: &Script, writer: (QueueId, u64), reader: (QueueId, u64)) {

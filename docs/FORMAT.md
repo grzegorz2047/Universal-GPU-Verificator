@@ -113,11 +113,15 @@ moment. That is right for most code, and wrong for code that knows better and re
 memory which no submission ever touched.
 
 With `uses`, a use counts from its record on, not only from the submission. It belongs to
-the slot that the resource has at that moment, or else to the next one that it gets, and
-stays with this slot if the resource moves. If the slot is freed before the submission,
-the memory still must not go to another resource before the fence. (One exception: if the
-resource was dead, covered or released when the use was recorded, and then loses its slot
-and gets a new one without a `resource-revived`, the use belongs to the new slot.)
+the slot that the resource has at that moment (the newest, if it has several), or else to
+the next one that it gets, and stays with this slot if the resource moves. If the slot is
+freed before the submission, the memory still must not go to another resource before the
+fence. A new resource with the same `id` counts as another resource.
+
+There is one exception. If the resource was dead, covered or released when the use was
+recorded, and gets another slot before the submission, the use belongs to that slot,
+whether the old one is freed before or after. Record a `resource-revived` if the work
+does use the old one.
 
 Two resources on the same memory at the same time, such as temporary render targets that
 take turns, are **not supported yet**, even if the work is in order: rule 4 calls every
@@ -151,7 +155,7 @@ except `shutdown`, and the report says so.
 
 `resource`, `id`, `by`, `heap` and `submission` are names that you give: any 64-bit
 number. Do not use an address of your program for them. `queue` and `pool` count
-from 0 and have 32 bits. A recording with more than 1024 queues is refused.
+from 0 and have 32 bits. A recording whose inputs name a queue above 1023 is refused.
 
 A **slot** is the piece of a heap that belongs to one resource. A slot is dead when
 its resource is not wanted any more but the memory cannot be reused yet.

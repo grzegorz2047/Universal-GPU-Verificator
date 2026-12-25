@@ -420,6 +420,9 @@ fn a_use_that_the_code_had_not_heard_of_belongs_to_the_next_slot() {
 fn the_same_memory_for_the_same_resource_is_still_in_use_by_the_recorded_work() {
     assert_eq!(reuse(&[A, USED, FREE_A, A, WORK, DONE, FREE_A, B]), 0);
     assert_eq!(reuse(&[A, USED, FREE_A, A, WORK, FREE_A, B]), 1);
+    // So it cannot be reclaimed yet.
+    let late = at(5_000, r#"{"type":"maintenance"}"#);
+    assert_eq!(rules(&[A, USED, FREE_A, A, WORK, DEAD, &late]), []);
 }
 
 #[test]
@@ -451,6 +454,144 @@ fn rule_3_does_not_count_the_time_in_which_recorded_work_still_uses_the_resource
     // Without the uses, nobody knows what the work needs.
     let head = LIFE.replace(r#""uses","#, "").replace(r#","shutdown""#, "");
     assert_eq!(broken(&judge(&head, &[A, USED, DEAD, &end])), late);
+}
+
+#[test]
+fn a_new_slot_for_a_dead_resource_may_come_before_the_old_one_is_freed() {
+    let life = [A, USED, WORK, DONE, COVER, DEAD];
+    let reuse = |records: &[&str]| reuse(&[&life, records].concat());
+    let next = at(1, NEXT);
+    let b_moved = MOVED.replace(r#""resource":1"#, r#""resource":2"#);
+    for tail in [
+        [USED, MOVED, &next, FREE_A, B],
+        [USED, MOVED, FREE_A, B, &next],
+        [USED, MOVED, FREE_A, &next, B],
+    ] {
+        assert_eq!(reuse(&tail), 0, "{tail:?}");
+    }
+    // The work uses the new slot.
+    assert_eq!(reuse(&[USED, MOVED, &next, FREE_MOVED, &b_moved]), 1);
+    assert_eq!(reuse(&[USED, MOVED, FREE_MOVED, &b_moved, &next]), 1);
+}
+
+const NEW: &str = r#"{"type":"resource-created","id":1,"desc":{"bytes":65536}}"#;
+
+/// `count` frames of 500 ms that use `resource`, starting at `ms`.
+fn frames(resource: u64, ms: u64, count: u64) -> Vec<String> {
+    let frame = |i: u64| {
+        let time = ms + i * 500;
+        let submission = i + 10;
+        let id = format!(r#""id":{resource},"#);
+        let done = format!(
+            r#"{{"type":"fence-completed","queue":0,"submission":{submission},"delay_ns":1}}"#
+        );
+        [
+            at(time, &USED.replace(r#""id":1,"#, &id)),
+            at(
+                time,
+                &format!(r#"{{"type":"submitted","queue":0,"submission":{submission}}}"#),
+            ),
+            at(time, &done),
+        ]
+    };
+    (0..count).flat_map(frame).collect()
+}
+
+#[track_caller]
+fn rules(records: &[&str]) -> Vec<(Rule, u64)> {
+    broken(&judge(&LIFE.replace(r#","shutdown""#, ""), records))
+}
+
+#[test]
+fn a_leaked_dead_slot_is_found_while_its_resource_is_used_in_another_one() {
+    let late = [(Rule::ReclaimInTime, 1)];
+    let start = [NEW, A, USED, WORK, DONE, COVER, DEAD, MOVED];
+    for resource in [1, 3] {
+        let frames = frames(resource, 1, 20);
+        let frames: Vec<&str> = frames.iter().map(String::as_str).collect();
+        assert_eq!(rules(&[&start, &frames[..]].concat()), late, "{resource}");
+    }
+}
+
+#[test]
+fn a_recorded_use_keeps_the_slot_of_the_old_resource_when_its_id_is_used_again() {
+    let maintenance = at(5_000, r#"{"type":"maintenance"}"#);
+    let next = at(5_000, NEXT);
+    let start = [NEW, A, USED, WORK, DONE];
+    let rules = |records: &[&str]| rules(&[&start, records].concat());
+    let kept = [USED, GIVE_UP, DEAD, NEW, &maintenance, &next];
+    assert_eq!(rules(&kept), []);
+    // A use of the new one says nothing about the old slot.
+    let leaked = [GIVE_UP, DEAD, NEW, USED, &maintenance, &next];
+    assert_eq!(rules(&leaked), [(Rule::ReclaimInTime, 1)]);
+}
+
+#[test]
+fn a_new_resource_with_the_same_id_is_another_one_for_recorded_work() {
+    assert_eq!(reuse(&[NEW, A, USED, GIVE_UP, FREE_A, NEW, A, WORK]), 1);
+    assert_eq!(reuse(&[NEW, A, USED, GIVE_UP, FREE_A, WORK, NEW, A]), 1);
+    assert_eq!(
+        reuse(&[NEW, A, USED, GIVE_UP, FREE_A, WORK, DONE, NEW, A]),
+        0
+    );
+    // The old use does not go to the new slot, although the code may not know of it.
+    let start = [NEW, A, COVER, USED, GIVE_UP, NEW, FREE_A];
+    let b_moved = MOVED.replace(r#""resource":1"#, r#""resource":3"#);
+    assert_eq!(reuse(&[&start[..], &[B, MOVED, WORK]].concat()), 1);
+    let tail = [MOVED, WORK, FREE_MOVED, &b_moved];
+    assert_eq!(reuse(&[&start[..], &tail].concat()), 0);
+}
+
+#[test]
+fn a_dead_slot_does_not_excuse_the_loss_of_a_living_pinned_one() {
+    let next = at(1, NEXT);
+    let done = at(
+        1,
+        r#"{"type":"fence-completed","queue":0,"submission":2,"delay_ns":1}"#,
+    );
+    let start = [
+        NEW, A, USED, WORK, DONE, COVER, DEAD, USED, MOVED, &next, &done,
+    ];
+    let last = r#"{"type":"submitted","queue":0,"submission":3}"#;
+    for tail in [
+        [PIN, FREE_A, FREE_MOVED, last],
+        [FREE_A, PIN, FREE_MOVED, last],
+    ] {
+        assert_eq!(reuse(&[&start[..], &tail].concat()), 1, "{tail:?}");
+    }
+    assert_eq!(reuse(&[&start[..], &[PIN, FREE_A, last]].concat()), 0);
+}
+
+#[test]
+fn a_use_after_a_cancelled_move_belongs_to_the_slot_that_is_left() {
+    assert_eq!(reuse(&[A, MOVED, FREE_MOVED, USED, WORK, FREE_A, B]), 1);
+    assert_eq!(
+        reuse(&[A, MOVED, FREE_MOVED, USED, WORK, DONE, FREE_A, B]),
+        0
+    );
+}
+
+#[test]
+fn memory_that_comes_back_in_another_size_is_in_use_where_the_work_uses_it() {
+    let large = |record: &str| record.replace("65536", "131072");
+    // The second half of `large`.
+    let b = B.replace(r#""offset":0"#, r#""offset":65536"#);
+    let (large_a, free_large) = (large(A), large(FREE_A));
+    assert_eq!(reuse(&[&large_a, USED, &free_large, A, WORK, &b]), 1);
+    assert_eq!(
+        reuse(&[A, USED, FREE_A, &large_a, WORK, &free_large, &b]),
+        0
+    );
+    assert_eq!(reuse(&[A, USED, FREE_A, &large_a, WORK, &free_large, B]), 1);
+    // Work before the use is not forgotten in the rest, either.
+    assert_eq!(reuse(&[&large_a, USED, WORK, &free_large, A, &b]), 2);
+}
+
+#[test]
+fn a_pin_after_a_second_creation_does_not_concern_a_first_one_that_was_not_recorded() {
+    let late = at(5_000, r#"{"type":"maintenance"}"#);
+    let records = [A, USED, WORK, DONE, GIVE_UP, DEAD, NEW, PIN, &late];
+    assert_eq!(rules(&records), [(Rule::ReclaimInTime, 1)]);
 }
 
 // Recordings that are not whole

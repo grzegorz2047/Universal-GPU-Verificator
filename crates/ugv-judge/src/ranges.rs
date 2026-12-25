@@ -1,5 +1,6 @@
 //! Values attached to byte ranges that do not overlap.
 
+use crate::points::Points;
 use std::collections::BTreeMap;
 
 /// A map from ranges to values. Ranges in it never overlap: whoever adds one has
@@ -92,16 +93,39 @@ impl<T> RangeMap<T> {
     }
 }
 
-impl<T: Copy> RangeMap<T> {
+impl<T: Clone> RangeMap<T> {
     /// Makes room at `start..end`. Ranges that reach beyond it keep the rest.
-    pub fn cut(&mut self, start: u64, end: u64) {
-        for (s, e, value) in self.evict(start, end) {
-            if s < start {
-                self.insert(s, start, value);
+    /// Returns what was there.
+    pub fn cut(&mut self, start: u64, end: u64) -> Vec<(u64, u64, T)> {
+        let mut inside = self.evict(start, end);
+        for (s, e, value) in &mut inside {
+            if *s < start {
+                self.insert(*s, start, value.clone());
+                *s = start;
             }
-            if e > end {
-                self.insert(end, e, value);
+            if *e > end {
+                self.insert(end, *e, value.clone());
+                *e = end;
             }
+        }
+        inside
+    }
+}
+
+impl RangeMap<Points> {
+    /// Adds work to `start..end`, to whatever is there already.
+    pub fn join(&mut self, start: u64, end: u64, work: &Points) {
+        let mut at = start;
+        for (s, e, mut both) in self.cut(start, end) {
+            if at < s {
+                self.insert(at, s, work.clone());
+            }
+            both.join(work);
+            self.insert(s, e, both);
+            at = e;
+        }
+        if at < end {
+            self.insert(at, end, work.clone());
         }
     }
 }
@@ -120,6 +144,7 @@ impl RangeMap<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ugv_trace::QueueId;
 
     fn all<T: Copy>(map: &RangeMap<T>) -> Vec<(u64, u64, T)> {
         map.iter().map(|(s, e, v)| (s, e, *v)).collect()
@@ -138,6 +163,31 @@ mod tests {
         assert_eq!(hit(9, 11), "ab");
         assert_eq!(hit(10, 11), "b");
         assert_eq!(hit(20, 30), "");
+    }
+
+    #[test]
+    fn work_is_added_to_what_is_there() {
+        let work = |point| {
+            let mut work = Points::default();
+            work.raise(QueueId(0), point);
+            work
+        };
+        let mut map = RangeMap::default();
+        map.join(10, 20, &work(5));
+        map.join(15, 30, &work(3));
+        map.join(0, 12, &work(7));
+        let all = map.iter();
+        let all: Vec<_> = all.map(|(s, e, w)| (s, e, w.get(QueueId(0)))).collect();
+        assert_eq!(
+            all,
+            [
+                (0, 10, 7),
+                (10, 12, 7),
+                (12, 15, 5),
+                (15, 20, 5),
+                (20, 30, 3)
+            ]
+        );
     }
 
     #[test]
