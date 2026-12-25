@@ -2,11 +2,17 @@
 
 use attach_regions::adapter::RegionTarget;
 use std::collections::BTreeSet;
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread;
+use std::time::Duration;
 use ugv_cli::{Checker, LiveRun, RuleSettings, Target};
-use ugv_core::{FaultPlan, Profile, ReplayConfig};
+use ugv_core::{
+    Event, FakeBackend, FaultPlan, Harness, InputLog, Journal, Observed, Observer, Profile,
+    ReplayConfig, Subject, SyncPoints, VirtualClock,
+};
 use ugv_judge::{Rule, Status};
 use ugv_trace::synth::{Scenario, Streaming, streaming};
-use ugv_trace::{Input, InputTrace, Recording};
+use ugv_trace::{Input, InputTrace, ListId, Outcome, QueueId, Recording, ResourceId};
 
 const RULES: &str = include_str!("../rules.json");
 
@@ -120,6 +126,142 @@ fn pinned_resources_keep_their_memory() {
             assert_eq!(judged.verdict.violations, [], "{config}: {middle}");
             let (_, first) = &judged.verdict.rules[0];
             assert!(matches!(first, Status::Passed { .. }), "{first:?}");
+        }
+    }
+}
+
+/// Which resources got memory and which lost it, in this order.
+#[derive(Default)]
+struct Slots(Mutex<Vec<(ResourceId, bool)>>);
+
+impl Observer for Slots {
+    fn observe(&self, event: &Event) {
+        let change = match event.what {
+            Observed::Outcome(Outcome::SlotAllocated { resource, .. }) => (resource, true),
+            Observed::Outcome(Outcome::SlotFreed { resource, .. }) => (resource, false),
+            _ => return,
+        };
+        self.0.lock().unwrap().push(change);
+    }
+}
+
+/// Lets two threads hand over `first` and `second`. The thread that records first is held
+/// just before or just after its record is written, until the other one is done with
+/// everything, or half a second passes because it cannot go on. Returns the recorded order
+/// and what happened to the slots.
+fn race(
+    before: &[Input],
+    (first, second): (Input, Input),
+    hold_after: bool,
+) -> (Vec<Input>, Vec<(ResourceId, bool)>) {
+    #[derive(Default)]
+    struct Stage {
+        recorded: Vec<Input>,
+        /// The first thread is about to record.
+        arrived: bool,
+        second_done: bool,
+    }
+    let stage = Arc::new((Mutex::new(Stage::default()), Condvar::new()));
+    let hold = |stage: &(Mutex<Stage>, Condvar)| {
+        let limit = Duration::from_millis(500);
+        let waiting = |s: &mut Stage| !s.second_done;
+        let guard = stage.0.lock().unwrap();
+        drop(stage.1.wait_timeout_while(guard, limit, waiting));
+    };
+    let log = {
+        let stage = stage.clone();
+        move |input: &Input| {
+            let held = *input == first;
+            if held {
+                stage.0.lock().unwrap().arrived = true;
+                stage.1.notify_all();
+            }
+            if held && !hold_after {
+                hold(&stage);
+            }
+            stage.0.lock().unwrap().recorded.push(*input);
+            if held && hold_after {
+                hold(&stage);
+            }
+        }
+    };
+    let settings = streaming(Streaming::quick(1)).settings().clone();
+    let (queues, clock) = (2, Arc::new(VirtualClock::new()));
+    let slots = Arc::new(Slots::default());
+    let journal = Arc::new(Journal::new(clock.clone(), vec![slots.clone()]));
+    let faults = FaultPlan::default();
+    let (gpu_clock, gpu_journal) = (clock.clone(), journal.clone());
+    let gpu = FakeBackend::new(gpu_clock, gpu_journal, settings.clone(), queues, 1, faults);
+    let factory = RegionTarget.factory("whole-heap", None).unwrap();
+    let subject = factory(Harness {
+        settings,
+        queues,
+        clock,
+        backend: Arc::new(gpu),
+        outcomes: journal,
+        points: SyncPoints::none(),
+        inputs: InputLog::new(Arc::new(log)),
+    });
+    let hand_over = |input: &Input| match input {
+        Input::Maintenance => subject.maintain(),
+        input => Subject::input(&*subject, input),
+    };
+    before.iter().for_each(hand_over);
+    thread::scope(|scope| {
+        scope.spawn(|| hand_over(&first));
+        let guard = stage.0.lock().unwrap();
+        drop(stage.1.wait_while(guard, |s| !s.arrived));
+        hand_over(&second);
+        stage.0.lock().unwrap().second_done = true;
+        stage.1.notify_all();
+    });
+    let recorded = stage.0.lock().unwrap().recorded[before.len()..].to_vec();
+    let slots = slots.0.lock().unwrap().clone();
+    (recorded, slots)
+}
+
+/// The recorded order is the one in which the allocator handled the inputs, also if a
+/// thread is interrupted at the worst moment.
+#[test]
+fn the_recorded_order_is_the_real_one() {
+    let desc = |r: &ugv_trace::Recorded<Input>| match r.what {
+        Input::ResourceCreated { desc, .. } if desc.bytes < 1 << 20 => Some(desc),
+        _ => None,
+    };
+    let desc = streaming(Streaming::quick(1))
+        .records()
+        .iter()
+        .find_map(desc);
+    let [a, b] = [1, 2].map(ResourceId);
+    let create = |id| Input::ResourceCreated {
+        id,
+        desc: desc.unwrap(),
+    };
+    let queue = QueueId(0);
+    let list = ListId::new(1);
+    let upload = |id| Input::WholeUpload { id, queue, list };
+
+    for hold_after in [false, true] {
+        // The first one to be handled gets memory first.
+        let both = (upload(a), upload(b));
+        let (recorded, slots) = race(&[create(a), create(b)], both, hold_after);
+        let order = |input: &Input| match input {
+            Input::WholeUpload { id, .. } => (*id, true),
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(recorded.iter().map(order).collect::<Vec<_>>(), slots);
+
+        // Maintenance only takes the slot away if the resource is released before.
+        let discarded = Input::Discarded { queue, list };
+        let before = [create(a), upload(a), discarded];
+        let released = Input::Released { id: a };
+        for both in [
+            (released, Input::Maintenance),
+            (Input::Maintenance, released),
+        ] {
+            let (recorded, slots) = race(&before, both, hold_after);
+            let freed = slots.contains(&(a, false));
+            assert_eq!(freed, recorded[0] == released, "{recorded:?}, {slots:?}");
         }
     }
 }
