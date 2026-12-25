@@ -1,10 +1,10 @@
 //! A texture cache on top of `gpu-alloc`.
 //!
 //! The design is a common one, and different from the reference implementation of
-//! `ugv` on purpose: textures that go away are collected in a bin. Once per
-//! maintenance step the bin is closed with the fence values that all queues have
-//! to reach, and is emptied when they have. Nothing comes back from a bin, unless a
-//! view from outside still needs it.
+//! `ugv` on purpose: work goes to each queue in numbered batches, and a texture
+//! remembers the last batch of each queue that uses it. One that goes away is
+//! destroyed by the first maintenance step after these batches. It never comes back,
+//! unless a view from outside still needs it.
 //! Every new texture is cleared unless its first use is an upload of all of it.
 
 use gpu_alloc::{
@@ -135,25 +135,28 @@ struct Texture {
     block: MemoryBlock<DeviceMemory>,
     /// The queue whose next submission fills the memory for the first time.
     upload_on: Option<usize>,
+    /// For each queue, the last batch that uses the texture.
+    used: Vec<u64>,
 }
 
-/// Textures that went away at about the same time.
-struct Bin {
-    /// What each queue has to reach before the memory can be used again.
-    until: Vec<u64>,
-    textures: Vec<(Key, Texture)>,
-}
-
+/// Work goes to a queue in batches, numbered from 1. A batch is over when the GPU has
+/// finished it, or when it was thrown away.
 #[derive(Default)]
 struct Queue {
+    /// Batches that are closed, submitted or not.
+    closed: u64,
+    /// The last batch that is over.
+    over: u64,
+    /// Closed batches that are not over, each with the fence value to wait for.
+    running: VecDeque<(u64, u64)>,
+    /// Dead textures by the batch that they wait for.
+    waiting: BTreeMap<u64, Vec<(Key, Texture)>>,
     /// Uses that wait for the next submission.
     pending: Vec<Access>,
     /// Textures that the next submission fills for the first time.
     uploads: Vec<Key>,
     /// The last value that was signalled.
     signaled: u64,
-    /// The last value that was seen.
-    reached: u64,
     /// Work was submitted, but its signal failed.
     owes_signal: bool,
 }
@@ -167,8 +170,8 @@ pub struct TextureCache {
     queues: Vec<Queue>,
     unit: u64,
     textures: BTreeMap<Key, Texture>,
-    open: Vec<(Key, Texture)>,
-    bins: VecDeque<Bin>,
+    /// Thrown away since the last maintenance.
+    fresh: Vec<(Key, Texture)>,
     live_bytes: u64,
     dead_bytes: u64,
     trimmed_at: u64,
@@ -230,8 +233,7 @@ impl TextureCache {
             queues: (0..queues).map(|_| Queue::default()).collect(),
             unit,
             textures: BTreeMap::new(),
-            open: Vec::new(),
-            bins: VecDeque::new(),
+            fresh: Vec::new(),
             live_bytes: 0,
             dead_bytes: 0,
             trimmed_at: 0,
@@ -265,6 +267,10 @@ impl TextureCache {
             if let Some(texture) = self.textures.get_mut(&key) {
                 texture.upload_on = None;
             }
+        }
+        let batch = self.queues[queue].closed + 1;
+        if let Some(texture) = self.textures.get_mut(&key) {
+            texture.used[queue] = batch;
         }
         self.queues[queue].pending.push(Access { placement, kind });
     }
@@ -310,6 +316,7 @@ impl TextureCache {
             placement,
             block,
             upload_on: (how == Use::Upload).then_some(queue),
+            used: vec![0; self.queues.len()],
         })
     }
 
@@ -340,7 +347,7 @@ impl TextureCache {
             let bytes = texture.block.size();
             self.live_bytes -= bytes;
             self.dead_bytes += bytes;
-            self.open.push((key, texture));
+            self.fresh.push((key, texture));
             let resource = ResourceId(key);
             self.device
                 .outcomes
@@ -354,10 +361,11 @@ impl TextureCache {
         if self.textures.contains_key(&key) {
             return;
         }
-        // The newest first: there can be an older texture with the same name.
-        let bins = self.bins.iter_mut().rev().map(|bin| &mut bin.textures);
-        let found = std::iter::once(&mut self.open)
-            .chain(bins)
+        // The fresh ones first: there can be an older texture with the same name.
+        let waiting = self.queues.iter_mut();
+        let waiting = waiting.flat_map(|q| q.waiting.values_mut().rev());
+        let found = std::iter::once(&mut self.fresh)
+            .chain(waiting)
             .find_map(|list| {
                 let index = list.iter().rposition(|(k, _)| *k == key)?;
                 Some(list.remove(index).1)
@@ -385,6 +393,16 @@ impl TextureCache {
                 texture.upload_on = Some(NOBODY);
             }
         }
+        self.close_batch(queue);
+    }
+
+    /// The batch of `queue` is on its way, or will never be. In both cases, everything
+    /// that the queue has got so far ends before the next signal.
+    fn close_batch(&mut self, queue: usize) {
+        let q = &mut self.queues[queue];
+        q.closed += 1;
+        let value = q.signaled + u64::from(q.owes_signal);
+        q.running.push_back((q.closed, value));
     }
 
     /// Submits the uses noted for `queue`.
@@ -407,13 +425,14 @@ impl TextureCache {
         let gpu = &self.device.gpu;
         if retry(|| gpu.submit(id, &work)).is_ok() {
             self.queues[queue].owes_signal = true;
-            self.signal(queue);
             for key in std::mem::take(&mut self.queues[queue].uploads) {
                 if let Some(texture) = self.textures.get_mut(&key) {
                     texture.upload_on = None;
                 }
             }
         }
+        self.close_batch(queue);
+        self.signal(queue);
     }
 
     /// Makes good for a signal that is missing.
@@ -427,44 +446,35 @@ impl TextureCache {
         }
     }
 
-    /// Closes the open bin, empties those that are due, and gives spare memory
-    /// back about once a second. Returns how many entries it looked at.
+    /// Destroys the textures that the GPU is done with, and gives spare memory back
+    /// about once a second. Returns how many entries it looked at.
+    ///
+    /// A texture waits for one queue after the other, so one that takes long holds back
+    /// only what it uses itself.
     pub fn maintain(&mut self) -> u64 {
         let mut examined = 0;
+        let mut turn = std::mem::take(&mut self.fresh);
         for queue in 0..self.queues.len() {
             self.signal(queue);
-            if let Ok(value) = self.device.gpu.completed(QueueId(queue as u32)) {
-                self.queues[queue].reached = value;
+            let reached = self.device.gpu.completed(QueueId(queue as u32));
+            let q = &mut self.queues[queue];
+            while let (Some(&(batch, value)), Ok(reached)) = (q.running.front(), reached) {
+                if value > reached {
+                    break;
+                }
+                q.over = batch;
+                q.running.pop_front();
             }
+            let still = q.waiting.split_off(&(q.over + 1));
+            let done = std::mem::replace(&mut q.waiting, still);
+            turn.extend(done.into_values().flatten());
         }
-        if !self.open.is_empty() {
-            let until = self.queues.iter().map(|q| {
-                // Work that is not submitted or not signalled yet gets the next
-                // value.
-                q.signaled + u64::from(q.owes_signal || !q.pending.is_empty())
-            });
-            let until = until.collect();
-            let textures = std::mem::take(&mut self.open);
-            self.bins.push_back(Bin { until, textures });
-        }
-        while let Some(bin) = self.bins.front() {
+        for (key, texture) in turn {
             examined += 1;
-            let done = bin
-                .until
-                .iter()
-                .zip(&self.queues)
-                .all(|(u, q)| q.reached >= *u);
-            if !done {
-                break;
-            }
-            for (key, texture) in self
-                .bins
-                .pop_front()
-                .map(|b| b.textures)
-                .unwrap_or_default()
-            {
-                examined += 1;
-                self.destroy(key, texture);
+            let mut queues = self.queues.iter_mut().zip(&texture.used);
+            match queues.find(|(q, batch)| **batch > q.over) {
+                Some((q, &batch)) => q.waiting.entry(batch).or_default().push((key, texture)),
+                None => self.destroy(key, texture),
             }
         }
         let now = self.clock.now();
@@ -492,7 +502,7 @@ impl TextureCache {
         unsafe { self.allocator.dealloc(&self.device, block) };
     }
 
-    /// Bytes in heaps, in the bins and unused.
+    /// Bytes in heaps, in dead textures and unused.
     pub fn memory(&self) -> (u64, u64, u64) {
         let heaps = self.device.heap_bytes.load(Ordering::Relaxed);
         let free = heaps - self.live_bytes - self.dead_bytes;
@@ -510,9 +520,12 @@ impl TextureCache {
             let value = self.queues[queue].signaled;
             let _ = retry(|| self.device.gpu.wait(QueueId(queue as u32), value));
         }
-        let bins = std::mem::take(&mut self.bins);
-        let rest = std::mem::take(&mut self.open);
-        for (key, texture) in bins.into_iter().flat_map(|b| b.textures).chain(rest) {
+        let mut rest = std::mem::take(&mut self.fresh);
+        for queue in &mut self.queues {
+            let waiting = std::mem::take(&mut queue.waiting);
+            rest.extend(waiting.into_values().flatten());
+        }
+        for (key, texture) in rest {
             self.destroy(key, texture);
         }
         // Safety: always the same device.

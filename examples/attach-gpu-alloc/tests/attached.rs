@@ -74,3 +74,35 @@ fn pinned_resources_keep_their_memory() {
         }
     }
 }
+
+/// The first upload of a texture is thrown away. Its memory still has what an earlier
+/// texture left there, so the next use has to clear it.
+#[test]
+fn an_upload_that_was_thrown_away_leaves_no_old_contents() {
+    let text = r#"{"ugv": 1, "contains": ["resources", "uses", "submissions", "fences"]}
+{"t": 0, "type": "resource-created", "id": 1, "desc": {"bytes": 65536}}
+{"t": 0, "type": "whole-upload", "id": 1, "queue": 0}
+{"t": 0, "type": "submitted", "queue": 0, "submission": 1}
+{"t": 5000000, "type": "fence-completed", "queue": 0, "submission": 1, "delay_ns": 5000000}
+{"t": 6000000, "type": "released", "id": 1}
+{"t": 50000000, "type": "resource-created", "id": 2, "desc": {"bytes": 65536}}
+{"t": 50000000, "type": "whole-upload", "id": 2, "queue": 0}
+{"t": 50000000, "type": "discarded", "queue": 0}
+{"t": 60000000, "type": "first-use", "id": 2, "queue": 0, "kind": "view"}
+{"t": 60000000, "type": "submitted", "queue": 0, "submission": 2}
+{"t": 65000000, "type": "fence-completed", "queue": 0, "submission": 2, "delay_ns": 5000000}
+"#;
+    let recording = Recording::read(text.as_bytes()).unwrap();
+    let rules = RuleSettings::default();
+    for config in CacheTarget.configs() {
+        let checker = Checker::new(&CacheTarget, &config, None, &rules).unwrap();
+        let judged = checker.replay(&recording.inputs, &ReplayConfig::default());
+        judged.summary.unwrap();
+        assert_eq!(judged.verdict.violations, [], "{config}");
+        let clean = &judged.verdict.rules[1];
+        assert!(
+            matches!(clean, (Rule::CleanBeforeRead, Status::Passed { .. })),
+            "{clean:?}"
+        );
+    }
+}
