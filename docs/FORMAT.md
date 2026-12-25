@@ -130,7 +130,10 @@ name it with `list` in every record that has this field.
 * If several lists go to the queue at once, write one `submitted` for each, in their order
   and with the same `submission`. Then write either one `fence-completed` for all of them,
   after the last one is finished and with `delay_ns` from the last `submitted`, or one for
-  each, in the order of submission, with `delay_ns` from its own `submitted`.
+  each, in the order of submission, with `delay_ns` from its own `submitted`. If the time of
+  a single one runs from the first `submitted` instead, and the number is used for this
+  submission only, it still finishes all lists once work with another number is finished on
+  the queue. Until then, reuse of the memory of the later lists is an open case.
 * A single `fence-completed` finishes everything that was submitted with this number so far.
   Dead memory of the later lists is an open case until work with another number is finished
   on the same queue: maybe the `fence-completed` of these lists is missing, because the
@@ -142,6 +145,8 @@ name it with `list` in every record that has this field.
   the time on the GPU: if you learn of the end later, a shorter time can point to later work.
   The submissions have to be at least 1 ms apart, and the time may be off by a quarter of the
   distance.
+* Write 0 as `delay_ns` if you do not measure it. The times of a number count as measured if
+  at least one of them is 1 µs or more.
 * These times have to name the submissions one after the other, none left out, and none more
   often than it has lists. If they do not, or nothing was measured, each `fence-completed`
   finishes only one more list for certain, in the order of submission. Memory that is reused
@@ -176,12 +181,20 @@ code by rule 3, or not notice that the new slot is reused too early.
   allocated after it, although the resource had one before, or something else was submitted on
   this queue or recorded about the resource in between, it is certain only for the next
   submission of the list.
+* Without `list`, it is about the last work on the queue that uses the resource, also after
+  the `submitted`. There is no next submission of that work, so record changes before the
+  `submitted`.
 * `heap` and `offset` have to be those of a `slot-allocated` of this resource, **not the place
   of the data inside it**, and the use has to be recorded before, in the same list. A
   `slot-used` that does not fit is ignored. The report counts such records and shows the first
   ones, and the uses that they were perhaps meant for are open cases until a right one comes.
   With a wrong resource, list or queue, these can also be uses that already have a name, in
   other lists as well.
+* If it names a slot that the resource had and lost before, there are two reasons: the record
+  is wrong, or the work uses memory that was given up, for example with a handle that is out
+  of date. The report counts these records separately and says when the slot was freed and who
+  has the memory now. If another resource got the memory before the work was finished, that
+  is an open case.
 
 #### What is left open
 
@@ -207,6 +220,10 @@ each rule. This happens if
 * the `id` of a resource is used again, and a `resource-ended` can mean either resource. Write
   one for each slot. If the resource is pinned after such a report and loses its memory, that
   is open, too;
+* a `slot-used` names a slot that the resource has lost, see above;
+* a use is submitted for a resource that had lost all its slots when the use was recorded, no
+  `slot-used` names one, and it gets none: maybe the use was left out, maybe the work uses
+  the old memory, which belongs to somebody else now;
 * there is no `slot-used`, the newest slot of the resource was reported dead before the use,
   and an older one was not;
 * there is no `slot-used`, memory is refused between the use and the `submitted`, and the slot
@@ -224,14 +241,16 @@ each rule. This happens if
 
 So a program that never has two lists open and keeps its slots until the submission needs
 neither field. For all others they are worth it: in 200,000 careless programs of a test,
-55,902 of 59,433 recordings with both fields that broke rule 1 were named with certainty. With
-`list` alone, it was 28,864 of 59,629, and with neither, 14,017 of 36,170. The others were
-open cases; with both fields because some of these programs name wrong slots, leave uses out,
-do not measure `delay_ns`, or write one `fence-completed` for each list of a submission. No
-correct program was blamed in any of the three.
+55,603 of 66,894 recordings with both fields that broke rule 1 were named with certainty. With
+`list` alone, it was 28,805 of 59,632, with `slot-used` alone, 21,871 of 45,527, and with
+neither, 14,017 of 36,170. The others were open cases; with both fields because some of these
+programs name wrong slots or slots that they have lost, leave uses out, do not measure
+`delay_ns`, or write one `fence-completed` for each list of a submission. No correct program
+was blamed in any of the four.
 
 A use that the program left out for lack of memory looks like one without a `slot-used`,
-so it can remain an open case.
+so it can remain an open case. A use of lost memory that nothing names is not noticed if the
+resource has another slot or gets one later.
 
 Two resources on the same memory at the same time, such as temporary render targets that
 take turns, are **not supported yet**, even if the work is in order: rule 4 calls every

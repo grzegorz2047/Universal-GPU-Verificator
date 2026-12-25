@@ -81,7 +81,7 @@ fn a_wrong_name_of_a_slot_is_told() {
     assert_eq!(output.status.code(), Some(0), "{}", text(&output));
     let told = text(&output);
     assert!(
-        told.contains("WARNING: 1 record `slot-used` is wrong"),
+        told.contains("WARNING: 1 record `slot-used` names a slot that does not fit"),
         "{told}"
     );
     assert!(
@@ -105,7 +105,7 @@ fn a_wrong_name_of_a_slot_is_told() {
     std::fs::write(&many, lines.join("\n")).unwrap();
     let told = text(&ugv(&["judge", many.to_str().unwrap()]));
     assert!(
-        told.contains("WARNING: 100 records `slot-used` are wrong"),
+        told.contains("WARNING: 100 records `slot-used` name a slot that does not fit"),
         "{told}"
     );
     assert!(told.contains("… and 90 more\n"), "{told}");
@@ -116,6 +116,35 @@ fn a_wrong_name_of_a_slot_is_told() {
         "/../../docs/format-examples/minimal.jsonl"
     );
     assert!(!text(&ugv(&["judge", fine])).contains("WARNING"));
+}
+
+/// The program that is judged can be what is wrong. So the report has to say both, and nobody is
+/// told to correct the recording.
+#[test]
+fn work_with_memory_that_was_given_up_is_told() {
+    let recording = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../ugv-judge/tests/recordings/memory-of-another-resource-named.jsonl"
+    );
+    let output = ugv(&["judge", recording]);
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output));
+    let told = text(&output);
+    for part in [
+        "WARNING: 1 record `slot-used` names a slot that the resource has lost",
+        "Either the work uses memory that was given up",
+        "or the record is wrong",
+        "but r1 lost that slot at sequence 7 (5.000 ms), and the memory belongs to r2 now",
+        "reuse-after-fence open at sequence 15",
+    ] {
+        assert!(told.contains(part), "{part}: {told}");
+    }
+    assert!(!told.contains("Correct the program"), "{told}");
+    let result = result(&ugv(&["judge", recording, "--json", "-"]));
+    let verdict = &result["verdict"];
+    assert_eq!(verdict["lost_slots_named"]["count"], 1);
+    assert_eq!(verdict["lost_slots_named"]["first"][0]["seq"], 14);
+    assert_eq!(verdict["ignored_names"], serde_json::Value::Null);
+    assert_eq!(verdict["rules"][0]["open_cases"], 1);
 }
 
 #[test]

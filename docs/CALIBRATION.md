@@ -94,21 +94,24 @@ did wrong. They have up to three open lists for a queue, submit lists again, thr
 away, move resources, have several slots for one resource, and get memory late or not at all.
 Half of them last longer than 2 s, so that rule 3 has something to check. Some use the `id` of
 a resource or a submission number again, write one `fence-completed` for each list, round
-`delay_ns` or do not measure it, or name a wrong slot, list or queue. A test runs 2,000 of them, and 200,000 correct and 200,000 careless ones were run
-once for each recording:
+`delay_ns`, measure it from the first of several lists or not at all, name a wrong slot, list
+or queue, or use memory that a resource has lost. A test runs 2,000 of them, and 200,000 correct
+and 200,000 careless ones were run once for each recording:
 
 | Recorded | Rule | Correct programs blamed | With open cases | Careless programs that broke the rule | Named with certainty | Open cases only |
 |---|---|---|---|---|---|---|
-| `list` and `slot-used` | 1 | 0 | 16,404 | 59,433 | 55,902 | 3,531 |
-| | 3 | 0 | 3,004 | 11,267 | 9,663 | 1,604 |
-| `list` | 1 | 0 | 81,647 | 59,629 | 28,864 | 30,765 |
-| | 3 | 0 | 17,235 | 11,256 | 7,579 | 3,677 |
-| neither | 1 | 0 | 104,563 | 36,170 | 14,017 | 22,153 |
+| `list` and `slot-used` | 1 | 0 | 18,539 | 66,894 | 55,603 | 11,291 |
+| | 3 | 0 | 3,031 | 11,238 | 9,419 | 1,819 |
+| `list` | 1 | 0 | 82,771 | 59,632 | 28,805 | 30,827 |
+| | 3 | 0 | 17,256 | 11,260 | 7,566 | 3,694 |
+| `slot-used` | 1 | 0 | 61,848 | 45,527 | 21,871 | 23,656 |
+| | 3 | 0 | 2,618 | 15,239 | 10,712 | 4,527 |
+| neither | 1 | 0 | 105,109 | 36,170 | 14,017 | 22,153 |
 | | 3 | 0 | 12,875 | 15,233 | 9,104 | 6,129 |
 
-With both fields, the open cases come from programs that name wrong slots, leave uses out, do
-not measure how long work took, write one `fence-completed` for each list of a submission, use an
-`id` again, or choose slots late. No mistake was passed over without a word.
+With both fields, the open cases come from programs that name wrong slots or slots that they have
+lost, leave uses out, do not measure how long work took, write one `fence-completed` for each
+list of a submission, use an `id` again, or choose slots late. No mistake was passed over without a word.
 
 A list that is submitted again and again costs memory only once. A recording of 1,000 uses in
 one list and 10,000 submissions needs 13 MiB. Before, it was 318 MiB.
