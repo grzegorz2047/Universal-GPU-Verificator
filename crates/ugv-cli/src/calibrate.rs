@@ -252,16 +252,19 @@ fn check_bugs(
         }
         reports.push(try_bug(&bug, &checkers, seeds));
     }
-    let known: Vec<_> = reports.iter().filter(|r| !r.blind).collect();
     let found = |r: &&BugReport| r.caught * 100 >= REQUIRED_PERCENT * r.seeds;
-    let count = known.iter().copied().filter(found).count();
-    let (status, detail) = if known.is_empty() || seeds == 0 {
+    let count = reports.iter().filter(found).count();
+    let (status, detail) = if reports.is_empty() || seeds == 0 {
         (SKIPPED, "no bugs to switch on".to_owned())
     } else {
-        let status = if count == known.len() { PASSED } else { FAILED };
+        let status = if count == reports.len() {
+            PASSED
+        } else {
+            FAILED
+        };
         let detail = format!(
             "{count} of {} bugs found for at least {REQUIRED_PERCENT} % of the seeds",
-            known.len()
+            reports.len()
         );
         (status, detail)
     };

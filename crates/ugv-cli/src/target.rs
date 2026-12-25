@@ -18,8 +18,7 @@ pub struct KnownBug {
     pub profile: Profile,
     /// The configurations in which it matters. Empty means all of the target.
     pub configs: &'static [&'static str],
-    /// Written after the judge, by somebody else. `calibrate` reports whether it
-    /// is caught, but does not fail if it is not.
+    /// Written after the judge, by somebody who did not know it. Only shown.
     pub blind: bool,
 }
 

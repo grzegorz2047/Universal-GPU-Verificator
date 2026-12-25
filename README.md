@@ -38,6 +38,10 @@ cargo run --release -p ugv-cli -- replay --bug reuse-without-zeroing
 cargo run --release -p ugv-cli -- compare --html compare.html
 ```
 
+There are two generated workloads: `streaming`, and `shared-queues`, in which two or
+three queues use the same resources while one of them is late. Choose with
+`--workload`; `calibrate` uses both.
+
 `ugv help` lists everything. The commands:
 
 | Command | What it does |

@@ -154,23 +154,30 @@ fn main() -> ExitCode {
 Now `calibrate`, `replay` and `compare` work with your code. Begin with
 `replay`, then run `calibrate`, which adds faults, 200 seeds and a run in real time.
 
-The run in real time is compared with its replay. It can fail although your code is
-right, if your allocator depends on which of two threads comes first, or if it has next
-to no dead memory. Both examples show this now and then; see
-[`docs/CALIBRATION.md`](docs/CALIBRATION.md). `--live-seconds 0` skips it.
+The run in real time is compared with its replay. Memory may differ by 3 % or by one
+heap, whichever is more; `--live-allow-mib` changes the fixed amount. If your allocator
+depends on which of two threads comes first, record the inputs under its lock: call
+`Harness::inputs.record(input)` right after taking the lock, the same with
+`Input::Maintenance` in `maintain`, and return true from `Subject::records_inputs`. The
+region example does this ([`adapter.rs`](examples/attach-regions/src/adapter.rs)); what
+it changed is in [`docs/CALIBRATION.md`](docs/CALIBRATION.md).
 
 ### 6. Mark the dangerous moments (optional)
 
 Threads that switch at an unlucky moment are hard to provoke. Call
 `SyncPoints::hit("after submit")` between two steps that belong together, and the
-harness runs a maintenance step on another thread right there. **Hold no lock at that
-point that maintenance needs**, or it cannot run; the harness reports that after 20 s.
+harness runs another thread right there. While an input is handled, that thread does a
+maintenance step. During maintenance, it hands over the next inputs of the recording,
+for example between the decision to free something and the act. **Hold no lock at that
+point that the other thread needs**, or it cannot run; the harness reports that after
+20 s.
 In production, `SyncPoints::none()` costs one branch, and building `ugv-core` without
 the feature `sync-points` removes even that.
 
 ### 7. Record your own workload (optional)
 
-Write inputs with `Recorder` where the application calls your code. It takes about
+Write inputs with `Recorder` where the application calls your code, inside its lock if
+it has one, so that the recording has the order that the code saw. It takes about
 30 ns per record, never blocks, uses 2 MiB and counts what it had to drop. Then use the
 file in place of the generated workload: `replay my.ugv`. If you record outcomes as
 well, `ugv judge my.ugv` applies the rules to what really happened. Never commit
