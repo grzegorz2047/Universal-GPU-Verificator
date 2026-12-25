@@ -7,8 +7,8 @@ use std::thread;
 use std::time::Duration;
 use ugv_cli::{Checker, LiveRun, RuleSettings, Target};
 use ugv_core::{
-    Event, FakeBackend, FaultPlan, Harness, InputLog, Journal, Observed, Observer, Profile,
-    ReplayConfig, Subject, SyncPoints, VirtualClock,
+    BackendOp, Event, FakeBackend, FaultPlan, Harness, InputLog, Journal, Observed, Observer,
+    Profile, ReplayConfig, Subject, SyncPoints, VirtualClock, replay,
 };
 use ugv_judge::{Rule, Status};
 use ugv_trace::synth::{Scenario, Streaming, streaming};
@@ -76,6 +76,42 @@ fn recorded_work_keeps_its_region() {
         let recycled = judged.verdict.rules.last().unwrap();
         let once = matches!(recycled, (Rule::Custom(_), Status::Passed { checks: 1 }));
         assert!(once, "{recycled:?}");
+    }
+}
+
+/// Two lists use a resource, and one of them is thrown away. The other one still keeps the
+/// region.
+#[test]
+fn every_open_list_keeps_its_region() {
+    let text = r#"{"ugv": 1, "contains": ["resources", "uses", "submissions", "fences"]}
+{"t": 0, "type": "resource-created", "id": 1, "desc": {"bytes": 65536}}
+{"t": 0, "type": "first-use", "id": 1, "queue": 0, "kind": "view", "list": 1}
+{"t": 0, "type": "first-use", "id": 1, "queue": 0, "kind": "view", "list": 2}
+{"t": 1000000, "type": "released", "id": 1}
+{"t": 2000000, "type": "discarded", "queue": 0, "list": 1}
+{"t": 3000000000, "type": "submitted", "queue": 0, "submission": 1, "list": 2}
+{"t": 3001000000, "type": "submitted", "queue": 0, "submission": 2, "list": 2}
+{"t": 3010000000, "type": "fence-completed", "queue": 0, "submission": 1, "delay_ns": 10000000}
+{"t": 6000000000, "type": "fence-completed", "queue": 0, "submission": 2, "delay_ns": 2999000000}
+{"t": 9000000000, "type": "discarded", "queue": 0, "list": 2}
+"#;
+    #[derive(Default)]
+    struct Destroyed(Mutex<Vec<u64>>);
+    impl Observer for Destroyed {
+        fn observe(&self, event: &Event) {
+            if let Observed::Op(BackendOp::Unplaced { .. }) = event.what {
+                self.0.lock().unwrap().push(event.at_ns / 1_000_000);
+            }
+        }
+    }
+    let inputs = Recording::read(text.as_bytes()).unwrap().inputs;
+    for config in RegionTarget.configs() {
+        let factory = RegionTarget.factory(&config, None).unwrap();
+        let destroyed = Arc::new(Destroyed::default());
+        let watch: [Arc<dyn Observer>; 1] = [destroyed.clone()];
+        replay(&inputs, &ReplayConfig::default(), &*factory, &watch).unwrap();
+        let at = destroyed.0.lock().unwrap().clone();
+        assert!(matches!(at[..], [6000..=6020]), "{config}: {at:?} ms");
     }
 }
 
