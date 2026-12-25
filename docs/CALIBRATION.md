@@ -105,9 +105,9 @@ fields, none of 1,200 correct programs was blamed and none of 537 mistakes misse
 less, nobody was blamed, and every mistake that was not named was counted as open.
 
 * None in 252 recordings of the reference implementation and of each example. They were
-  made from replays, faults included, and then judged as recordings. This found two errors
-  in the judge that no other test had shown, the last one in this version: rule 3 blamed
-  memory that a busy queue was still clearing.
+  made from replays, faults included, and then judged as recordings. This found an error in
+  the judge that no other test had shown: rule 3 blamed memory that a busy queue was still
+  clearing.
 
 The workload with held back work found real errors in the judge: 90 false alarms in 840
 runs, all by rule 3, before it knew about recorded work, and one more in the cache of
@@ -175,12 +175,19 @@ after the fix, 3 s each, with no more than 24 at once:
 | Linux | between the recorded input and the call to the GPU | 96 | 96 |
 | Linux | before a submission | 96 | 96 |
 | Linux | between the submission and the signal | 96 | 96 |
-| Linux | after the record of a maintenance step | 96 | 96 |
-| Linux | after a step, before the fences move again | 96 | 96 |
+| Linux | after the record of a maintenance step | 48 | 48 |
+| Linux | after a step, before the fences move again | 48 | 48 |
 | Linux | after a refused heap | 96 | 96 |
 | Linux | around other calls to the GPU | 192 | 192 |
 | Linux | nowhere | 48 | 48 |
-@CI@
+| Windows in CI | six kinds of moments | 288 | 288 |
+| Windows in CI | nowhere | 48 | 48 |
+| Linux in CI | six kinds of moments | 288 | 288 |
+| Linux in CI | nowhere | 48 | 48 |
+
+The memory at the snapshots was the same in all of them, too. The runs in CI are the tests of
+the example, repeated 48 times on each system, eight of them at the same time. A normal run of
+CI does them once.
 **Why the decisions.** Memory alone does not show that the order is lost: the second row
 would pass. If two threads come within microseconds, a recorder outside of the lock does
 not know which of them got the lock first. The region allocator depends on that order. One
@@ -202,8 +209,8 @@ The work after that found two more gaps. Command lists that go to a queue togeth
 one common completion in the recording, although the first can be finished long before the
 last if a thread is held up in between. Now each has its own. And if a thread recorded an
 input between the answer of the code about its memory and the record of the snapshot, the
-snapshot stood behind that input: 2 of 1,000 runs differed by up to 0.94 MiB. The live run now
-asks again. Each of these has a test that holds up a thread there and fails without the fix.
+snapshot stood behind that input. With threads held up there, dead memory at a snapshot
+differed now and then, by up to 0.94 MiB. The live run now asks again. Each of these has a test that holds up a thread there and fails without the fix.
 
 **What cannot be compared exactly**, also for code that records its inputs:
 

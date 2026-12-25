@@ -106,7 +106,8 @@ in an unknown heap, that is a violation; if `heaps` is not listed, nobody checks
 | `lifetimes` | every `resource-ended`, `resource-revived` | rule 3 |
 | `shutdown` | a run to its end, where everything is freed; what is left was leaked | rule 4 |
 | `resources` | what the application does with resources: `resource-created` to `released` | replay, pins in rule 1 |
-| `zeroing`, `steps`, `snapshots` | the records of that name | comparisons, your own rules |
+| `zeroing` | every `zeroing-issued` | rule 3, comparisons |
+| `steps`, `snapshots` | the records of that name | comparisons, your own rules |
 
 Without `uses`, a submission is taken to use everything that is allocated at that
 moment. That is right for most code, and wrong for code that knows better and reuses
@@ -273,7 +274,7 @@ Page-mapped resources can be described, but version 1 of `ugv` does not judge th
 | 260 | `heap-destroyed` | `heap`, `bytes` | |
 | 261 | `resource-ended` | `resource` | It is dead but still has its slot. If it has several, the others stay what they are: this means the newest one that is not dead. |
 | 262 | `resource-revived` | `resource` | It is wanted again and keeps its slot, the newest one. |
-| 263 | `zeroing-issued` | `queue`, `heap`, `offset`, `bytes` | The queue copies zeros over a range. |
+| 263 | `zeroing-issued` | `queue`, `heap`, `offset`, `bytes` | The queue copies zeros over a range. The copy counts as finished when something that was submitted after it on this queue is completed; until then, rule 3 blames nobody for the memory. |
 | 264 | `step-done` | `examined` | A maintenance step ended after looking at this many bookkeeping entries. |
 | 265 | `snapshot` | `streamed_bytes`, `heap_bytes`, `dead_bytes`, `free_bytes` | Memory in total: all resources created so far, all heaps, all dead slots, and what belongs to no slot. |
 | 266 | `slot-used` | `resource`, `queue`, `list`?, `heap`, `offset` | The command list uses this slot of the resource, see [Which slot](#which-slot). |
