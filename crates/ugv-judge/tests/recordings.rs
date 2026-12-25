@@ -2027,6 +2027,8 @@ fn wrong_names_keep_what_was_known_before() {
     assert_eq!(with(&[FREE_MOVED, &new_2, DONE]), Nothing);
 }
 
+const NEXT_STEP: &str = r#"{"type":"maintenance"}"#;
+
 #[test]
 fn a_dead_slot_perhaps_stays_for_a_use_that_a_wrong_name_was_meant_for() {
     let (late, free) = (at(3_000, WORK), at(3_001, FREE_A));
@@ -2039,6 +2041,16 @@ fn a_dead_slot_perhaps_stays_for_a_use_that_a_wrong_name_was_meant_for() {
     };
     assert_eq!(rule_3(&[USED]), Broken(1));
     assert_eq!(rule_3(&[WRONG, USED]), BY_SLOT);
+    // The resource dies after the use.
+    let free_moved = at(3_001, FREE_MOVED);
+    let rule_3 = |name: &str| {
+        let start = [A, MOVED, name, USED, DEAD, DEAD];
+        let records = listed(&[&start[..], &end, &[&free_moved]].concat());
+        let records: Vec<&str> = records.iter().map(String::as_str).collect();
+        found(Rule::ReclaimInTime, &records)
+    };
+    assert_eq!(rule_3(NEXT_STEP), Broken(1));
+    assert_eq!(rule_3(WRONG), Open(2, "`slot-used`"));
 }
 
 #[test]

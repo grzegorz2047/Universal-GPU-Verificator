@@ -150,8 +150,8 @@ struct Heap {
     flying: RangeMap<Flying>,
     /// The same if it is not certain that the work used them.
     doubts: RangeMap<Vec<Doubt>>,
-    /// The last zeroing copies of each range, while any may still run. There are several if
-    /// the later one does not wait for the one before.
+    /// The last zeroing copy of each range on every queue, while any may still run. A later
+    /// one on another queue does not have to wait for the one before.
     zeros: RangeMap<Points>,
     /// The last zeroing copy on each queue.
     zeroed: Points,
@@ -944,17 +944,7 @@ impl State {
         }
         let mut copy = Points::default();
         copy.raise(queue, point);
-        let before = h.zeros.cut(start, end);
-        h.zeros.insert(start, end, copy);
-        for (start, end, copies) in before {
-            for (other, at) in copies.iter() {
-                if !ordered(&self.known, queue, after, (other, at)) {
-                    let mut copy = Points::default();
-                    copy.raise(other, at);
-                    h.zeros.join(start, end, &copy, Points::join);
-                }
-            }
-        }
+        h.zeros.join(start, end, &copy, Points::join);
         h.zeroed.raise(queue, point);
         for slot in h.slots.overlapping_mut(start, end) {
             slot.uses.raise(queue, point);
