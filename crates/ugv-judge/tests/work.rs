@@ -1,6 +1,6 @@
 //! Rule 5 on made-up measurements.
 
-use ugv_judge::{Rule, Status, WAITING, WorkConfig, WorkSample, judge_work, judge_work_with};
+use ugv_judge::{Rule, Status, WAITING, WorkConfig, WorkSample, judge_work};
 
 fn samples(sustained: impl Fn(u64) -> u64) -> Vec<WorkSample> {
     let sample = |waiting| WorkSample {
@@ -14,7 +14,7 @@ fn samples(sustained: impl Fn(u64) -> u64) -> Vec<WorkSample> {
 }
 
 fn broken(sustained: impl Fn(u64) -> u64) -> bool {
-    match judge_work(&samples(sustained)).status(Rule::BoundedWork) {
+    match judge_work(&samples(sustained), &WorkConfig::default()).status(Rule::BoundedWork) {
         Some(Status::Broken { .. }) => true,
         Some(Status::Passed { .. }) => false,
         other => panic!("{other:?}"),
@@ -61,7 +61,7 @@ fn work_in_portions_of_any_size_passes() {
 #[test]
 fn what_was_not_measured_is_skipped() {
     let skipped = |samples: &[WorkSample]| {
-        let verdict = judge_work(samples);
+        let verdict = judge_work(samples, &WorkConfig::default());
         assert_eq!(verdict.rules.len(), 5);
         let status = verdict.status(Rule::BoundedWork);
         matches!(status, Some(Status::Skipped { .. }))
@@ -84,7 +84,7 @@ fn the_rule_can_be_switched_off() {
         off: true,
         ..WorkConfig::default()
     };
-    let verdict = judge_work_with(&samples(|n| n), &config);
+    let verdict = judge_work(&samples(|n| n), &config);
     let why = "switched off";
     assert_eq!(
         verdict.status(Rule::BoundedWork),

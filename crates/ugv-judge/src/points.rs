@@ -1,6 +1,5 @@
 //! Positions on queues.
 
-use ugv_core::QueuePoints;
 use ugv_trace::QueueId;
 
 /// Reads a position from a list with one entry per queue. Missing means 0.
@@ -41,7 +40,7 @@ impl Points {
         }
     }
 
-    pub fn join_all(&mut self, other: &QueuePoints) {
+    pub fn join_all(&mut self, other: &[u64]) {
         for (queue, &point) in (0..).zip(other.iter()) {
             if point > 0 {
                 self.raise(QueueId(queue), point);

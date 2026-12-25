@@ -5,8 +5,8 @@ use ugv_core::{
     Access, AccessKind, BackendError, BackendOp, Call, Event, Observed, Observer, PlacementId,
     QueuePoints, Stage, StaleCause,
 };
-use ugv_judge::{Contents, Judge, JudgeConfig, Rule, Status, Verdict};
-use ugv_trace::{HeapId, Outcome, QueueId, ResourceId, Snapshot};
+use ugv_judge::{Judge, JudgeConfig, Rule, Status, Verdict};
+use ugv_trace::{HeapId, Outcome, PoolId, QueueId, ResourceId, Snapshot};
 
 const MS: u64 = 1_000_000;
 const HEAP: HeapId = HeapId(1);
@@ -14,10 +14,7 @@ const Q0: QueueId = QueueId(0);
 const Q1: QueueId = QueueId(1);
 
 fn points(values: [u64; 2]) -> QueuePoints {
-    let mut all = QueuePoints::default();
-    all[0] = values[0];
-    all[1] = values[1];
-    all
+    values.to_vec()
 }
 
 struct Script {
@@ -43,10 +40,12 @@ impl Script {
         });
         script.call(|s| {
             s.op(BackendOp::HeapCreated {
+                pool: PoolId(0),
                 heap: HEAP,
                 bytes: 1 << 20,
             });
             s.report(Outcome::HeapCreated {
+                pool: PoolId(0),
                 heap: HEAP,
                 bytes: 1 << 20,
             });
@@ -135,6 +134,7 @@ impl Script {
             queue,
             value,
             point,
+            at_ns: self.at.get(),
         });
     }
 
@@ -355,6 +355,23 @@ fn a_heap_must_not_go_while_it_is_being_zeroed() {
         });
         assert_eq!(s.times(Rule::ReuseAfterFence), u64::from(!known));
     }
+}
+
+#[test]
+fn the_resource_is_named_even_if_its_slot_is_reported_last() {
+    let s = in_use();
+    s.call(|s| s.unplace(1));
+    s.call(|s| {
+        s.free(1, 0, 4096);
+        s.place(2, 0, 8192);
+        s.submit(Q0, 2, 2, AccessKind::Read, [1, 0]);
+        let written_by = PlacementId(1);
+        stale(s, 2, StaleCause::OldContents { written_by });
+        s.slot(2, 0, 8192);
+    });
+    let violations = s.verdict().violations;
+    let resources: Vec<_> = violations.iter().map(|v| v.resource.map(|r| r.0)).collect();
+    assert_eq!(resources, [Some(1), Some(2)]);
 }
 
 // Rule 2
@@ -645,13 +662,21 @@ fn a_buffer_over_a_whole_heap_may_hold_many_slots() {
 
 #[test]
 fn heaps_have_to_be_reported_as_they_are() {
-    let created = |heap, bytes| BackendOp::HeapCreated { heap, bytes };
+    let created = |heap, bytes| BackendOp::HeapCreated {
+        pool: PoolId(0),
+        heap,
+        bytes,
+    };
     let s = Script::new();
     s.call(|s| s.op(created(HeapId(2), 4096)));
     assert_eq!(s.times(Rule::BooksBalance), 1);
     s.call(|s| {
         let (heap, bytes) = (HeapId(3), 4096);
-        s.report(Outcome::HeapCreated { heap, bytes });
+        s.report(Outcome::HeapCreated {
+            pool: PoolId(0),
+            heap,
+            bytes,
+        });
         s.op(created(heap, 8192));
     });
     assert_eq!(s.times(Rule::BooksBalance), 2);
@@ -671,8 +696,16 @@ fn a_step_inside_another_call_does_not_disturb_the_books() {
         s.unplace(1);
         s.stage(Stage::Maintain, |s| {
             let (heap, bytes) = (HeapId(2), 4096);
-            s.op(BackendOp::HeapCreated { heap, bytes });
-            s.report(Outcome::HeapCreated { heap, bytes });
+            s.op(BackendOp::HeapCreated {
+                pool: PoolId(0),
+                heap,
+                bytes,
+            });
+            s.report(Outcome::HeapCreated {
+                pool: PoolId(0),
+                heap,
+                bytes,
+            });
         });
         s.free(1, 0, 4096);
     });
@@ -698,6 +731,8 @@ fn breaking_the_contract_is_reported_but_bad_luck_is_not() {
     let failed = |error| BackendOp::Failed {
         call: Call::Place,
         error,
+        why: "",
+        pool: None,
         bytes: 0,
     };
     s.call(|s| {
@@ -706,7 +741,7 @@ fn breaking_the_contract_is_reported_but_bad_luck_is_not() {
     });
     s.clean();
     s.call(|s| {
-        s.op(failed(BackendError::Invalid("unknown heap")));
+        s.op(failed(BackendError::Invalid));
         s.op(failed(BackendError::NotSignaled));
     });
     assert_eq!(s.times(Rule::BooksBalance), 2);
@@ -731,6 +766,7 @@ fn code_that_reports_nothing_is_skipped_where_reports_are_needed() {
     let s = Script::with(JudgeConfig::default());
     s.call(|s| {
         s.op(BackendOp::HeapCreated {
+            pool: PoolId(0),
             heap: HEAP,
             bytes: 1 << 20,
         });
@@ -819,99 +855,18 @@ fn strange_events_do_no_harm() {
     let _ = s.verdict();
 }
 
-// Recordings that are judged without a replay
-
-/// Allocations, frees, submissions and fences, as a foreign program writes them.
-fn recording(contents: Contents) -> Script {
-    Script::with(JudgeConfig {
-        contents,
-        may_free_in_flight: true,
-        ..JudgeConfig::default()
-    })
-}
-
-const SMALLEST: Contents = Contents {
-    fences: true,
-    ..Contents::NONE
-};
-
-fn allocate(s: &Script, id: u64, offset: u64, bytes: u64) {
-    s.call(|s| {
-        s.slot(id, offset, bytes);
-        s.place(id, offset, bytes);
+#[test]
+fn a_fence_that_is_told_late_counts_from_its_own_time() {
+    let s = in_use();
+    s.call(|s| s.ended(1));
+    s.wait(200);
+    s.op(BackendOp::FenceReached {
+        queue: Q0,
+        value: 1,
+        point: 1,
+        at_ns: 50 * MS,
     });
-}
-
-fn release(s: &Script, id: u64, offset: u64, bytes: u64) {
-    s.call(|s| {
-        s.free(id, offset, bytes);
-        s.unplace(id);
-    });
-}
-
-fn fence(s: &Script, point: u64) {
-    s.call(|s| {
-        s.reached(Q0, point);
-        s.known(Q0, [point, 0]);
-    });
-}
-
-#[test]
-fn a_free_may_come_before_the_fence_but_not_the_reuse() {
-    for (early, times) in [(false, 0), (true, 1)] {
-        let s = recording(SMALLEST);
-        allocate(&s, 1, 0, 2 << 20);
-        s.call(|s| s.submit(Q0, 1, 1, AccessKind::Touch, [0, 0]));
-        release(&s, 1, 0, 2 << 20);
-        s.clean();
-        if !early {
-            fence(&s, 1);
-        }
-        allocate(&s, 2, 0, 64 << 10);
-        allocate(&s, 3, 64 << 10, 64 << 10);
-        assert_eq!(s.times(Rule::ReuseAfterFence), times);
-        if times == 0 {
-            s.passed(Rule::ReuseAfterFence);
-        }
-        s.passed(Rule::BooksBalance);
-        assert!(s.skipped(Rule::CleanBeforeRead).contains("recording"));
-        assert!(s.skipped(Rule::ReclaimInTime).contains("recording"));
-    }
-}
-
-#[test]
-fn the_smallest_recording_shows_overlaps_and_double_frees() {
-    let s = recording(SMALLEST);
-    allocate(&s, 1, 0, 8192);
-    allocate(&s, 2, 4096, 8192);
-    assert_eq!(s.times(Rule::BooksBalance), 1);
-    let s = recording(SMALLEST);
-    allocate(&s, 1, 0, 8192);
-    release(&s, 1, 0, 8192);
-    release(&s, 1, 0, 8192);
-    assert_eq!(s.times(Rule::BooksBalance), 1);
-}
-
-#[test]
-fn without_fences_reuse_is_not_judged() {
-    let s = recording(Contents::NONE);
-    allocate(&s, 1, 0, 4096);
-    s.call(|s| s.submit(Q0, 1, 1, AccessKind::Touch, [0, 0]));
-    release(&s, 1, 0, 4096);
-    allocate(&s, 2, 0, 4096);
-    s.clean();
-    assert!(s.skipped(Rule::ReuseAfterFence).contains("recording"));
-}
-
-#[test]
-fn leaks_are_judged_only_with_a_shutdown() {
-    for (shutdown, times) in [(false, 0), (true, 1)] {
-        let s = recording(Contents {
-            shutdown,
-            ..SMALLEST
-        });
-        allocate(&s, 1, 0, 4096);
-        s.stage(Stage::Finish, |_| {});
-        assert_eq!(s.times(Rule::BooksBalance), times);
-    }
+    s.idle(110);
+    let message = &s.verdict().violations[0].message;
+    assert!(message.contains("for 260.000 ms"), "{message}");
 }

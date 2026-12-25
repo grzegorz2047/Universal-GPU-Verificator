@@ -7,7 +7,8 @@ use sample::{Bug, Design, PLAIN, Sample};
 use std::sync::Arc;
 use ugv_core::{FaultPlan, Harness, Observer, Profile, ReplayConfig, Subject, replay};
 use ugv_judge::{
-    Judge, JudgeConfig, Rule, Status, Verdict, WAITING, WorkMeter, WorkSample, judge_work,
+    Judge, JudgeConfig, Rule, Status, Verdict, WAITING, WorkConfig, WorkMeter, WorkSample,
+    judge_work,
 };
 use ugv_trace::InputTrace;
 use ugv_trace::synth::{Streaming, streaming, waiting_plateau};
@@ -25,28 +26,35 @@ fn run(inputs: &InputTrace, design: Design, faults: FaultPlan, observer: Arc<dyn
 fn judge(seed: u64, design: Design, profile: Profile) -> Verdict {
     let settings = Streaming::quick(seed);
     let inputs = streaming(settings);
-    let faults = FaultPlan::seeded(profile, seed, settings.duration_ms * 1_000_000);
+    let faults = FaultPlan::seeded(
+        profile,
+        seed,
+        settings.layout.queues,
+        settings.duration_ms * 1_000_000,
+    );
     let judge = Arc::new(Judge::new(JudgeConfig::default()));
     run(&inputs, design, faults, judge.clone());
     judge.verdict()
 }
 
 /// Seeds for each design and kind of fault.
-const SEEDS: u64 = 4;
+///
+/// The seed also selects the unit size, the number of queues and the pools.
+const SEEDS: u64 = 3;
 
 const DEDICATED: Design = Design {
     dedicated: true,
     ..PLAIN
 };
 const ROUNDED: Design = Design {
-    round: 64 << 10,
+    round: 4,
     report_first: true,
-    heap_bytes: 8 << 20,
+    heaps_per_usual: 2,
     ..PLAIN
 };
 const EAGER: Design = Design {
     zero_when_freed: true,
-    heap_bytes: 4 << 20,
+    heaps_per_usual: 4,
     ..PLAIN
 };
 
@@ -108,7 +116,7 @@ fn every_bug_breaks_its_rule() {
     for (bug, design, rule) in cases {
         let mut caught = 0;
         let mut others = Vec::new();
-        for seed in 0..5 {
+        for seed in 0..6 {
             let verdict = judge(seed, Design { bug, ..design }, Profile::Everything);
             let broken = matches!(verdict.status(rule), Some(Status::Broken { .. }));
             caught += u32::from(broken);
@@ -122,7 +130,7 @@ fn every_bug_breaks_its_rule() {
                 assert!(violation.recent.len() <= 8 && !violation.recent.is_empty());
             }
         }
-        println!("{bug:?}: {caught} of 5, {others:?}");
+        println!("{bug:?}: {caught} of 6, {others:?}");
         assert!(caught > 0, "{bug:?} was never caught by {rule}: {others:?}");
     }
 }
@@ -152,7 +160,7 @@ fn looking_at_each_resource_a_few_times_is_bounded_work() {
     let last = samples[3];
     assert!(last.examined >= Some(32_000), "{last:?}");
     assert!(last.steps >= 100 && last.steps < 110, "{last:?}");
-    let verdict = judge_work(&samples);
+    let verdict = judge_work(&samples, &WorkConfig::default());
     assert_eq!(
         verdict.status(Rule::BoundedWork),
         Some(&Status::Passed { checks: 4 })
@@ -163,7 +171,7 @@ fn looking_at_each_resource_a_few_times_is_bounded_work() {
 fn scans_are_found_even_if_rare_or_partial() {
     for (every, part) in [(1, 1), (10, 1), (1, 64)] {
         let samples = measure(Bug::Scans(every, part), &WAITING, 120);
-        let verdict = judge_work(&samples);
+        let verdict = judge_work(&samples, &WorkConfig::default());
         assert_eq!(
             verdict.status(Rule::BoundedWork),
             Some(&Status::Broken { times: 1 }),

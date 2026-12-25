@@ -6,7 +6,8 @@
 //! [`judge_work`] do the same for rule 5, which needs several runs.
 //!
 //! A rule that found nothing to check is [`Status::Skipped`], never passed. The
-//! same goes for rules whose data is missing from a recording ([`Contents`]).
+//! same goes for rules whose data is missing from a recording
+//! ([`JudgeConfig::contents`]).
 //!
 //! # How the rules are applied
 //!
@@ -54,7 +55,16 @@
 //! * Work in maintenance that grows by less than one entry per 128 waiting
 //!   resources, that comes back less often than about every 12th step, or that
 //!   starts only above some number of resources.
-//! * With [`JudgeConfig::may_free_in_flight`]: heaps destroyed too early.
+//!
+//! In a recording that is judged as it is ([`JudgeConfig::for_recording`]), in
+//! addition:
+//!
+//! * Rule 2, and zeroing in rule 1: the recording does not say what waits for what.
+//! * Heaps destroyed too early, because freeing may come before the fence.
+//! * If the recording does not say what a submission uses, everything allocated at
+//!   that time counts as used. Code that reuses memory at once because it knows
+//!   that no work ever touched it is then blamed wrongly; the message mentions the
+//!   assumption. Recording the uses avoids that.
 
 mod points;
 mod ranges;
@@ -67,8 +77,8 @@ use state::State;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use ugv_core::{Event, Observer};
 
-pub use verdict::{Contents, JudgeConfig, Rule, Status, Verdict, Violation};
-pub use work::{WAITING, WorkConfig, WorkMeter, WorkSample, judge_work, judge_work_with};
+pub use verdict::{JudgeConfig, Rule, Status, Verdict, Violation};
+pub use work::{WAITING, WorkConfig, WorkMeter, WorkSample, judge_work};
 
 /// Watches one run and applies rules 1 to 4.
 pub struct Judge {
