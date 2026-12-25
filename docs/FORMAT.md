@@ -57,10 +57,17 @@ of your choice.
 * Record a decision (`slot-allocated`, `slot-freed`, …) right after it took effect.
 * Records from several threads need one common counter for the sequence number. If your
   code has a lock, record inputs while holding it. Otherwise two threads can be recorded
-  in one order and get the lock in the other. That is harmless for most code, but a
-  replay of an allocator that depends on who comes first can drift away.
+  in one order and get the lock in the other. Mostly that is harmless, with two
+  exceptions: a replay of an allocator that depends on who comes first can drift away,
+  and if a `pinned` is recorded before a `covered` or `released` of the same resource
+  that your code got first, freeing the resource looks as if it ignored the pin.
 * If you cannot keep up, drop records and count them. Reports on such recordings
-  begin with a warning.
+  begin with a warning, and `shutdown` does not count: what seems to be left at the end
+  may just have lost its record. The same goes for a recording without an end record,
+  which was cut off.
+* Recorded work that is never submitted needs a `discarded`. Without it, everything the
+  work uses counts as in use until the next submission on that queue, and a leak of it
+  is hidden from rule 3.
 
 ### Settings
 
@@ -98,12 +105,45 @@ in an unknown heap, that is a violation; if `heaps` is not listed, nobody checks
 | `heaps` | every `heap-created`, `heap-destroyed` | rule 4 |
 | `lifetimes` | every `resource-ended`, `resource-revived` | rule 3 |
 | `shutdown` | a run to its end, where everything is freed; what is left was leaked | rule 4 |
-| `resources` | what the application does with resources: `resource-created` to `released` | replay |
+| `resources` | what the application does with resources: `resource-created` to `released` | replay, pins in rule 1 |
 | `zeroing`, `steps`, `snapshots` | the records of that name | comparisons, your own rules |
 
 Without `uses`, a submission is taken to use everything that is allocated at that
 moment. That is right for most code, and wrong for code that knows better and reuses
 memory which no submission ever touched.
+
+With `uses`, a use counts from its record on, not only from the submission. It belongs to
+the slot that the resource has at that moment (the newest, if it has several), or else to
+the next one that it gets, and stays with this slot if the resource moves. If the slot is
+freed before the submission, the memory still must not go to another resource before the
+fence. A new resource with the same `id` counts as another resource.
+
+There is one exception. If the resource was dead, covered or released when the use was
+recorded, and gets another slot before the submission, the use belongs to that slot,
+whether the old one is freed before or after. Record a `resource-revived` if the work
+does use the old one.
+
+Two resources on the same memory at the same time, such as temporary render targets that
+take turns, are **not supported yet**, even if the work is in order: rule 4 calls every
+overlap of slots a mistake.
+
+A recording does not say which queue waits for which. So a write that does not wait for
+a read on another queue is found only in a replay, and so are reads of old contents.
+
+Rule 1 also says that a pinned resource keeps its memory. This is checked if the
+recording has `pinned` records and contains `resources`, besides what rule 1 needs
+anyway. Two things are allowed, and need no record of their own:
+
+* **Moving** a pinned resource: record the new `slot-allocated` and the old
+  `slot-freed`, in any order. If the old slot is freed first, the new one has to come
+  before the next input with the `id` of this resource. Inputs about others may come in
+  between.
+* **Freeing** pinned resources when the program ends: after such a `slot-freed`, there
+  is no input any more but `fence-completed`, `out-of-memory` and `maintenance`.
+
+Rule 3 does not blame anyone for keeping a pinned resource. It trusts every `pinned`,
+also if the recording does not contain `resources` or the resource was released before.
+A forgotten `unpinned` therefore hides a leak from rule 3.
 
 If the key is missing, the recording is taken to contain whatever is found in it,
 except `shutdown`, and the report says so.
@@ -115,7 +155,7 @@ except `shutdown`, and the report says so.
 
 `resource`, `id`, `by`, `heap` and `submission` are names that you give: any 64-bit
 number. Do not use an address of your program for them. `queue` and `pool` count
-from 0 and have 32 bits.
+from 0 and have 32 bits. A recording whose inputs name a queue above 1023 is refused.
 
 A **slot** is the piece of a heap that belongs to one resource. A slot is dead when
 its resource is not wanted any more but the memory cannot be reused yet.
@@ -130,13 +170,14 @@ its resource is not wanted any more but the memory cannot be reused yet.
 | 4 | `uncovered` | `id`, `by` | The range belongs to `id` again. |
 | 5 | `first-use` | `id`, `queue`, `kind` | First use by the next submission on the queue. |
 | 6 | `whole-upload` | `id`, `queue` | The next submission on the queue overwrites all of it. |
-| 7 | `pinned` | `id` | Something outside the code under test keeps it alive. |
-| 8 | `unpinned` | `id` | That is over. |
+| 7 | `pinned` | `id` | Something outside the code under test refers to it, for example a view. Its memory has to stay, even if it is covered or released. Pins count. |
+| 8 | `unpinned` | `id` | One pin is over. |
 | 9 | `released` | `id` | The application gave it up for good. |
-| 10 | `submitted` | `queue`, `submission` | Everything recorded for the queue so far was submitted. |
+| 10 | `submitted` | `queue`, `submission` | Everything recorded for the queue so far was submitted. If the submission failed, record `discarded` instead. Otherwise the judge waits for a fence that never comes. |
 | 11 | `fence-completed` | `queue`, `submission`, `delay_ns` | The GPU finished it, this long after the submission. |
 | 12 | `out-of-memory` | `pool` (0), `requested_bytes` | The system refused to provide memory. Record every refusal: in a replay, those less than 40 ms apart make one period in which requests of this size or more fail. |
-| 13 | `maintenance` | | The code under test gets time for its regular work now, for example once per frame. Without any of these, a replay does it every 10 ms. |
+| 13 | `maintenance` | | The code under test gets time for its regular work now, for example once per frame. Fences recorded right after it, up to 1 ms later, finished while that work ran. Without any of these, a replay does it every 10 ms. |
+| 14 | `discarded` | `queue` | Everything recorded for the queue since the last submission was thrown away. The GPU never sees it, and it uses nothing any more. |
 
 `kind` in `first-use`: `upload` (writes a part, the rest keeps its contents), `view`
 (reads), `barrier` (neither reads nor writes), `copy` (reads as the source of a
@@ -241,6 +282,7 @@ Records may be in any order in the file. Fields that are not listed are 0.
 | 11 `fence-completed` | `queue` | `submission` | `delay_ns` | | | |
 | 12 `out-of-memory` | `pool` | `requested_bytes` | | | | |
 | 13 `maintenance` | | | | | | |
+| 14 `discarded` | `queue` | | | | | |
 | 257 `slot-allocated`, 258 `slot-freed` | | `resource` | `heap` | `offset` | `bytes` | |
 | 259 `heap-created` | `pool` | `heap` | `bytes` | | | |
 | 260 `heap-destroyed` | | `heap` | `bytes` | | | |

@@ -12,9 +12,9 @@ the test.
 
 | | Name | Rule |
 |---|---|---|
-| 1 | `reuse-after-fence` | A freed slot is not reused before every queue that used it has passed its fence. |
+| 1 | `reuse-after-fence` | A freed slot is not reused before every queue that used it has passed its fence. A resource that something outside still refers to (pinned), or that recorded work will use, is not freed at all. A write waits for reads on other queues. |
 | 2 | `clean-before-read` | No queue reads a reused slot before its zeroing or a full overwrite is complete and visible to that queue. |
-| 3 | `reclaim-in-time` | A resource that stays dead is reclaimed within a set time (2 s). |
+| 3 | `reclaim-in-time` | A resource that stays dead, and that no recorded work needs, is reclaimed within a set time (2 s). |
 | 4 | `books-balance` | Units, heaps and handles add up at every step, and nothing is left at the end. |
 | 5 | `bounded-work` | Work per maintenance step does not grow with the number of waiting resources. It is counted, not timed. |
 
@@ -26,9 +26,9 @@ A rule that had nothing to check is `SKIPPED`, with the reason. That is not a pa
 cargo run --release -p ugv-cli -- calibrate
 ```
 
-This takes about a minute. It checks that `ugv` finds the mistakes built into the
-reference allocator, stays silent about the correct one, and gives the same results as
-a run in real time.
+This takes about a minute on 4 cores. It checks that `ugv` finds the mistakes built into
+the reference allocator, stays silent about the correct one, and gives the same results
+as a run in real time.
 
 ```bash
 cargo run --release -p ugv-cli -- replay --bug reuse-without-zeroing
@@ -37,6 +37,10 @@ cargo run --release -p ugv-cli -- replay --bug reuse-without-zeroing
 ```bash
 cargo run --release -p ugv-cli -- compare --html compare.html
 ```
+
+There are two generated workloads: `streaming`, and `shared-queues`, in which two or
+three queues use the same resources while one of them is late, or busy for seconds. Choose with
+`--workload`; `calibrate` uses both.
 
 `ugv help` lists everything. The commands:
 
@@ -96,7 +100,11 @@ What the judge is known to miss is listed at the top of
 [`crates/ugv-judge/src/lib.rs`](crates/ugv-judge/src/lib.rs), and how it did with
 mistakes it was not written for in [`docs/CALIBRATION.md`](docs/CALIBRATION.md).
 
-Resources that are mapped page by page can be recorded but are not judged yet.
+Not supported yet:
+
+* Resources that are mapped page by page can be recorded but are not judged.
+* Resources that share memory on purpose, such as temporary render targets that take
+  turns. Rule 4 calls that a mistake.
 
 ## Reports
 

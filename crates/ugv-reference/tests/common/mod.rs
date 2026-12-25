@@ -19,9 +19,14 @@ pub struct Findings {
     pub overlaps: u64,
     /// Placed resources that were destroyed although they may still be in use.
     pub early_unplace: u64,
+    /// Writes that do not wait for reads on another queue.
+    pub unordered_writes: u64,
+    /// Slots of pinned resources that were freed before the end.
+    pub pins_broken: u64,
     /// Calls that no correct code makes.
     pub misuse: u64,
-    /// Resources that were still dead a second after the grace period.
+    /// Resources that were still dead a second after the grace period, counted from
+    /// when the last recorded use was submitted or thrown away.
     pub lost: u64,
     /// Heaps and placements at the end.
     pub left: usize,
@@ -72,9 +77,34 @@ struct State {
     /// Destroyed placements that may still be in use.
     old: Vec<Range>,
     dead: BTreeMap<ResourceId, Nanos>,
+    /// Uses that are recorded but not submitted.
+    open: BTreeMap<QueueId, BTreeSet<ResourceId>>,
+    pins: BTreeMap<ResourceId, u32>,
+    ending: bool,
 }
 
 impl State {
+    fn input(&mut self, at_ns: Nanos, input: &Input) {
+        match *input {
+            Input::FirstUse { id, queue, .. } | Input::WholeUpload { id, queue } => {
+                self.open.entry(queue).or_default().insert(id);
+            }
+            Input::Submitted { queue, .. } | Input::Discarded { queue } => {
+                for id in self.open.remove(&queue).unwrap_or_default() {
+                    if let Some(at) = self.dead.get_mut(&id) {
+                        *at = at_ns;
+                    }
+                }
+            }
+            Input::Pinned { id } => *self.pins.entry(id).or_default() += 1,
+            Input::Unpinned { id } => {
+                let count = self.pins.entry(id).or_default();
+                *count = count.saturating_sub(1);
+            }
+            _ => {}
+        }
+    }
+
     fn op(&mut self, op: &BackendOp) {
         match *op {
             BackendOp::HeapCreated { heap, .. } => {
@@ -144,6 +174,7 @@ impl State {
                 self.old.retain(|r| r.may_be_in_use(&self.finished));
             }
             BackendOp::StaleRead { .. } => self.found.stale_reads += 1,
+            BackendOp::UnorderedWrite { .. } => self.found.unordered_writes += 1,
             BackendOp::Failed { error, .. } => match error {
                 BackendError::Failed | BackendError::OutOfMemory => self.found.seen.failed += 1,
                 _ => self.found.misuse += 1,
@@ -163,6 +194,8 @@ impl State {
             }
             Outcome::SlotFreed { resource, .. } => {
                 self.dead.remove(&resource);
+                let pinned = self.pins.get(&resource).is_some_and(|n| *n > 0);
+                self.found.pins_broken += u64::from(pinned && !self.ending);
             }
             Outcome::StepDone { examined } if !self.first_queue_finished => {
                 let most = &mut self.found.seen.examined_early;
@@ -181,11 +214,15 @@ impl Observer for Watch {
         let state = &mut *self.0.lock().unwrap();
         match &event.what {
             Observed::Op(op) => state.op(op),
+            Observed::Input(input) => state.input(event.at_ns, input),
             Observed::Outcome(outcome) => state.outcome(event.at_ns, outcome),
             Observed::Begin(Stage::Finish) => {
                 let limit = event.at_ns.saturating_sub(state.grace + 1000 * MS);
-                let lost = state.dead.values().filter(|at| **at < limit);
+                let open: BTreeSet<_> = state.open.values().flatten().collect();
+                let lost = state.dead.iter();
+                let lost = lost.filter(|(id, at)| **at < limit && !open.contains(id));
                 state.found.lost = lost.count() as u64;
+                state.ending = true;
             }
             Observed::End(Stage::Finish) => {
                 state.found.left = state.heaps.len() + state.live.len();

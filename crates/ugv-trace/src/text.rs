@@ -8,7 +8,7 @@ use serde::Serialize;
 use serde_json::{Map, Value, json};
 use std::io::{self, Write};
 
-const INPUTS: [&str; 13] = [
+const INPUTS: [&str; 14] = [
     "resource-created",
     "range-assigned",
     "covered",
@@ -22,6 +22,7 @@ const INPUTS: [&str; 13] = [
     "fence-completed",
     "out-of-memory",
     "maintenance",
+    "discarded",
 ];
 
 const OUTCOMES: [&str; 9] = [

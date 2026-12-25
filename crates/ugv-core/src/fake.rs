@@ -14,6 +14,10 @@ use ugv_trace::{HeapId, PoolId, QueueId, Settings};
 ///   which position. A read of memory that somebody else wrote, or whose last
 ///   write the reading queue does not wait for, is reported as
 ///   [`BackendOp::StaleRead`].
+/// * A write has to wait for the reads of the same placement on other queues since
+///   its last write. If the writing queue does not, that is reported as
+///   [`BackendOp::UnorderedWrite`], even if the reads happen to be over by then: the
+///   code cannot know that.
 /// * A queue sees a write if it made the write itself, waited for the writing
 ///   queue, or was given the work after the CPU had learned that the write is
 ///   finished.
@@ -93,10 +97,28 @@ fn invalid(why: &'static str) -> Problem {
     Problem { error, why }
 }
 
+/// Queues and positions on them.
+type QueueReads = Vec<(QueueId, u64)>;
+
+/// Which fences a call sees.
+#[derive(Clone, Copy)]
+enum Sight {
+    /// All until now.
+    Now,
+    /// All until now, and later calls the same ones.
+    Fix,
+    /// Those until then.
+    Fixed(Nanos),
+}
+
 struct State {
+    sight: Sight,
     queues: Vec<Queue>,
     heaps: BTreeMap<HeapId, Heap>,
     placements: BTreeMap<PlacementId, Placed>,
+    /// For each placement, the queues that read it since the last write, each with
+    /// the position of its last read.
+    reads: BTreeMap<PlacementId, QueueReads>,
     next_heap: u64,
     next_placement: u64,
     /// Bytes of all heaps in each pool.
@@ -157,9 +179,11 @@ impl FakeBackend {
         };
         let failures = faults.failing_calls.iter();
         let state = State {
+            sight: Sight::Now,
             queues: (0..queues).map(queue).collect(),
             heaps: BTreeMap::new(),
             placements: BTreeMap::new(),
+            reads: BTreeMap::new(),
             next_heap: 1,
             next_placement: 1,
             used: vec![0; settings.pools.len()],
@@ -198,6 +222,13 @@ impl FakeBackend {
         self.lock().run_until(now, &self.journal);
     }
 
+    /// From the next call on, no further fence is reached until this is switched off or
+    /// the code waits for one. In a run in real time, a maintenance step then sees the
+    /// same fences at each of its looks, as in a replay, where a step takes no time.
+    pub(crate) fn fix_fences(&self, on: bool) {
+        self.lock().sight = if on { Sight::Fix } else { Sight::Now };
+    }
+
     /// Runs a call: lets the GPU catch up, injects a planned failure or does the
     /// work, and reports an error.
     fn call<T>(
@@ -209,7 +240,8 @@ impl FakeBackend {
     ) -> Result<T, BackendError> {
         let mut state = self.lock();
         let now = self.clock.now();
-        state.run_until(now, &self.journal);
+        let seen = state.sight(now);
+        state.run_until(seen, &self.journal);
         let count = state.calls.entry(call).or_default();
         let nth = *count;
         *count += 1;
@@ -263,6 +295,16 @@ impl State {
     fn queue(&mut self, queue: QueueId) -> Result<&mut Queue, Problem> {
         let q = self.queues.get_mut(queue.0 as usize);
         q.ok_or(invalid("unknown queue"))
+    }
+
+    fn sight(&mut self, now: Nanos) -> Nanos {
+        if let Sight::Fix = self.sight {
+            self.sight = Sight::Fixed(now);
+        }
+        match self.sight {
+            Sight::Fixed(seen) => seen,
+            _ => now,
+        }
     }
 
     fn run_until(&mut self, now: Nanos, journal: &Journal) {
@@ -433,6 +475,7 @@ impl Backend for FakeBackend {
         self.call(Call::Unplace, None, 0, |s, _| {
             let placed = s.placements.remove(&placement);
             let placed = placed.ok_or(invalid("unknown placement"))?;
+            s.reads.remove(&placement);
             if let Some(heap) = s.heaps.get_mut(&placed.heap) {
                 heap.placements -= 1;
             }
@@ -463,6 +506,29 @@ impl Backend for FakeBackend {
             sees[queue.0 as usize] = point;
             for &Access { placement, kind } in work.accesses {
                 let placed = s.placements[&placement];
+                match kind {
+                    AccessKind::Touch => {}
+                    AccessKind::WriteAll | AccessKind::WritePart => {
+                        for (reader, read_at) in s.reads.remove(&placement).unwrap_or_default() {
+                            if sees[reader.0 as usize] < read_at {
+                                self.op(BackendOp::UnorderedWrite {
+                                    queue,
+                                    point,
+                                    placement,
+                                    reader,
+                                    read_at,
+                                });
+                            }
+                        }
+                    }
+                    AccessKind::Read => {
+                        let reads = s.reads.entry(placement).or_default();
+                        match reads.iter_mut().find(|(q, _)| *q == queue) {
+                            Some((_, last)) => *last = point,
+                            None => reads.push((queue, point)),
+                        }
+                    }
+                }
                 let Some(heap) = s.heaps.get_mut(&placed.heap) else {
                     continue;
                 };
@@ -523,10 +589,10 @@ impl Backend for FakeBackend {
     }
 
     fn wait(&self, queue: QueueId, value: u64) -> Result<(), BackendError> {
-        let until = self.call(Call::Wait, None, 0, |s, now| {
+        let until = self.call(Call::Wait, None, 0, |s, _| {
             let q = s.queue(queue)?;
             if q.value() >= value {
-                return Ok(now);
+                return Ok(0);
             }
             let signal = q
                 .signal_for(value)
@@ -535,7 +601,11 @@ impl Backend for FakeBackend {
         })?;
         self.clock.sleep_until(until);
         let mut state = self.lock();
-        state.run_until(self.clock.now(), &self.journal);
+        if let Sight::Fixed(seen) = &mut state.sight {
+            *seen = until.max(*seen);
+        }
+        let seen = state.sight(self.clock.now());
+        state.run_until(seen, &self.journal);
         self.observe(&mut state, queue)
             .map(drop)
             .map_err(|p| p.error)

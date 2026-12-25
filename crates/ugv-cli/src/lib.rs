@@ -8,6 +8,7 @@ mod args;
 mod calibrate;
 mod compare;
 mod judge;
+mod live;
 mod page;
 mod replay;
 mod report;
@@ -16,6 +17,9 @@ mod run;
 mod target;
 
 pub use args::main_with;
+pub use live::{LiveComparison, LiveRun};
 pub use rules::RuleSettings;
-pub use run::{Checker, Difference, Judged, judge_recording, largest_difference};
+pub use run::{
+    Checker, Deviation, Difference, Judged, Limits, Tolerance, judge_recording, largest_difference,
+};
 pub use target::{KnownBug, ReferenceTarget, Target};

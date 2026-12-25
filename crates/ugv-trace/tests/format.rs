@@ -52,6 +52,7 @@ fn sample() -> Recording {
             requested_bytes: 1 << 40,
         },
         Input::Maintenance,
+        Input::Discarded { queue },
     ];
     inputs.extend(kinds.map(|kind| Input::FirstUse { id, queue, kind }));
     let (resource, offset, bytes) = (id, 65_536, 131_072);
@@ -311,9 +312,165 @@ fn the_generator_covers_every_kind_of_input_in_every_layout() {
             let name = format!("{:?}", r.what);
             seen.insert(name.split([' ', '{']).next().unwrap().to_owned());
         }
+        // Work is thrown away only on the compute queue, in some of the seeds.
+        seen.remove("Discarded");
         assert_eq!(seen.len(), 12, "{seen:?}");
         assert_eq!(trace.queues(), settings.layout.queues);
         let times: Vec<u64> = trace.records().iter().map(|r| r.at_ns).collect();
         assert!(times.is_sorted());
     }
+}
+
+/// What the workload for shared resources promises.
+#[test]
+fn most_resources_are_shared_while_a_queue_is_late() {
+    use std::collections::{BTreeMap, BTreeSet};
+    use ugv_trace::synth::{Scenario, Sharing};
+    for seed in 0..9 {
+        let trace = Scenario::Sharing.quick(seed);
+        assert_eq!(trace, Scenario::Sharing.quick(seed));
+        assert_eq!(trace.queues(), Sharing::quick(seed).layout.queues);
+        // On which queues work that uses a resource is running.
+        let mut open: BTreeMap<QueueId, Vec<ResourceId>> = BTreeMap::new();
+        let mut running: BTreeMap<(QueueId, SubmissionId), Vec<ResourceId>> = BTreeMap::new();
+        let (mut created, mut shared, mut late) = (0, BTreeSet::<ResourceId>::new(), 0);
+        for r in trace.records() {
+            match r.what {
+                Input::ResourceCreated { .. } => created += 1,
+                Input::FirstUse { id, queue, .. } | Input::WholeUpload { id, queue } => {
+                    open.entry(queue).or_default().push(id);
+                }
+                Input::Submitted { queue, submission } => {
+                    let ids = open.remove(&queue).unwrap_or_default();
+                    for ((other, _), used) in &running {
+                        if *other != queue {
+                            shared.extend(ids.iter().filter(|id| used.contains(id)));
+                        }
+                    }
+                    running.insert((queue, submission), ids);
+                }
+                Input::FenceCompleted {
+                    queue,
+                    submission,
+                    delay_ns,
+                } => {
+                    late += usize::from(delay_ns > 25_000_000);
+                    running.remove(&(queue, submission));
+                }
+                _ => {}
+            }
+        }
+        assert!(
+            created > 500 && late > 100,
+            "seed {seed}: {created}, {late}"
+        );
+        assert!(
+            shared.len() * 10 > created * 7,
+            "seed {seed}: {} of {created}",
+            shared.len()
+        );
+    }
+}
+
+/// One queue is busy for seconds with resources that die at once, resources are
+/// pinned twice, and a queue overwrites what another one reads.
+#[test]
+fn shared_queues_have_a_long_job_second_pins_and_overwrites() {
+    use std::collections::{BTreeMap, BTreeSet};
+    use ugv_trace::synth::Scenario;
+    for seed in 0..9 {
+        let trace = Scenario::Sharing.quick(seed);
+        let records = trace.records();
+        let long: Vec<(QueueId, SubmissionId)> = (records.iter())
+            .filter_map(|r| match r.what {
+                Input::FenceCompleted {
+                    queue,
+                    submission,
+                    delay_ns: 4_500_000_000..,
+                } => Some((queue, submission)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(long.len(), 1, "seed {seed}");
+        let begin = records.iter().position(|r| {
+            let (queue, submission) = long[0];
+            r.what == Input::Submitted { queue, submission }
+        });
+        let on = |input: &Input| match *input {
+            Input::Submitted { queue, .. } => Some(queue),
+            _ => None,
+        };
+        let after = records[begin.unwrap() + 1..].iter();
+        let after: Vec<QueueId> = after.filter_map(|r| on(&r.what)).collect();
+        assert!(after.len() > 5, "seed {seed}: {after:?}");
+        assert!(!after.contains(&long[0].0), "seed {seed}: {after:?}");
+
+        let mut pins: BTreeMap<ResourceId, u32> = BTreeMap::new();
+        let mut twice = 0;
+        let mut readers: BTreeMap<ResourceId, BTreeSet<QueueId>> = BTreeMap::new();
+        let mut overwrites = 0;
+        for r in records {
+            match r.what {
+                Input::Pinned { id } => {
+                    let count = pins.entry(id).or_default();
+                    *count += 1;
+                    twice += u32::from(*count == 2);
+                }
+                Input::FirstUse {
+                    id,
+                    queue,
+                    kind: UseKind::View,
+                } => {
+                    readers.entry(id).or_default().insert(queue);
+                }
+                Input::FirstUse { id, queue, .. } | Input::WholeUpload { id, queue } => {
+                    let read = readers.remove(&id).unwrap_or_default();
+                    overwrites += u32::from(read.iter().any(|q| *q != queue));
+                }
+                _ => {}
+            }
+        }
+        assert!(
+            twice >= 3 && overwrites >= 3,
+            "{seed}: {twice}, {overwrites}"
+        );
+    }
+}
+
+/// Uses can wait for their submission for seconds, or never get there.
+#[test]
+fn streaming_holds_work_back_and_throws_some_away() {
+    let (mut held, mut discarded, mut uploads, mut twice) = (0, 0, 0, 0);
+    for seed in [1, 4, 7, 10, 13, 16] {
+        let settings = Streaming::quick(seed);
+        assert_eq!(settings.layout.queues, 3);
+        let mut since = None;
+        let mut uploading = false;
+        let mut pinned = None;
+        for r in streaming(settings).records() {
+            match r.what {
+                Input::FirstUse { queue, .. } if queue.0 == 2 => {
+                    since.get_or_insert(r.at_ns);
+                }
+                Input::Submitted { queue, .. } if queue.0 == 2 => {
+                    held += u32::from(since.take().is_some_and(|t| r.at_ns - t > 2_000_000_000));
+                }
+                Input::Discarded { queue } if queue.0 == 2 => {
+                    discarded += 1;
+                    since = None;
+                }
+                Input::WholeUpload { queue, .. } if queue.0 == 1 => uploading = true,
+                Input::Submitted { queue, .. } if queue.0 == 1 => uploading = false,
+                Input::Discarded { .. } => {
+                    uploads += u32::from(std::mem::take(&mut uploading));
+                }
+                Input::Pinned { id } => {
+                    twice += u32::from(pinned.replace(id) == Some(id));
+                }
+                _ => {}
+            }
+        }
+    }
+    assert!(held > 0 && discarded > 0, "{held}, {discarded}");
+    assert!(uploads > 0 && twice > 0, "{uploads}, {twice}");
 }

@@ -3,7 +3,7 @@
 use crate::heaps::{Heaps, Room};
 use crate::{Bug, Config};
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap, VecDeque};
 use ugv_core::{
     Access, AccessKind, BackendError, Harness, MemoryReport, Nanos, Placement, PlacementId,
 };
@@ -151,6 +151,8 @@ pub struct Books {
     pools: Vec<Pool>,
     pub queues: Vec<Queue>,
     next_ticket: u64,
+    /// With [`Bug::WaitsInOrder`], all dead resources, the first to die in front.
+    in_order: VecDeque<Entry>,
     /// Slots that could not be freed because a call failed.
     retry: Vec<Entry>,
     /// Heaps that are to be destroyed because a call failed.
@@ -184,6 +186,7 @@ impl Books {
             pools: (0..pools).map(|_| Pool::default()).collect(),
             queues: (0..queues).map(|_| Queue::default()).collect(),
             next_ticket: 0,
+            in_order: VecDeque::new(),
             retry: Vec::new(),
             unwanted: Vec::new(),
             memory: MemoryReport::default(),
@@ -245,18 +248,22 @@ impl Books {
     }
 
     pub fn unpin(&mut self, id: ResourceId) {
-        self.change(id, |r| r.pins = r.pins.saturating_sub(1));
+        let all = self.has(Bug::OneUnpinEndsAll);
+        self.change(id, |r| {
+            r.pins = if all { 0 } else { r.pins.saturating_sub(1) };
+        });
     }
 
     /// Changes a resource and finds out whether that ends or revives it.
     fn change(&mut self, id: ResourceId, change: impl FnOnce(&mut Resource)) {
         let keep_candidate = self.has(Bug::LostRevivedCandidate);
+        let ignore_pins = self.has(Bug::PinsIgnored);
         let Some(r) = self.resources.get_mut(&id) else {
             return;
         };
         change(r);
         let was_dead = r.dead;
-        r.dead = (r.covered || r.released) && r.pins == 0;
+        r.dead = (r.covered || r.released) && (r.pins == 0 || ignore_pins);
         let dead = r.dead;
         let Some(slot) = &r.slot else {
             if dead && r.released {
@@ -316,6 +323,16 @@ impl Books {
             }
             r.open += 1;
             self.queues[queue].recorded.push((id, kind));
+        }
+    }
+
+    /// The uses recorded for `queue` will never be submitted.
+    pub fn throw_away(&mut self, queue: usize) {
+        let Some(q) = self.queues.get_mut(queue) else {
+            return;
+        };
+        for (id, kind) in std::mem::take(&mut q.recorded) {
+            self.close_use(id, kind, queue, None);
         }
     }
 
@@ -463,6 +480,10 @@ impl Books {
         if let Some(r) = self.resources.get_mut(&id) {
             r.candidate = Some(Candidate { ticket, due });
         }
+        if self.has(Bug::WaitsInOrder) {
+            self.in_order.push_back(Entry { id, ticket });
+            return;
+        }
         self.free_due(Entry { id, ticket });
     }
 
@@ -507,6 +528,22 @@ impl Books {
         if self.has(Bug::RebuildAndSortEveryStep) {
             due = self.rebuild(examined);
         }
+        while let Some(&entry) = self.in_order.front() {
+            *examined += 1;
+            let waits = self.resources.get(&entry.id).is_some_and(|r| {
+                let used = r.slot.iter().flat_map(|slot| &slot.used.0);
+                let running = |&(q, value): &(usize, u64)| value > self.queues[q].seen;
+                let early = r.candidate.is_some_and(|c| c.due > now);
+                r.is(entry) && (r.open > 0 || early || used.copied().any(|u| running(&u)))
+            });
+            if waits {
+                break;
+            }
+            self.in_order.pop_front();
+            if self.route(entry, now) {
+                due.push(entry);
+            }
+        }
         for i in 0..self.queues.len() {
             while let Some(&Reverse((value, entry))) = self.queues[i].waiting.peek() {
                 *examined += 1;
@@ -541,6 +578,15 @@ impl Books {
         let now = self.harness.clock.now();
         if self.route(entry, now) {
             self.free(entry.id);
+        }
+    }
+
+    /// The same for one that [`take_due`](Self::take_due) returned a moment ago.
+    pub fn free_decided(&mut self, entry: Entry) {
+        if self.has(Bug::RevivedWhileBeingFreed) {
+            self.free(entry.id);
+        } else {
+            self.free_due(entry);
         }
     }
 
@@ -668,13 +714,16 @@ impl Books {
         let (heap, offset, bytes) = (slot.room.id, slot.room.offset, slot.old_bytes);
         let gpu = &self.harness.backend;
         let queue_id = QueueId(queue as u32);
+        let announce = self.config.bug != Some(Bug::ClearNotAnnounced);
         try_often(|| gpu.copy_zeros(queue_id, heap, offset, bytes))?;
         // From now on the queue uses the slot, whatever becomes of the batch.
         let q = &mut self.queues[queue];
         q.owe_signal();
         slot.old_bytes = 0;
         slot.note_use(queue, q.next_value(), self.config.bug);
-        slot.written = Some((queue, q.next_value()));
+        if announce {
+            slot.written = Some((queue, q.next_value()));
+        }
         self.report(Outcome::ZeroingIssued {
             queue: queue_id,
             heap,
@@ -696,6 +745,9 @@ impl Books {
         };
         let before: Vec<(usize, u64)> = match kind {
             AccessKind::Touch | AccessKind::Read => slot.written.into_iter().collect(),
+            AccessKind::WritePart | AccessKind::WriteAll if self.has(Bug::WriteIgnoresReads) => {
+                slot.written.into_iter().collect()
+            }
             AccessKind::WritePart | AccessKind::WriteAll => slot.used.0.clone(),
         };
         let mut others = before.into_iter().filter(|(on, _)| *on != queue);
@@ -722,6 +774,11 @@ impl Books {
             if kind == AccessKind::WriteAll {
                 slot.old_bytes = 0;
             }
+        } else if self.config.bug == Some(Bug::DiscardedUploadTrusted)
+            && kind == AccessKind::WriteAll
+            && let Some(slot) = &mut r.slot
+        {
+            slot.old_bytes = 0;
         }
         if r.open == 0
             && std::mem::take(&mut r.parked)
@@ -736,9 +793,7 @@ impl Books {
     /// Waits for the GPU and gives back what it can. True if nothing is left.
     pub fn give_everything_back(&mut self) -> bool {
         for i in 0..self.queues.len() {
-            for (id, kind) in std::mem::take(&mut self.queues[i].recorded) {
-                self.close_use(id, kind, i, None);
-            }
+            self.throw_away(i);
             if self.queues[i].owed && self.signal(i).is_err() {
                 continue;
             }

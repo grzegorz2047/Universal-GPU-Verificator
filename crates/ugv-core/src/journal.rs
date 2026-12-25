@@ -1,7 +1,7 @@
 use crate::{Access, BackendError, Call, Clock, Nanos, PlacementId};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
-use ugv_trace::{HeapId, Outcome, PoolId, QueueId};
+use ugv_trace::{HeapId, Input, Outcome, PoolId, QueueId};
 
 /// A position on every queue, by queue number. Position `n` means the `n`-th piece
 /// of work that was given to the queue, counting submissions and zeroing copies
@@ -107,6 +107,21 @@ pub enum BackendOp {
         /// What is wrong.
         cause: StaleCause,
     },
+    /// A write in the submission just reported can land while an earlier submission
+    /// on another queue still reads the same placement, because nothing makes the
+    /// writing queue wait for it.
+    UnorderedWrite {
+        /// The queue that writes.
+        queue: QueueId,
+        /// The position of the writing work.
+        point: u64,
+        /// What is written.
+        placement: PlacementId,
+        /// The queue that reads.
+        reader: QueueId,
+        /// The position of the last read on that queue.
+        read_at: u64,
+    },
     /// A queue was told to signal its fence.
     Signaled {
         /// The queue.
@@ -176,10 +191,14 @@ pub enum Stage {
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Observed {
     /// The code under test was called. Calls can nest when a thread switch is
-    /// forced: a maintenance step then runs inside another call.
+    /// forced: a maintenance step then runs while an input is handled, or inputs are
+    /// handled inside a maintenance step.
     Begin(Stage),
     /// The call returned.
     End(Stage),
+    /// What the application did. It comes right after [`Begin`](Self::Begin), before
+    /// the code under test learns of it.
+    Input(Input),
     /// The backend did something.
     Op(BackendOp),
     /// The code under test reported something.

@@ -5,12 +5,13 @@ use crate::rule::{NAME, RecycleEmpty};
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use ugv_cli::{RuleSettings, Target};
-use ugv_core::{AccessKind, Factory, Harness, MemoryReport, OutcomeSink, Subject};
+use ugv_core::{AccessKind, Factory, Harness, InputLog, MemoryReport, OutcomeSink, Subject};
 use ugv_judge::CustomRule;
 use ugv_trace::{Input, Memory, Outcome, ResourceDesc, ResourceId, UseKind};
 
 struct Adapter {
     outcomes: Arc<dyn OutcomeSink>,
+    inputs: InputLog,
     state: Mutex<State>,
 }
 
@@ -21,7 +22,8 @@ struct State {
 
 struct Known {
     desc: ResourceDesc,
-    pinned: bool,
+    /// How many views outside refer to it.
+    pins: u32,
     /// The application does not want it any more.
     gone: bool,
 }
@@ -36,10 +38,10 @@ impl State {
     fn change(&mut self, id: ResourceId, change: impl FnOnce(&mut Known)) {
         if let Some(known) = self.known.get_mut(&id) {
             change(known);
-            if !known.gone {
-                self.regions.revive(id);
-            } else if !known.pinned {
+            if known.gone && known.pins == 0 {
                 self.regions.discard(id);
+            } else {
+                self.regions.revive(id);
             }
         }
     }
@@ -56,13 +58,14 @@ impl State {
 impl Subject for Adapter {
     fn input(&self, input: &Input) {
         let mut state = self.lock();
+        self.inputs.record(input);
         match *input {
             // There is no code for these.
             Input::ResourceCreated { desc, .. } if desc.memory == Memory::PageMapped => {}
             Input::ResourceCreated { id, desc } => {
                 let known = Known {
                     desc,
-                    pinned: false,
+                    pins: 0,
                     gone: false,
                 };
                 state.known.insert(id, known);
@@ -71,8 +74,10 @@ impl Subject for Adapter {
                 state.change(id, |known| known.gone = true);
             }
             Input::Uncovered { id, .. } => state.change(id, |known| known.gone = false),
-            Input::Pinned { id } => state.change(id, |known| known.pinned = true),
-            Input::Unpinned { id } => state.change(id, |known| known.pinned = false),
+            Input::Pinned { id } => state.change(id, |known| known.pins += 1),
+            Input::Unpinned { id } => {
+                state.change(id, |known| known.pins = known.pins.saturating_sub(1));
+            }
             Input::WholeUpload { id, queue } => {
                 state.use_resource(id, queue.0, AccessKind::WriteAll);
             }
@@ -85,13 +90,24 @@ impl Subject for Adapter {
                 state.use_resource(id, queue.0, kind);
             }
             Input::Submitted { queue, .. } => state.regions.submit(queue.0 as usize),
+            Input::Discarded { queue } => state.regions.throw_away(queue.0 as usize),
             _ => {}
         }
     }
 
     fn maintain(&self) {
-        let examined = self.lock().regions.maintain();
+        let mut state = self.lock();
+        self.inputs.record(&Input::Maintenance);
+        let examined = state.regions.maintain();
+        drop(state);
         self.outcomes.report(Outcome::StepDone { examined });
+    }
+
+    /// Resources lie next to each other in the order in which they come, and the
+    /// neighbours decide when a region is recycled. So the recording needs the order
+    /// in which threads got the lock.
+    fn records_inputs(&self) -> bool {
+        true
     }
 
     fn memory(&self) -> MemoryReport {
@@ -144,6 +160,7 @@ impl Target for RegionTarget {
             );
             Box::new(Adapter {
                 outcomes: h.outcomes,
+                inputs: h.inputs,
                 state: Mutex::new(State {
                     regions,
                     known: BTreeMap::new(),

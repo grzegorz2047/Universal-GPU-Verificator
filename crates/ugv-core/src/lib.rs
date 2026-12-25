@@ -41,5 +41,5 @@ pub use journal::{
 };
 pub use playback::play_back;
 pub use replay::{ReplayConfig, ReplayError, ReplaySummary, replay};
-pub use subject::{Factory, Harness, MemoryReport, Subject};
+pub use subject::{Factory, Harness, InputLog, MemoryReport, Subject};
 pub use sync::{SyncHook, SyncPoints};

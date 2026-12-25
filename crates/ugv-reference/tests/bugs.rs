@@ -3,9 +3,9 @@
 mod common;
 
 use common::{Findings, MS, faults, run};
-use ugv_core::{FaultPlan, Nanos, Profile};
+use ugv_core::{FaultPlan, Nanos, Profile, ReplaySummary};
 use ugv_reference::{Bug, Config};
-use ugv_trace::synth::{Streaming, streaming, waiting_plateau};
+use ugv_trace::synth::{Scenario, Streaming, streaming, waiting_plateau};
 
 /// Work of the generated workloads never runs for as long as the default grace
 /// period, which therefore hides slots that are freed too early.
@@ -61,10 +61,113 @@ fn without_zeroing_old_contents_are_read() {
     assert!(share(bug, Profile::None, DEFAULT, stale) > 0);
 }
 
+/// Two queues have to use one resource at the same time, which `streaming` does in only
+/// about 1 of 25 runs.
 #[test]
 fn a_forgotten_queue_leads_to_early_reuse() {
-    let reused = |f: &Findings| f.early_reuse > 0;
-    assert!(share(Bug::LastQueueOnly, Profile::LateFence, SHORT, reused) > 0);
+    let config = Config {
+        bug: Some(Bug::LastQueueOnly),
+        grace_ns: SHORT,
+        ..Config::default()
+    };
+    let hit = |seed: &u64| {
+        let trace = Scenario::Sharing.quick(*seed);
+        let plan = FaultPlan::seeded(Profile::LateFence, *seed, trace.queues(), 3_000 * MS);
+        run(&trace, config, plan).0.early_reuse > 0
+    };
+    let count = (0..20).filter(hit).count();
+    assert!(count >= 18, "{count} of 20");
+}
+
+/// Only visible if an input arrives in the middle of a maintenance step.
+#[test]
+fn a_resource_that_comes_back_too_late_loses_its_slot() {
+    let config = Config {
+        bug: Some(Bug::RevivedWhileBeingFreed),
+        grace_ns: SHORT,
+        ..Config::default()
+    };
+    let harm = |profile| {
+        let hit = |seed: &u64| {
+            let trace = Scenario::Sharing.quick(*seed);
+            let plan = FaultPlan::seeded(profile, *seed, trace.queues(), 3_000 * MS);
+            run(&trace, config, plan).0.early_unplace > 0
+        };
+        (0..20).filter(hit).count()
+    };
+    assert_eq!(harm(Profile::None), 0);
+    let count = harm(Profile::ThreadSwitch);
+    assert!(count >= 16, "{count} of 20");
+}
+
+/// With resources that several queues share, both mistakes about other queues do
+/// harm for every seed.
+#[test]
+fn mistakes_about_other_queues_show_when_queues_share() {
+    for (bug, grace_ns) in [
+        (Bug::LastQueueOnly, SHORT),
+        (Bug::ClearNotAnnounced, DEFAULT),
+    ] {
+        let config = Config {
+            bug: Some(bug),
+            grace_ns,
+            ..Config::default()
+        };
+        for seed in 0..12 {
+            let trace = Scenario::Sharing.quick(seed);
+            let (found, _) = run(&trace, config, FaultPlan::default());
+            let harm = match bug {
+                Bug::LastQueueOnly => found.early_unplace,
+                _ => found.stale_reads,
+            };
+            assert!(harm > 0, "{}, seed {seed}: {found:?}", bug.name());
+        }
+    }
+}
+
+/// Runs a mistake without any faults in the workload where queues share resources.
+fn sharing(bug: Option<Bug>, seed: u64) -> (Findings, ReplaySummary) {
+    let config = Config {
+        bug,
+        ..Config::default()
+    };
+    let trace = Scenario::Sharing.quick(seed);
+    run(&trace, config, FaultPlan::default())
+}
+
+#[test]
+fn a_write_overtakes_a_read_on_another_queue() {
+    for seed in 0..12 {
+        let (found, _) = sharing(Some(Bug::WriteIgnoresReads), seed);
+        assert!(found.unordered_writes > 0, "seed {seed}: {found:?}");
+    }
+}
+
+#[test]
+fn the_second_pin_of_a_resource_is_lost() {
+    for seed in 0..12 {
+        let (found, _) = sharing(Some(Bug::OneUnpinEndsAll), seed);
+        assert!(found.pins_broken > 0, "seed {seed}: {found:?}");
+    }
+}
+
+/// While one queue has a long job, resources pile up that nobody uses any more.
+#[test]
+fn one_long_job_holds_everything_back() {
+    let dead = |bug, seed| {
+        let (_, summary) = sharing(bug, seed);
+        summary.snapshots[2].1.dead_bytes // at 6 s, 3 s after the last input
+    };
+    let more = |seed: &u64| dead(Some(Bug::WaitsInOrder), *seed) > 3 * dead(None, *seed);
+    let count = (0..12).filter(more).count();
+    assert!(count >= 10, "{count} of 12");
+}
+
+#[test]
+fn after_a_discarded_upload_old_contents_are_read() {
+    let stale = |f: &Findings| f.stale_reads > 0;
+    let bug = Bug::DiscardedUploadTrusted;
+    assert!(share(bug, Profile::None, DEFAULT, stale) > 0);
 }
 
 #[test]

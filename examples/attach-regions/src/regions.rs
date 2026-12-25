@@ -36,7 +36,7 @@ struct Region {
     pending: usize,
     /// For each queue, the fence value after the last work here.
     last: Vec<u64>,
-    /// In the list of empty regions.
+    /// In the list of empty regions, or waiting for a queue.
     listed: bool,
 }
 
@@ -48,6 +48,8 @@ struct Queue {
     owes_signal: bool,
     /// For each queue, the value that work here comes after.
     waited: Vec<u64>,
+    /// Regions without anything alive, by the value that they wait for.
+    waiting: BTreeMap<u64, Vec<HeapId>>,
 }
 
 /// The allocator. Callers put it behind a lock.
@@ -64,7 +66,7 @@ pub struct Regions {
     open: Vec<Option<HeapId>>,
     /// For each pool, regions with nothing in them.
     spare: Vec<Vec<HeapId>>,
-    /// Regions in which everything died, oldest first.
+    /// Regions to look at, because everything in them died.
     empty: VecDeque<HeapId>,
 }
 
@@ -95,6 +97,7 @@ impl Regions {
             signaled: 0,
             owes_signal: false,
             waited: vec![0; queues as usize],
+            waiting: BTreeMap::new(),
         };
         Self {
             gpu,
@@ -269,10 +272,21 @@ impl Regions {
     fn list_if_empty(&mut self, heap: HeapId) {
         if let Some(region) = self.regions.get_mut(&heap)
             && region.live == 0
+            && region.pending == 0
             && !region.listed
         {
             region.listed = true;
             self.empty.push_back(heap);
+        }
+    }
+
+    /// Forgets the uses noted for `queue`.
+    pub fn throw_away(&mut self, queue: usize) {
+        for (heap, _) in std::mem::take(&mut self.queues[queue].pending) {
+            if let Some(region) = self.regions.get_mut(&heap) {
+                region.pending -= 1;
+            }
+            self.list_if_empty(heap);
         }
     }
 
@@ -306,13 +320,16 @@ impl Regions {
         };
         if retry(|| self.gpu.submit(QueueId(queue as u32), &work)).is_ok() {
             let value = self.queues[queue].signaled + 1;
-            for heap in heaps {
-                if let Some(region) = self.regions.get_mut(&heap) {
+            for heap in &heaps {
+                if let Some(region) = self.regions.get_mut(heap) {
                     region.last[queue] = value;
                 }
             }
             self.queues[queue].owes_signal = true;
             self.signal(queue);
+        }
+        for heap in heaps {
+            self.list_if_empty(heap);
         }
     }
 
@@ -327,33 +344,40 @@ impl Regions {
 
     /// Empties the regions that the GPU is done with. Returns how many regions it
     /// looked at.
+    ///
+    /// A region waits for one queue after the other, so one that takes long holds back
+    /// only what it uses itself.
     pub fn maintain(&mut self) -> u64 {
+        let mut reached = Vec::new();
         for queue in 0..self.queues.len() {
             self.signal(queue);
+            let value = retry(|| self.gpu.completed(QueueId(queue as u32))).unwrap_or(0);
+            let waiting = &mut self.queues[queue].waiting;
+            let still = waiting.split_off(&(value + 1));
+            let done = std::mem::replace(waiting, still);
+            self.empty.extend(done.into_values().flatten());
+            reached.push(value);
         }
         let mut examined = 0;
-        while let Some(&heap) = self.empty.front() {
+        while let Some(heap) = self.empty.pop_front() {
             examined += 1;
-            let region = &self.regions[&heap];
-            if region.live == 0 && (region.pending > 0 || !self.done(&region.last)) {
-                // The others died later, so they are not likely to be ready.
-                break;
+            let Some(region) = self.regions.get_mut(&heap) else {
+                continue;
+            };
+            region.listed = false;
+            if region.live > 0 || region.pending > 0 {
+                continue;
             }
-            self.empty.pop_front();
-            if let Some(region) = self.regions.get_mut(&heap) {
-                region.listed = false;
-                if region.live == 0 {
-                    self.recycle(heap);
+            match (0..reached.len()).find(|q| region.last[*q] > reached[*q]) {
+                Some(queue) => {
+                    region.listed = true;
+                    let waiting = &mut self.queues[queue].waiting;
+                    waiting.entry(region.last[queue]).or_default().push(heap);
                 }
+                None => self.recycle(heap),
             }
         }
         examined
-    }
-
-    fn done(&self, values: &[u64]) -> bool {
-        (0u32..).zip(values).all(|(queue, &value)| {
-            value == 0 || retry(|| self.gpu.completed(QueueId(queue))).is_ok_and(|v| v >= value)
-        })
     }
 
     /// Takes everything out of a region. Nobody uses it any more.
@@ -411,7 +435,7 @@ impl Regions {
             self.discard(id);
         }
         for queue in 0..self.queues.len() {
-            self.queues[queue].pending.clear();
+            self.throw_away(queue);
             self.signal(queue);
             let value = self.queues[queue].signaled;
             let _ = retry(|| self.gpu.wait(QueueId(queue as u32), value));
@@ -423,5 +447,8 @@ impl Regions {
             self.destroy(heap);
         }
         self.empty.clear();
+        for queue in &mut self.queues {
+            queue.waiting.clear();
+        }
     }
 }

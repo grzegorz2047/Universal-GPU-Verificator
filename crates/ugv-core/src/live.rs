@@ -7,10 +7,11 @@
 
 use crate::replay::{delays, refusals};
 use crate::{
-    BackendError, BackendOp, Call, Clock, Event, Factory, FakeBackend, FaultPlan, Harness, Journal,
-    Nanos, Observed, Observer, Subject, SyncPoints,
+    BackendError, BackendOp, Call, Clock, Event, Factory, FakeBackend, FaultPlan, Harness,
+    InputLog, Journal, Nanos, Observed, Observer, Subject, SyncPoints,
 };
 use std::collections::{BTreeMap, VecDeque};
+use std::fmt;
 use std::io::Write;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -20,6 +21,16 @@ use ugv_trace::{
     Content, Input, InputTrace, Outcome, QueueId, Recorder, ResourceId, Settings, Snapshot,
     SubmissionId,
 };
+
+/// What a live run did, besides the recording.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LiveSummary {
+    /// The measured duration.
+    pub duration_ns: Nanos,
+    /// The code under test recorded its inputs itself, so their order is the one in
+    /// which it handled them.
+    pub records_inputs: bool,
+}
 
 /// The time since this clock was made.
 #[derive(Debug)]
@@ -79,7 +90,63 @@ struct Tap<W: Write + Send + 'static> {
     recorder: Arc<Recorder<W>>,
     /// The application's submissions of each queue.
     queues: Vec<Mutex<Submissions>>,
+    /// When the last maintenance step began, as recorded.
+    last_step: AtomicU64,
+    /// What the code under test recorded itself.
+    logged: Count,
 }
+
+#[derive(Default)]
+struct Count {
+    inputs: AtomicU64,
+    steps: AtomicU64,
+}
+
+impl Count {
+    fn add(&self, input: &Input) {
+        let step = *input == Input::Maintenance;
+        let count = if step { &self.steps } else { &self.inputs };
+        count.fetch_add(1, Ordering::SeqCst);
+    }
+
+    fn get(&self) -> (u64, u64) {
+        let load = |count: &AtomicU64| count.load(Ordering::SeqCst);
+        (load(&self.inputs), load(&self.steps))
+    }
+}
+
+/// The code under test did not use its [`InputLog`] as it says in
+/// [`Subject::records_inputs`], so the recording is wrong.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WrongInputLog {
+    /// What `records_inputs` returned.
+    announced: bool,
+    /// Inputs and maintenance steps that the code recorded.
+    logged: (u64, u64),
+    /// Inputs and maintenance steps that it was called with.
+    handed: (u64, u64),
+}
+
+impl fmt::Display for WrongInputLog {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let ((inputs, steps), (all_inputs, all_steps)) = (self.logged, self.handed);
+        if self.announced {
+            write!(
+                f,
+                "the code under test says that it records its inputs, but it recorded {inputs} \
+                 of {all_inputs} inputs, {steps} of {all_steps} maintenance steps"
+            )
+        } else {
+            write!(
+                f,
+                "the code under test recorded {inputs} inputs and {steps} maintenance steps, \
+                 but its `records_inputs` returns false, so they are recorded twice"
+            )
+        }
+    }
+}
+
+impl std::error::Error for WrongInputLog {}
 
 #[derive(Default)]
 struct Submissions {
@@ -90,6 +157,17 @@ struct Submissions {
 }
 
 impl<W: Write + Send + 'static> Tap<W> {
+    /// Records what the application does, or that a maintenance step begins.
+    fn record(&self, now: Nanos, input: &Input) {
+        self.recorder.input(now, input);
+        if let Input::Submitted { queue, submission } = *input {
+            self.submissions(queue).current = Some((submission, now));
+        }
+        if *input == Input::Maintenance {
+            self.last_step.store(now, Ordering::SeqCst);
+        }
+    }
+
     fn submissions(&self, queue: QueueId) -> MutexGuard<'_, Submissions> {
         let queue = &self.queues[queue.0 as usize];
         queue.lock().unwrap_or_else(PoisonError::into_inner)
@@ -171,7 +249,9 @@ fn split(script: &InputTrace, queues: u32) -> Vec<Vec<Task>> {
                 open.entry(queue).or_default().push(id);
                 (Some(queue), vec![id])
             }
-            Input::Submitted { queue, .. } => (Some(queue), Vec::new()),
+            Input::Submitted { queue, .. } | Input::Discarded { queue } => {
+                (Some(queue), Vec::new())
+            }
             // Fences, memory and maintenance are up to the live run.
             _ => continue,
         };
@@ -181,7 +261,7 @@ fn split(script: &InputTrace, queues: u32) -> Vec<Vec<Task>> {
         for id in ids {
             last.insert(id, (thread, position));
         }
-        if let Input::Submitted { queue, .. } = r.what {
+        if let Input::Submitted { queue, .. } | Input::Discarded { queue } = r.what {
             for id in open.remove(&queue).unwrap_or_default() {
                 last.insert(id, (thread, position));
             }
@@ -198,8 +278,9 @@ fn split(script: &InputTrace, queues: u32) -> Vec<Vec<Task>> {
 
 /// Plays `script` in real time against the code that `factory` builds, and
 /// records what really happens: one thread for the application, one for every
-/// further queue, one for maintenance and the recorder's own. Returns the measured
-/// duration. The caller makes the recorder with [`settings`] and finishes it.
+/// further queue, one for maintenance and the recorder's own. Fails if the code
+/// records its inputs in a wrong way. The caller makes the recorder with [`settings`]
+/// and finishes it.
 ///
 /// # Panics
 ///
@@ -209,12 +290,14 @@ pub fn run_and_record<W: Write + Send + 'static>(
     config: LiveConfig,
     factory: &Factory<'_>,
     recorder: &Arc<Recorder<W>>,
-) -> Nanos {
+) -> Result<LiveSummary, WrongInputLog> {
     let clock = Arc::new(SystemClock::new());
     let queues = script.queues();
     let tap = Arc::new(Tap {
         recorder: recorder.clone(),
         queues: (0..queues).map(|_| Mutex::default()).collect(),
+        last_step: AtomicU64::new(0),
+        logged: Count::default(),
     });
     let journal = Arc::new(Journal::new(clock.clone(), vec![tap.clone()]));
     let backend = Arc::new(FakeBackend::new(
@@ -233,6 +316,16 @@ pub fn run_and_record<W: Write + Send + 'static>(
         backend: backend.clone(),
         outcomes: journal.clone(),
         points: SyncPoints::none(),
+        inputs: InputLog::new({
+            let (tap, clock, backend) = (tap.clone(), clock.clone(), backend.clone());
+            Arc::new(move |input| {
+                tap.logged.add(input);
+                tap.record(clock.now(), input);
+                if *input == Input::Maintenance {
+                    backend.fix_fences(true);
+                }
+            })
+        }),
     });
     let threads = split(script, queues);
     let live = Live {
@@ -245,6 +338,7 @@ pub fn run_and_record<W: Write + Send + 'static>(
         progress: threads.iter().map(|_| AtomicU64::new(0)).collect(),
         streamed_bytes: AtomicU64::new(0),
         stop: AtomicBool::new(false),
+        handed: Count::default(),
     };
     thread::scope(|scope| {
         let live = &live;
@@ -260,8 +354,21 @@ pub fn run_and_record<W: Write + Send + 'static>(
         }
     });
     let end = clock.now();
+    let (announced, logged) = (subject.records_inputs(), tap.logged.get());
+    let handed = live.handed.get();
     subject.finish();
-    end
+    if logged == if announced { handed } else { (0, 0) } {
+        Ok(LiveSummary {
+            duration_ns: end,
+            records_inputs: announced,
+        })
+    } else {
+        Err(WrongInputLog {
+            announced,
+            logged,
+            handed,
+        })
+    }
 }
 
 struct Live<'a, W: Write + Send + 'static> {
@@ -275,6 +382,8 @@ struct Live<'a, W: Write + Send + 'static> {
     progress: Vec<AtomicU64>,
     streamed_bytes: AtomicU64,
     stop: AtomicBool,
+    /// What the code under test was called with.
+    handed: Count,
 }
 
 /// How often waiting threads look again.
@@ -303,18 +412,18 @@ impl<W: Write + Send + 'static> Live<'_, W> {
     }
 
     fn input(&self, input: &Input) {
-        let now = self.clock.now();
-        self.tap.recorder.input(now, input);
         if let Input::ResourceCreated { desc, .. } = input {
             self.streamed_bytes.fetch_add(desc.bytes, Ordering::SeqCst);
         }
-        let Input::Submitted { queue, submission } = *input else {
-            return self.subject.input(input);
-        };
-        if let Some(&delay) = self.delays.get(&(queue, submission)) {
+        if let Input::Submitted { queue, submission } = *input
+            && let Some(&delay) = self.delays.get(&(queue, submission))
+        {
             self.backend.set_latency(queue, delay);
         }
-        self.tap.submissions(queue).current = Some((submission, now));
+        self.handed.add(input);
+        if !self.subject.records_inputs() {
+            self.tap.record(self.clock.now(), input);
+        }
         self.subject.input(input);
     }
 
@@ -323,11 +432,16 @@ impl<W: Write + Send + 'static> Live<'_, W> {
         let mut snapshots = 1;
         while !self.stop.load(Ordering::SeqCst) {
             self.clock.sleep_until(step * config.step_ns);
-            let begin = self.clock.now();
-            self.tap.recorder.input(begin, &Input::Maintenance);
+            self.handed.add(&Input::Maintenance);
+            if !self.subject.records_inputs() {
+                self.tap.record(self.clock.now(), &Input::Maintenance);
+                self.backend.fix_fences(true);
+            }
             self.subject.maintain();
-            let now = self.clock.now();
-            if now >= snapshots * config.snapshot_ns {
+            self.backend.fix_fences(false);
+            // A replay decides by the recorded beginning of the step, too. The end
+            // can be past the mark in a step that began before it.
+            if self.tap.last_step.load(Ordering::SeqCst) >= snapshots * config.snapshot_ns {
                 snapshots += 1;
                 let memory = self.subject.memory();
                 self.journal
@@ -339,7 +453,7 @@ impl<W: Write + Send + 'static> Live<'_, W> {
                     })));
             }
             // A step that took too long is not made up for.
-            step = (step + 1).max(now / config.step_ns);
+            step = (step + 1).max(self.clock.now() / config.step_ns);
         }
     }
 }

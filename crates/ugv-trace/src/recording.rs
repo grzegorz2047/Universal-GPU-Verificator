@@ -5,11 +5,12 @@ use crate::{
 };
 use std::sync::Arc;
 
-/// The inputs of a recording, in sequence order, with its settings.
+/// The inputs of a recording, in sequence order, with its settings. Clones share
+/// the records.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct InputTrace {
     settings: Arc<Settings>,
-    records: Vec<Recorded<Input>>,
+    records: Arc<[Recorded<Input>]>,
     dropped: u64,
 }
 
@@ -30,7 +31,7 @@ impl InputTrace {
         records.sort_by_key(|r| r.seq);
         Self {
             settings: settings.into(),
-            records,
+            records: records.into(),
             dropped,
         }
     }
@@ -63,6 +64,7 @@ fn queue_of(input: &Input) -> Option<QueueId> {
         Input::FirstUse { queue, .. }
         | Input::WholeUpload { queue, .. }
         | Input::Submitted { queue, .. }
+        | Input::Discarded { queue }
         | Input::FenceCompleted { queue, .. } => Some(queue),
         _ => None,
     }
@@ -198,7 +200,7 @@ impl Recording {
             Input::FirstUse { .. } | Input::WholeUpload { .. } => Some(Content::Uses),
             Input::Submitted { .. } => Some(Content::Submissions),
             Input::FenceCompleted { .. } => Some(Content::Fences),
-            Input::OutOfMemory { .. } | Input::Maintenance => None,
+            Input::OutOfMemory { .. } | Input::Maintenance | Input::Discarded { .. } => None,
             _ => Some(Content::Resources),
         });
         let outcomes = self.outcomes.records().iter().map(|r| match r.what {

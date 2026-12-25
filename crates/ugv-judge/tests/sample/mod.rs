@@ -35,6 +35,10 @@ pub enum Bug {
     MiscountsDead,
     /// The heap goes before the resource in it.
     WrongOrder,
+    /// Covered and released resources die although they are pinned.
+    IgnoresPins,
+    /// Chooses under the lock what to free, and frees it later without another look.
+    LooksOnce,
     /// Every n-th step looks at 1 of m waiting resources.
     Scans(u64, u64),
 }
@@ -118,6 +122,8 @@ struct State {
     queues: Vec<Queue>,
     grace: VecDeque<(u64, ResourceId, u64)>,
     waiting: Vec<BTreeSet<(u64, ResourceId, u64)>>,
+    /// About to be freed.
+    chosen: Vec<(ResourceId, u64)>,
     empty: Vec<HeapId>,
     memory: MemoryReport,
     dead: u64,
@@ -418,6 +424,7 @@ impl Sample {
     }
 
     fn record(&self, id: ResourceId, q: QueueId, kind: AccessKind) {
+        self.harness.points.hit("use");
         let mut s = self.lock();
         if self.ensure(&mut s, id) {
             s.queues[q.0 as usize].pending.push((id, kind));
@@ -482,7 +489,8 @@ impl Sample {
             return;
         };
         change(resource);
-        let dead = resource.pins == 0 && (resource.covered || resource.released);
+        let pinned = resource.pins > 0 && !self.has(Bug::IgnoresPins);
+        let dead = !pinned && (resource.covered || resource.released);
         let Some(place) = &resource.place else {
             if resource.released {
                 s.resources.remove(&id);
@@ -538,7 +546,22 @@ impl Sample {
                 return;
             }
         }
-        self.give_back(s, id);
+        s.chosen.push((id, death));
+    }
+
+    /// Frees what was chosen, unless it is wanted again.
+    fn free_chosen(&self, s: &mut State, chosen: Vec<(ResourceId, u64)>) {
+        for (id, death) in chosen {
+            let Some(resource) = s.resources.get(&id) else {
+                continue;
+            };
+            let same = resource.dead && resource.deaths == death;
+            if self.has(Bug::LooksOnce) || same && resource.pending == 0 {
+                self.give_back(s, id);
+            } else if same {
+                s.grace.push_back((self.harness.clock.now(), id, death));
+            }
+        }
     }
 }
 
@@ -589,8 +612,8 @@ impl Subject for Sample {
     }
 
     fn maintain(&self) {
-        let mut s = self.lock();
-        let s = &mut *s;
+        let mut lock = self.lock();
+        let s = &mut *lock;
         let mut examined = 0;
         s.steps += 1;
         if let Bug::Scans(every, part) = self.design.bug
@@ -620,6 +643,14 @@ impl Subject for Sample {
                 }
             }
         }
+        let chosen = std::mem::take(&mut s.chosen);
+        if !chosen.is_empty() {
+            drop(lock);
+            self.harness.points.hit("chosen");
+            lock = self.lock();
+        }
+        let s = &mut *lock;
+        self.free_chosen(s, chosen);
         for id in std::mem::take(&mut s.empty) {
             examined += 1;
             let Some(heap) = s.heaps.get(&id) else {

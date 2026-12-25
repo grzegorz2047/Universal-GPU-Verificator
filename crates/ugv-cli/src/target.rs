@@ -3,6 +3,7 @@ use std::sync::Arc;
 use ugv_core::{Factory, Profile};
 use ugv_judge::{CustomRule, Rule};
 use ugv_reference::{Bug, Config, Strategy};
+use ugv_trace::synth::Scenario;
 
 /// A mistake that a target can make on purpose, to calibrate the judge.
 #[derive(Clone, Copy, Debug)]
@@ -11,12 +12,13 @@ pub struct KnownBug {
     pub name: &'static str,
     /// The rule that has to be named.
     pub rule: Rule,
+    /// The workload in which the mistake matters. Rule 5 has its own.
+    pub scenario: Scenario,
     /// The faults under which the mistake matters.
     pub profile: Profile,
     /// The configurations in which it matters. Empty means all of the target.
     pub configs: &'static [&'static str],
-    /// Written after the judge, by somebody else. `calibrate` reports whether it
-    /// is caught, but does not fail if it is not.
+    /// Written after the judge, by somebody who did not know it. Only shown.
     pub blind: bool,
 }
 
@@ -82,13 +84,19 @@ impl Target for ReferenceTarget {
     }
 
     fn configs(&self) -> Vec<String> {
-        Strategy::ALL.iter().map(|s| s.name().to_owned()).collect()
+        // Without a grace period, slots are reused as soon as the GPU allows it. That
+        // is where most mistakes in waiting show, so correct code has to be checked
+        // there, too.
+        let usual = Strategy::ALL.iter().map(|s| s.name().to_owned());
+        let short = Strategy::ALL.iter();
+        let short = short.map(|s| format!("{},grace-ms=1", s.name()));
+        usual.chain(short).collect()
     }
 
     fn bugs(&self) -> Vec<KnownBug> {
         const ALL: &[&str] = &[];
-        // The usual grace period is longer than any work of the generator, so memory
-        // is never reused too early, even if the code forgets to wait.
+        // The usual grace period is longer than almost all work of the generator, so
+        // memory is rarely reused too early, even if the code forgets to wait.
         const NO_GRACE: &[&str] = &["first-fit,grace-ms=1", "fullest-heap,grace-ms=1"];
         // The rule for each bug was fixed before the judge was finished, or, for the
         // blind ones, before the judge had seen them.
@@ -105,12 +113,31 @@ impl Target for ReferenceTarget {
             Bug::LastQueueOnly => (Rule::ReuseAfterFence, Profile::LateFence, NO_GRACE),
             Bug::LeakAfterFailedPlacement => (Rule::BooksBalance, Profile::FlakyCalls, ALL),
             Bug::UploadTrustedTooEarly => (Rule::CleanBeforeRead, Profile::FlakyCalls, ALL),
+            Bug::ClearNotAnnounced => (Rule::CleanBeforeRead, Profile::None, ALL),
+            Bug::RevivedWhileBeingFreed => (Rule::ReuseAfterFence, Profile::ThreadSwitch, NO_GRACE),
+            Bug::PinsIgnored => (Rule::ReuseAfterFence, Profile::None, ALL),
+            Bug::WriteIgnoresReads => (Rule::ReuseAfterFence, Profile::None, ALL),
+            Bug::OneUnpinEndsAll => (Rule::ReuseAfterFence, Profile::None, ALL),
+            Bug::WaitsInOrder => (Rule::ReclaimInTime, Profile::None, ALL),
+            Bug::DiscardedUploadTrusted => (Rule::CleanBeforeRead, Profile::None, ALL),
+        };
+        let scenario = |bug| match bug {
+            // These need several queues that use the same memory.
+            Bug::LastQueueOnly | Bug::ClearNotAnnounced => Scenario::Sharing,
+            // Resources have to come back at about the time they are freed.
+            Bug::RevivedWhileBeingFreed => Scenario::Sharing,
+            // Here, resources stay pinned for long after they were released, some twice.
+            Bug::PinsIgnored | Bug::OneUnpinEndsAll => Scenario::Sharing,
+            // Only here, a queue overwrites what others read, and one is busy for long.
+            Bug::WriteIgnoresReads | Bug::WaitsInOrder => Scenario::Sharing,
+            _ => Scenario::Streaming,
         };
         let known = |bug: Bug| {
             let (rule, profile, configs) = expected(bug);
             KnownBug {
                 name: bug.name(),
                 rule,
+                scenario: scenario(bug),
                 profile,
                 configs,
                 blind: Bug::BLIND.contains(&bug),

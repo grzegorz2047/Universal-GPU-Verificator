@@ -63,11 +63,32 @@ pub enum Bug {
     /// A slot counts as overwritten as soon as an upload is recorded, although the
     /// submission can still fail or another queue can come first.
     UploadTrustedTooEarly,
+    /// A queue clears a reused slot, but the slot does not remember that. Other
+    /// queues do not wait for the zeros.
+    ClearNotAnnounced,
+    /// Maintenance decides under the lock which slots to free, lets go of it, and
+    /// frees them without looking again. A resource that came back in between loses
+    /// its slot.
+    RevivedWhileBeingFreed,
+    /// Whether something outside still holds a resource makes no difference to when
+    /// its slot is freed.
+    PinsIgnored,
+    /// A write waits for the last write on another queue, but not for reads there
+    /// that are still running.
+    WriteIgnoresReads,
+    /// If a resource is held twice from outside, letting go once counts for both.
+    OneUnpinEndsAll,
+    /// Dead resources wait in one list, in the order in which they died. Maintenance
+    /// stops at the first one that the GPU still uses.
+    WaitsInOrder,
+    /// An upload counts as done when its batch is closed, also if the batch was
+    /// thrown away.
+    DiscardedUploadTrusted,
 }
 
 impl Bug {
     /// All bugs.
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 15] = [
         Self::LostRevivedCandidate,
         Self::EarlyReturnAfterSignalFailure,
         Self::FencePublishedBeforeSignal,
@@ -76,6 +97,13 @@ impl Bug {
         Self::LastQueueOnly,
         Self::LeakAfterFailedPlacement,
         Self::UploadTrustedTooEarly,
+        Self::ClearNotAnnounced,
+        Self::RevivedWhileBeingFreed,
+        Self::PinsIgnored,
+        Self::WriteIgnoresReads,
+        Self::OneUnpinEndsAll,
+        Self::WaitsInOrder,
+        Self::DiscardedUploadTrusted,
     ];
 
     /// Those that were added after the judge was finished, by somebody who had not
@@ -97,6 +125,13 @@ impl Bug {
             Self::LastQueueOnly => "last-queue-only",
             Self::LeakAfterFailedPlacement => "leak-after-failed-placement",
             Self::UploadTrustedTooEarly => "upload-trusted-too-early",
+            Self::ClearNotAnnounced => "clear-not-announced",
+            Self::RevivedWhileBeingFreed => "revived-while-being-freed",
+            Self::PinsIgnored => "pins-ignored",
+            Self::WriteIgnoresReads => "write-ignores-reads",
+            Self::OneUnpinEndsAll => "one-unpin-ends-all",
+            Self::WaitsInOrder => "waits-in-order",
+            Self::DiscardedUploadTrusted => "discarded-upload-trusted",
         }
     }
 }

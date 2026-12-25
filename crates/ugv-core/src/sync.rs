@@ -10,9 +10,10 @@ pub trait SyncHook: Send + Sync {
 /// Named points at which the harness may switch to another thread.
 ///
 /// Call [`hit`](Self::hit) where an unlucky switch would matter, for example
-/// between submitting work and signalling its fence. **Do not hold a lock there
-/// that maintenance needs:** the harness runs a whole maintenance step on another
-/// thread before `hit` returns.
+/// between submitting work and signalling its fence, or between deciding to free a
+/// slot and freeing it. Before `hit` returns, the harness runs a whole maintenance
+/// step on another thread or, at a point inside a maintenance step, lets another
+/// thread deliver the next inputs. **Do not hold a lock there that these need.**
 ///
 /// In production, use [`SyncPoints::none`], which costs one branch, or build
 /// `ugv-core` without the feature `sync-points`, which leaves nothing at all.

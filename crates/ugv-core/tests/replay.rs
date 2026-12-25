@@ -8,6 +8,8 @@ use ugv_core::*;
 use ugv_trace::synth::{Streaming, streaming};
 use ugv_trace::*;
 
+const MS: Nanos = 1_000_000;
+
 /// The simplest code there is: a heap for every resource, and it waits for the
 /// GPU before it frees one.
 struct Naive {
@@ -230,6 +232,7 @@ fn a_forced_switch_runs_maintenance_on_another_thread() {
                 point: Some("here"),
                 first: 2,
                 every: 4,
+                inputs: 0,
             }],
             ..FaultPlan::default()
         },
@@ -241,6 +244,106 @@ fn a_forced_switch_runs_maintenance_on_another_thread() {
     let seen = seen.lock().unwrap();
     assert_eq!(seen.len(), expected);
     assert!(!seen.contains(&std::thread::current().id()));
+}
+
+/// At a point inside a maintenance step, another thread delivers the next inputs:
+/// in order, at their own times, each once, and none beyond the next step.
+#[test]
+fn a_forced_switch_delivers_inputs_during_maintenance() {
+    type Seen = Vec<(&'static str, u64, bool)>;
+    struct Pointed {
+        clock: Arc<dyn Clock>,
+        points: SyncPoints,
+        seen: Arc<Mutex<Seen>>,
+        test: std::thread::ThreadId,
+    }
+    impl Pointed {
+        fn note(&self, what: &'static str) {
+            let here = std::thread::current().id() == self.test;
+            let mut seen = self.seen.lock().unwrap();
+            seen.push((what, self.clock.now() / MS, here));
+        }
+    }
+    impl Subject for Pointed {
+        fn input(&self, input: &Input) {
+            self.note(match input {
+                Input::Pinned { .. } => "pin",
+                Input::Unpinned { .. } => "unpin",
+                _ => "other",
+            });
+            self.points.hit("ignored during a switch");
+        }
+        fn maintain(&self) {
+            self.note("decide");
+            self.points.hit("decided");
+            self.note("act");
+        }
+        fn memory(&self) -> MemoryReport {
+            MemoryReport::default()
+        }
+        fn finish(&self) {}
+    }
+    let file = r#"{"ugv":1}
+        {"t":0,"type":"resource-created","id":1,"desc":{"bytes":4096}}
+        {"t":0,"type":"first-use","id":1,"queue":0,"kind":"view"}
+        {"t":0,"type":"submitted","queue":0,"submission":1}
+        {"t":12000000,"type":"pinned","id":1}
+        {"t":13000000,"type":"unpinned","id":1}
+        {"t":14000000,"type":"pinned","id":1}
+        {"t":21000000,"type":"unpinned","id":1}"#;
+    let trace = Recording::read(file.as_bytes()).unwrap().inputs;
+    let run = |inputs| {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let make = |h: Harness| -> Box<dyn Subject> {
+            Box::new(Pointed {
+                clock: h.clock,
+                points: h.points,
+                seen: seen.clone(),
+                test: std::thread::current().id(),
+            })
+        };
+        let config = ReplayConfig {
+            settle_ns: 0,
+            faults: FaultPlan {
+                switches: vec![Switch {
+                    point: Some("decided"),
+                    first: 0,
+                    every: 1,
+                    inputs,
+                }],
+                ..FaultPlan::default()
+            },
+            ..ReplayConfig::default()
+        };
+        let summary = replay(&trace, &config, &make, &[]).unwrap();
+        assert_eq!((summary.inputs, summary.steps), (7, 2));
+        let seen = seen.lock().unwrap().clone();
+        seen[3..].to_vec()
+    };
+    if !cfg!(feature = "sync-points") {
+        assert_eq!(run(2)[1], ("act", 10, true));
+        return;
+    }
+    // The next step is due at 20 ms, and again at 30 ms.
+    let all = [
+        ("decide", 10, true),
+        ("pin", 12, false),
+        ("unpin", 13, false),
+        ("pin", 14, false),
+        ("act", 14, true),
+        ("decide", 20, true),
+        ("unpin", 21, false),
+        ("act", 21, true),
+    ];
+    assert_eq!(run(100), all);
+    let two = [
+        ("decide", 10, true),
+        ("pin", 12, false),
+        ("unpin", 13, false),
+        ("act", 13, true),
+        ("pin", 14, true),
+    ];
+    assert_eq!(run(2)[..5], two);
 }
 
 #[test]
@@ -257,7 +360,7 @@ fn a_live_run_can_be_recorded_and_replayed() {
         snapshot_ns: 200_000_000,
         ..LiveConfig::default()
     };
-    run_and_record(&script, config, &Naive::build, &recorder);
+    run_and_record(&script, config, &Naive::build, &recorder).unwrap();
     let file = recorder.finish().unwrap().unwrap();
     let recording = Recording::read(&file[..]).unwrap();
     assert_eq!(recording.inputs.dropped(), 0);
@@ -287,6 +390,29 @@ fn a_recording_without_uses_cannot_be_replayed() {
 }
 
 #[test]
+fn too_many_queues_are_refused_and_not_ignored() {
+    let with_queue = |queue: u32| {
+        let text = format!(
+            "{{\"ugv\":1}}\n{{\"type\":\"submitted\",\"queue\":{queue},\"submission\":1}}\n\
+             {{\"type\":\"end\"}}\n"
+        );
+        Recording::read(text.as_bytes()).unwrap()
+    };
+    assert!(play_back(&with_queue(1023), &[]).is_ok());
+    for queue in [1024, u32::MAX] {
+        let recording = with_queue(queue);
+        assert_eq!(play_back(&recording, &[]), Err(ReplayError::TooManyQueues));
+        let error = replay(
+            &recording.inputs,
+            &ReplayConfig::default(),
+            &Naive::build,
+            &[],
+        );
+        assert_eq!(error, Err(ReplayError::TooManyQueues));
+    }
+}
+
+#[test]
 fn a_recording_can_be_shown_as_it_is() {
     #[derive(Default)]
     struct Ops(Mutex<Vec<BackendOp>>);
@@ -301,7 +427,7 @@ fn a_recording_can_be_shown_as_it_is() {
     let recording = Recording::read(&file[..]).unwrap();
     let ops = Arc::new(Ops::default());
     let watch: [Arc<dyn Observer>; 1] = [ops.clone()];
-    play_back(&recording, &watch);
+    play_back(&recording, &watch).unwrap();
     let (queue, point) = (QueueId(0), 1);
     let first = PlacementId(1);
     let ops = ops.0.lock().unwrap();
@@ -332,4 +458,272 @@ fn a_recording_can_be_shown_as_it_is() {
             finished
         }
     );
+}
+
+/// Code that records its inputs under its own lock: the recording has each input
+/// once, in the order in which the threads got the lock.
+#[test]
+fn code_can_record_its_inputs_itself() {
+    struct Own {
+        inputs: InputLog,
+        handled: Arc<Mutex<Vec<Input>>>,
+    }
+    impl Own {
+        fn handle(&self, input: &Input) {
+            let mut handled = self.handled.lock().unwrap();
+            self.inputs.record(input);
+            handled.push(*input);
+        }
+    }
+    impl Subject for Own {
+        fn input(&self, input: &Input) {
+            self.handle(input);
+        }
+        fn maintain(&self) {
+            self.handle(&Input::Maintenance);
+        }
+        fn records_inputs(&self) -> bool {
+            true
+        }
+        fn memory(&self) -> MemoryReport {
+            MemoryReport::default()
+        }
+        fn finish(&self) {}
+    }
+    let script = synth::Scenario::Sharing.quick(1);
+    let script = InputTrace::new(
+        script.settings().clone(),
+        script.records().iter().take(1500).copied().collect(),
+        0,
+    );
+    let recorder = Recorder::new(Vec::new(), &settings(&script), DEFAULT_MEMORY_BYTES);
+    let recorder = Arc::new(recorder.unwrap());
+    let handled = Arc::new(Mutex::new(Vec::new()));
+    let make = |h: Harness| -> Box<dyn Subject> {
+        Box::new(Own {
+            inputs: h.inputs,
+            handled: handled.clone(),
+        })
+    };
+    run_and_record(&script, LiveConfig::default(), &make, &recorder).unwrap();
+    let file = recorder.finish().unwrap().unwrap();
+    let recording = Recording::read(&file[..]).unwrap();
+    let recorded = recording.inputs.records().iter().map(|r| r.what);
+    let recorded: Vec<Input> = recorded
+        .filter(|i| !matches!(i, Input::FenceCompleted { .. }))
+        .collect();
+    let handled = handled.lock().unwrap();
+    assert!(handled.len() > 1000 && handled.contains(&Input::Maintenance));
+    assert_eq!(recorded, *handled);
+}
+
+/// A recorded maintenance step sees a fence that finished just after its beginning,
+/// but not one that finished long after.
+#[test]
+fn a_step_sees_fences_that_finish_while_it_runs() {
+    struct Polls(Arc<dyn Backend>, Arc<Mutex<Vec<u64>>>);
+    impl Subject for Polls {
+        fn input(&self, input: &Input) {
+            if let Input::Submitted { queue, submission } = *input {
+                let work = Work {
+                    accesses: &[],
+                    token: 0,
+                };
+                self.0.submit(queue, &work).unwrap();
+                self.0.signal(queue, submission.0).unwrap();
+            }
+        }
+        fn maintain(&self) {
+            let value = self.0.completed(QueueId(0)).unwrap();
+            self.1.lock().unwrap().push(value);
+        }
+        fn memory(&self) -> MemoryReport {
+            MemoryReport::default()
+        }
+        fn finish(&self) {}
+    }
+    let id = ResourceId(1);
+    let queue = QueueId(0);
+    let script = streaming(Streaming::quick(1));
+    let created = script.records().iter().find_map(|r| match r.what {
+        Input::ResourceCreated { desc, .. } => Some(desc),
+        _ => None,
+    });
+    let desc = created.unwrap();
+    let seen = |late: Nanos, step_sees_ns: Nanos| {
+        let step = 10 * MS;
+        let submission = SubmissionId(1);
+        let inputs = [
+            (0, Input::ResourceCreated { id, desc }),
+            (
+                0,
+                Input::FirstUse {
+                    id,
+                    queue,
+                    kind: UseKind::View,
+                },
+            ),
+            (0, Input::Submitted { queue, submission }),
+            (step, Input::Maintenance),
+            (
+                step + late,
+                Input::FenceCompleted {
+                    queue,
+                    submission,
+                    delay_ns: step + late,
+                },
+            ),
+            (step + 8 * MS, Input::Released { id }),
+        ];
+        let records = (0..)
+            .zip(inputs)
+            .map(|(seq, (at_ns, what))| Recorded { seq, at_ns, what });
+        let trace = InputTrace::new(Settings::default(), records.collect(), 0);
+        let values = Arc::new(Mutex::new(Vec::new()));
+        let make = |h: Harness| -> Box<dyn Subject> { Box::new(Polls(h.backend, values.clone())) };
+        let config = ReplayConfig {
+            step_sees_ns,
+            ..ReplayConfig::default()
+        };
+        replay(&trace, &config, &make, &[]).unwrap();
+        values.lock().unwrap()[0]
+    };
+    let usual = ReplayConfig::default().step_sees_ns;
+    assert_eq!(seen(MS / 2, usual), 1);
+    assert_eq!(seen(5 * MS, usual), 0);
+    // Unless the caller knows better.
+    assert_eq!(seen(5 * MS, 5 * MS), 1);
+}
+
+/// Snapshots at given places in the order of the inputs, whatever the time.
+#[test]
+fn snapshots_can_be_taken_after_given_inputs() {
+    let script = streaming(Streaming::quick(1));
+    let created = |r: &Recorded<Input>| match r.what {
+        Input::ResourceCreated { desc, .. } => Some((r.seq, desc.bytes)),
+        _ => None,
+    };
+    let created: Vec<(u64, u64)> = script.records().iter().filter_map(created).collect();
+    let config = ReplayConfig {
+        snapshots_after: vec![created[4].0 - 1, created[4].0, u64::MAX - 1],
+        ..ReplayConfig::default()
+    };
+    let summary = replay(&script, &config, &Naive::build, &[]).unwrap();
+    let seen: Vec<u64> = (summary.snapshots.iter())
+        .map(|(_, s)| s.streamed_bytes)
+        .collect();
+    let sum = |count: usize| -> u64 { created[..count].iter().map(|c| c.1).sum() };
+    assert_eq!(seen, [sum(4), sum(5), sum(created.len())]);
+}
+
+/// Code that says it records its inputs but leaves some out, or records them although
+/// the harness does it, too.
+#[test]
+fn a_wrong_use_of_the_input_log_is_an_error() {
+    struct Wrong {
+        inputs: InputLog,
+        says: bool,
+    }
+    impl Subject for Wrong {
+        fn input(&self, input: &Input) {
+            self.inputs.record(input);
+        }
+        fn maintain(&self) {}
+        fn records_inputs(&self) -> bool {
+            self.says
+        }
+        fn memory(&self) -> MemoryReport {
+            MemoryReport::default()
+        }
+        fn finish(&self) {}
+    }
+    let script = streaming(Streaming::quick(1));
+    let records = script.records().iter().take(300).copied().collect();
+    let script = InputTrace::new(script.settings().clone(), records, 0);
+    for says in [true, false] {
+        let recorder = Recorder::new(Vec::new(), &settings(&script), DEFAULT_MEMORY_BYTES);
+        let make = |h: Harness| -> Box<dyn Subject> {
+            Box::new(Wrong {
+                inputs: h.inputs,
+                says,
+            })
+        };
+        let recorder = Arc::new(recorder.unwrap());
+        let result = run_and_record(&script, LiveConfig::default(), &make, &recorder);
+        let message = result.unwrap_err().to_string();
+        let expected = if says {
+            "inputs, 0 of "
+        } else {
+            "records_inputs"
+        };
+        assert!(message.contains(expected), "{message}");
+    }
+}
+
+/// In a real run, time passes while a step looks at one queue after the other. It sees
+/// the same fences all the time, unless it waits for one, because in a replay it does.
+#[test]
+fn a_live_step_sees_one_state_of_the_gpu() {
+    struct Slow(
+        Arc<dyn Backend>,
+        Mutex<u64>,
+        Arc<Mutex<[u64; 3]>>,
+        Arc<dyn Clock>,
+    );
+    impl Subject for Slow {
+        fn input(&self, input: &Input) {
+            if let Input::Submitted { .. } = input {
+                let mut value = self.1.lock().unwrap();
+                let work = Work {
+                    accesses: &[],
+                    token: 0,
+                };
+                self.0.submit(QueueId(0), &work).unwrap();
+                *value += 1;
+                self.0.signal(QueueId(0), *value).unwrap();
+            }
+        }
+        fn maintain(&self) {
+            let look = || self.0.completed(QueueId(0)).unwrap();
+            let first = look();
+            self.3.sleep_until(self.3.now() + 4 * MS);
+            let second = look();
+            let next = *self.1.lock().unwrap();
+            self.0.wait(QueueId(0), next).unwrap();
+            let mut count = self.2.lock().unwrap();
+            count[0] += 1;
+            count[1] += u64::from(first != second);
+            count[2] += u64::from(look() < next);
+        }
+        fn memory(&self) -> MemoryReport {
+            MemoryReport::default()
+        }
+        fn finish(&self) {}
+    }
+    let inputs = (0..500).map(|i| {
+        let queue = QueueId(0);
+        let submission = SubmissionId(i);
+        (i * 2 * MS, Input::Submitted { queue, submission })
+    });
+    let done = (0..500).map(|i| Input::FenceCompleted {
+        queue: QueueId(0),
+        submission: SubmissionId(i),
+        delay_ns: MS,
+    });
+    let records = inputs.chain(done.map(|d| (1000 * MS, d)));
+    let records = (0..)
+        .zip(records)
+        .map(|(seq, (at_ns, what))| Recorded { seq, at_ns, what });
+    let script = streaming(Streaming::quick(3));
+    let script = InputTrace::new(script.settings().clone(), records.collect(), 0);
+    let recorder = Recorder::new(Vec::new(), &settings(&script), DEFAULT_MEMORY_BYTES);
+    let recorder = Arc::new(recorder.unwrap());
+    let count = Arc::new(Mutex::new([0; 3]));
+    let make = |h: Harness| -> Box<dyn Subject> {
+        Box::new(Slow(h.backend, Mutex::new(0), count.clone(), h.clock))
+    };
+    run_and_record(&script, LiveConfig::default(), &make, &recorder).unwrap();
+    let [steps, changed, too_early] = *count.lock().unwrap();
+    assert!(steps > 20, "{steps}");
+    assert_eq!((changed, too_early), (0, 0), "in {steps} steps");
 }

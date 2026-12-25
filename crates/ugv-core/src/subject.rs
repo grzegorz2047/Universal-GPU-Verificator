@@ -1,4 +1,5 @@
 use crate::{Backend, Clock, OutcomeSink, SyncPoints};
+use std::fmt;
 use std::sync::Arc;
 use ugv_trace::{Input, Settings};
 
@@ -17,6 +18,44 @@ pub struct Harness {
     pub outcomes: Arc<dyn OutcomeSink>,
     /// Named points for forced thread switches.
     pub points: SyncPoints,
+    /// Where the code can record its inputs itself, see
+    /// [`Subject::records_inputs`].
+    pub inputs: InputLog,
+}
+
+type Log = dyn Fn(&Input) + Send + Sync;
+
+/// Records inputs in a live run, from inside the code under test. Does nothing in a
+/// replay.
+#[derive(Clone, Default)]
+pub struct InputLog {
+    log: Option<Arc<Log>>,
+}
+
+impl InputLog {
+    /// A log that records nothing.
+    pub fn none() -> Self {
+        Self::default()
+    }
+
+    /// A log that calls `log` for each input.
+    pub fn new(log: Arc<Log>) -> Self {
+        Self { log: Some(log) }
+    }
+
+    /// Records an input. Call it while holding the lock under which the input is
+    /// handled.
+    pub fn record(&self, input: &Input) {
+        if let Some(log) = &self.log {
+            log(input);
+        }
+    }
+}
+
+impl fmt::Debug for InputLog {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("InputLog")
+    }
 }
 
 /// Memory figures as the code under test sees them itself.
@@ -34,7 +73,7 @@ pub struct MemoryReport {
 ///
 /// It translates recorded inputs into calls of that code. All methods take
 /// `&self`, because the harness may run [`maintain`](Self::maintain) on a second
-/// thread while an input is being handled.
+/// thread while an input is being handled, and the other way round.
 pub trait Subject: Send + Sync {
     /// The application did something.
     ///
@@ -47,6 +86,17 @@ pub trait Subject: Send + Sync {
     /// One maintenance step: whatever the code does regularly in the background.
     /// Reports [`StepDone`](ugv_trace::Outcome::StepDone) if it counts its work.
     fn maintain(&self);
+
+    /// Whether the code calls [`InputLog::record`] itself: for every input it gets,
+    /// and with [`Input::Maintenance`] for every maintenance step.
+    ///
+    /// Otherwise a live run records an input just before handing it over. If two
+    /// threads come within microseconds, the recording can then have them in another
+    /// order than the lock of the code. A replay of code that depends on the order
+    /// differs from the live run after that.
+    fn records_inputs(&self) -> bool {
+        false
+    }
 
     /// Current memory figures.
     fn memory(&self) -> MemoryReport;

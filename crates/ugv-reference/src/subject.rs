@@ -100,6 +100,7 @@ impl Subject for Reference {
                 self.books().record(id, queue, kind);
             }
             Input::Submitted { queue, .. } => self.submit(queue),
+            Input::Discarded { queue } => self.books().throw_away(queue.0 as usize),
             // Addresses do not matter here, and the backend tells the rest.
             _ => {}
         }
@@ -117,7 +118,7 @@ impl Subject for Reference {
 
         for entry in due {
             examined += 1;
-            self.books().free_due(entry);
+            self.books().free_decided(entry);
         }
         self.books().destroy_unwanted(&mut examined);
         self.harness.outcomes.report(Outcome::StepDone { examined });

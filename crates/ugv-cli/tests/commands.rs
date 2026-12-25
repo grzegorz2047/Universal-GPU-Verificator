@@ -153,6 +153,17 @@ fn damaged_files_are_refused_with_a_reason() {
 }
 
 #[test]
+fn a_recording_with_too_many_queues_is_refused() {
+    let file = dir("queues").join("queues.jsonl");
+    let lines = "{\"ugv\":1}\n{\"type\":\"submitted\",\"queue\":1024,\"submission\":1}\n";
+    std::fs::write(&file, lines).unwrap();
+    let output = ugv(&["judge", file.to_str().unwrap()]);
+    assert_eq!(output.status.code(), Some(2));
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert!(error.contains("more than 1024 queues"), "{error}");
+}
+
+#[test]
 fn a_comparison_writes_a_page_that_needs_nothing_else() {
     let path = dir("compare").join("compare.html");
     let args = ["compare", "--size", "quick", "--html"];

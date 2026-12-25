@@ -55,8 +55,13 @@ pub struct MemoryRefusal {
     pub at_least: u64,
 }
 
-/// Forces a switch to another thread, which then runs a maintenance step, each
-/// `every`-th time that a [`SyncPoints::hit`](crate::SyncPoints::hit) is reached.
+/// Forces a switch to another thread each `every`-th time that a
+/// [`SyncPoints::hit`](crate::SyncPoints::hit) is reached.
+///
+/// At a point that is reached while an input is handled, the other thread runs a
+/// maintenance step. At a point inside a maintenance step, it delivers the next
+/// inputs of the recording, as if maintenance had been interrupted for a while.
+/// Time goes on for as long, but not beyond the next maintenance step.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Switch {
     /// Only at the point with this name, or at all points.
@@ -65,6 +70,8 @@ pub struct Switch {
     pub first: u64,
     /// Then switches at every one of this many.
     pub every: u64,
+    /// The most inputs that are delivered at a point inside a maintenance step.
+    pub inputs: u64,
 }
 
 /// Everything that is going to go wrong in a run.
@@ -91,7 +98,8 @@ pub enum Profile {
     FailedSignal,
     /// The system refuses memory for up to 600 ms, twice.
     OutOfMemory,
-    /// Switches to another thread at every few named points.
+    /// Switches to another thread at every few named points, for a maintenance step
+    /// or, inside one, for the next inputs.
     ThreadSwitch,
     /// Any call that may be repeated fails now and then.
     FlakyCalls,
@@ -163,6 +171,10 @@ impl FaultPlan {
                 point: None,
                 first: rng.below(4),
                 every: rng.between(1, 4),
+                // Enough for the rest of most frames of the generated workloads, so
+                // that work is submitted, too, and does not just get recorded. The
+                // next maintenance step ends the switch in any case.
+                inputs: rng.between(24, 128),
             });
         }
         if has(Profile::FlakyCalls) {

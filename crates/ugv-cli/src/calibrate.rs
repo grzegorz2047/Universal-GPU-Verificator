@@ -1,27 +1,25 @@
 //! `ugv calibrate`: does the harness find mistakes, and only mistakes?
 
+use crate::live::{LIVE_DEAD_BYTES, LiveComparison, LiveRun};
 use crate::report::{LIMITS, Report, VerdictReport, limits, write_json};
 use crate::run::parallel;
-use crate::{
-    Checker, Difference, Judged, KnownBug, RuleSettings, Target, judge_recording,
-    largest_difference,
-};
+use crate::{Checker, Judged, KnownBug, RuleSettings, Target, judge_recording};
 use serde::Serialize;
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::path::PathBuf;
-use std::sync::Arc;
-use ugv_core::live::{self, LiveConfig, SystemClock, run_and_record};
-use ugv_core::{Clock, Factory, FaultPlan, Profile, ReplayConfig, replay};
+use ugv_core::live::SystemClock;
+use ugv_core::{Clock, FaultPlan, Profile, ReplayConfig};
 use ugv_judge::{Rule, Status, Verdict};
-use ugv_trace::synth::{Layout, Streaming, streaming};
-use ugv_trace::{DEFAULT_MEMORY_BYTES, InputTrace, Recorder, Recording, Snapshot};
+use ugv_trace::synth::{Layout, Scenario};
 
 pub(crate) struct Request<'a> {
     pub target: &'a dyn Target,
     pub bug_seeds: u64,
     pub clean_seeds: u64,
     pub live_seconds: u64,
+    /// How far dead memory may be off in the replay of the live run.
+    pub live_allow_bytes: Option<u64>,
     pub rules: RuleSettings,
     pub json: Option<PathBuf>,
 }
@@ -30,8 +28,8 @@ pub(crate) struct Request<'a> {
 /// the seeds.
 const REQUIRED_PERCENT: u64 = 80;
 
-/// A replay may differ this much from the live run it was recorded from.
-const LIVE_TOLERANCE_PERCENT: f64 = 3.0;
+/// The name of the workload of rule 5.
+const WORK: &str = "waiting";
 
 const PASSED: &str = "passed";
 const FAILED: &str = "FAILED";
@@ -51,6 +49,7 @@ struct Calibration {
 
 #[derive(Serialize)]
 struct LayoutReport {
+    workload: &'static str,
     name: &'static str,
     unit_bytes: u64,
     queues: u32,
@@ -70,6 +69,7 @@ struct BugReport {
     name: &'static str,
     /// Added after the judge was finished, by somebody else.
     blind: bool,
+    workload: &'static str,
     faults: &'static str,
     expected_rule: &'static str,
     seeds: u64,
@@ -86,6 +86,7 @@ struct BugReport {
 #[derive(Serialize)]
 struct CleanReport {
     seeds: u64,
+    workloads: Vec<&'static str>,
     faults: Vec<&'static str>,
     /// Replays that were checked.
     runs: u64,
@@ -109,6 +110,7 @@ struct Coverage {
 struct Example {
     seed: u64,
     config: String,
+    workload: &'static str,
     faults: &'static str,
     error: Option<String>,
     verdict: VerdictReport,
@@ -123,10 +125,8 @@ struct Timing {
     repeat_ms: u64,
     total_ms: u64,
     /// Not a time, but it comes from a run in real time.
-    live_snapshots: usize,
-    live_heap_difference_percent: f64,
-    live_dead_difference_percent: f64,
-    live_records_dropped: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    live: Option<LiveComparison>,
 }
 
 fn broken_rules(verdict: &Verdict) -> impl Iterator<Item = Rule> {
@@ -137,18 +137,14 @@ fn broken_rules(verdict: &Verdict) -> impl Iterator<Item = Rule> {
 }
 
 /// Replays the quick workload of `seed` with the faults of `profile`.
-fn run_quick(seed: u64, profile: Profile, checker: &Checker<'_>) -> Judged {
-    let settings = Streaming::quick(seed);
+fn run_quick(seed: u64, scenario: Scenario, profile: Profile, checker: &Checker<'_>) -> Judged {
+    let inputs = scenario.quick(seed);
+    let duration = scenario.quick_duration_ns();
     let config = ReplayConfig {
-        faults: FaultPlan::seeded(
-            profile,
-            seed,
-            settings.layout.queues,
-            settings.duration_ms * 1_000_000,
-        ),
+        faults: FaultPlan::seeded(profile, seed, inputs.queues(), duration),
         ..ReplayConfig::default()
     };
-    checker.replay(&streaming(settings), &config)
+    checker.replay(&inputs, &config)
 }
 
 pub(crate) fn run(request: &Request<'_>) -> Result<bool, String> {
@@ -209,13 +205,16 @@ pub(crate) fn run(request: &Request<'_>) -> Result<bool, String> {
 }
 
 fn layouts() -> Vec<LayoutReport> {
-    let report = |l: Layout| LayoutReport {
+    let report = |workload, l: Layout| LayoutReport {
+        workload,
         name: l.name,
         unit_bytes: l.unit_bytes,
         queues: l.queues,
         pools: l.settings().pools.len(),
     };
-    Layout::ALL.into_iter().map(report).collect()
+    let all = Scenario::ALL.into_iter();
+    all.flat_map(|s| s.layouts().map(|l| report(s.name(), l)))
+        .collect()
 }
 
 /// The configurations take turns, each with every layout.
@@ -242,16 +241,19 @@ fn check_bugs(
         }
         reports.push(try_bug(&bug, &checkers, seeds));
     }
-    let known: Vec<_> = reports.iter().filter(|r| !r.blind).collect();
     let found = |r: &&BugReport| r.caught * 100 >= REQUIRED_PERCENT * r.seeds;
-    let count = known.iter().copied().filter(found).count();
-    let (status, detail) = if known.is_empty() || seeds == 0 {
+    let count = reports.iter().filter(found).count();
+    let (status, detail) = if reports.is_empty() || seeds == 0 {
         (SKIPPED, "no bugs to switch on".to_owned())
     } else {
-        let status = if count == known.len() { PASSED } else { FAILED };
+        let status = if count == reports.len() {
+            PASSED
+        } else {
+            FAILED
+        };
         let detail = format!(
             "{count} of {} bugs found for at least {REQUIRED_PERCENT} % of the seeds",
-            known.len()
+            reports.len()
         );
         (status, detail)
     };
@@ -273,13 +275,18 @@ fn try_bug(bug: &KnownBug, checkers: &[Checker<'_>], seeds: u64) -> BugReport {
         if bug.rule == Rule::BoundedWork {
             return checker.work(seed).ok().map(|v| broken_rules(&v).collect());
         }
-        let judged = run_quick(seed, bug.profile, checker);
+        let judged = run_quick(seed, bug.scenario, bug.profile, checker);
         let rules: Vec<Rule> = broken_rules(&judged.verdict).collect();
         judged.summary.ok().map(|_| rules)
     });
     let mut report = BugReport {
         name: bug.name,
         blind: bug.blind,
+        workload: if bug.rule == Rule::BoundedWork {
+            WORK
+        } else {
+            bug.scenario.name()
+        },
         faults: bug.profile.name(),
         expected_rule: bug.rule.name(),
         seeds,
@@ -310,18 +317,25 @@ fn check_clean(
 ) -> (Check, Check, CleanReport) {
     let mut jobs = Vec::new();
     for seed in 1..=seeds {
-        for config in 0..checkers.len() {
-            jobs.extend(Profile::ALL.map(|profile| (seed, config, Some(profile))));
-            // Rule 5 has workloads of its own.
-            jobs.push((seed, config, None));
+        // The configurations take turns, so that each meets every combination of
+        // workload, faults and layout.
+        let mut turn = (seed - 1) as usize / Layout::ALL.len();
+        let mut next = || {
+            turn += 1;
+            (turn - 1) % checkers.len()
+        };
+        for scenario in Scenario::ALL {
+            jobs.extend(Profile::ALL.map(|p| (seed, next(), Some((scenario, p)))));
         }
+        // Rule 5 has workloads of its own.
+        jobs.push((seed, next(), None));
     }
     let results = parallel(jobs.len(), |index| {
-        let (seed, config, profile) = jobs[index];
+        let (seed, config, run) = jobs[index];
         let checker = &checkers[config];
-        match profile {
-            Some(profile) => {
-                let judged = run_quick(seed, profile, checker);
+        match run {
+            Some((scenario, profile)) => {
+                let judged = run_quick(seed, scenario, profile, checker);
                 let error = judged.summary.err();
                 (Some(judged.verdict), error)
             }
@@ -335,15 +349,16 @@ fn check_clean(
     let mut alarms = 0;
     let mut work_alarms = 0;
     let mut example = None;
-    for ((seed, config, profile), (verdict, error)) in jobs.iter().zip(results) {
+    for ((seed, config, run), (verdict, error)) in jobs.iter().zip(results) {
         let broken = verdict.iter().flat_map(broken_rules).count() > 0;
         if broken || error.is_some() {
             alarms += 1;
-            work_alarms += u64::from(profile.is_none());
+            work_alarms += u64::from(run.is_none());
             example.get_or_insert_with(|| Example {
                 seed: *seed,
                 config: configs[*config].clone(),
-                faults: profile.map_or("none, workload of rule 5", Profile::name),
+                workload: run.map_or(WORK, |(scenario, _)| scenario.name()),
+                faults: run.map_or(Profile::None, |(_, p)| p).name(),
                 error: error.map(|e| e.to_string()),
                 verdict: VerdictReport::new(verdict.as_ref().unwrap_or(&Verdict {
                     rules: Vec::new(),
@@ -363,6 +378,7 @@ fn check_clean(
     let runs = jobs.len() as u64;
     let report = CleanReport {
         seeds,
+        workloads: Scenario::ALL.iter().map(|s| s.name()).collect(),
         faults: Profile::ALL.iter().map(|p| p.name()).collect(),
         runs,
         alarms,
@@ -388,13 +404,14 @@ fn check_clean(
         .map(|(r, _)| r.name())
         .partition(|name| rules.enabled(name));
     let mut detail = format!(
-        "{} alarms in {} runs: {seeds} seeds, {} configurations, {} kinds of faults, \
-         {} memory layouts",
+        "{} alarms in {} runs: {seeds} seeds, {} workloads with {} memory layouts, \
+         {} kinds of faults; {} configurations take turns",
         alarms - work_alarms,
-        runs - seeds * checkers.len() as u64,
-        checkers.len(),
+        runs - seeds,
+        Scenario::ALL.len(),
+        Layout::ALL.len(),
         Profile::ALL.len(),
-        Layout::ALL.len()
+        checkers.len()
     );
     if !off.is_empty() {
         let _ = write!(detail, "; switched off: {}", off.join(", "));
@@ -410,10 +427,7 @@ fn check_clean(
     let work = Check {
         name: "no false alarms, rule 5",
         status: verdict(work_alarms, work_checked),
-        detail: format!(
-            "{work_alarms} alarms in {} runs with up to 32,000 waiting resources",
-            seeds * checkers.len() as u64
-        ),
+        detail: format!("{work_alarms} alarms in {seeds} runs with up to 32,000 waiting resources"),
     };
     (clean, work, report)
 }
@@ -422,7 +436,8 @@ fn check_repeatable(checkers: &[Checker<'_>]) -> Check {
     const SEEDS: usize = 20;
     let same = parallel(SEEDS, |index| {
         let checker = turn(checkers, index);
-        let run = || run_quick(index as u64 + 1, Profile::Everything, checker);
+        let scenario = Scenario::ALL[index % Scenario::ALL.len()];
+        let run = || run_quick(index as u64 + 1, scenario, Profile::Everything, checker);
         run() == run()
     });
     let count = same.iter().filter(|s| **s).count();
@@ -433,11 +448,23 @@ fn check_repeatable(checkers: &[Checker<'_>]) -> Check {
     }
 }
 
-/// Runs the code with real threads and real time, replays what was recorded and
-/// compares the memory at every snapshot.
+/// Runs the code with real threads and real time and compares that with a replay of
+/// what was recorded.
 ///
 /// The second check judges the recording as it is, like one from a program in
 /// another language. The rules have to come to the same result there.
+fn dead_limit(request: &Request<'_>) -> u64 {
+    request.live_allow_bytes.unwrap_or(LIVE_DEAD_BYTES)
+}
+
+fn live_status(compared: &LiveComparison) -> &'static str {
+    match compared.fine() {
+        None => SKIPPED,
+        Some(true) => PASSED,
+        Some(false) => FAILED,
+    }
+}
+
 fn check_live(
     request: &Request<'_>,
     checker: &Checker<'_>,
@@ -458,19 +485,15 @@ fn check_live(
         let off = || "switched off".to_owned();
         return Ok((check(SKIPPED, off()), direct(SKIPPED, off())));
     }
-    let factory = checker.factory();
-    let script = streaming(Streaming {
-        // Long enough for the last snapshot to be taken.
-        duration_ms: seconds * 1000 + 100,
-        small: seconds * 700,
-        large: seconds * 3,
-        live_bytes: 128 << 20,
-        address_space: 256 << 20,
-        ..Streaming::quick(1)
-    });
-    let (recording, dropped) = record(&script, factory).map_err(|e| e.to_string())?;
-    timing.live_records_dropped = dropped;
-    let verdict = judge_recording(&recording, request.target, &request.rules);
+    let live = match LiveRun::record(checker, seconds) {
+        Ok(live) => live,
+        Err(e) => {
+            let direct = direct(SKIPPED, "there is no usable recording".to_owned());
+            return Ok((check(FAILED, e), direct));
+        }
+    };
+    let verdict = judge_recording(&live.recording, request.target, &request.rules);
+    let verdict = verdict.map_err(|e| e.to_string())?;
     let passed = verdict.rules.iter();
     let passed = passed.filter(|(_, s)| matches!(s, Status::Passed { .. }));
     let passed: Vec<&str> = passed.map(|(r, _)| r.name()).collect();
@@ -479,46 +502,15 @@ fn check_live(
         None if passed.is_empty() => direct(SKIPPED, "no rule could be applied".to_owned()),
         None => direct(PASSED, format!("checked: {}", passed.join(", "))),
     };
-    let recorded = recording.outcomes.snapshots();
-    let replayed = match replay(&recording.inputs, &ReplayConfig::default(), factory, &[]) {
-        Ok(summary) => summary.snapshots,
+    let compared = match live.compare(checker, dead_limit(request)) {
+        Ok(compared) => compared,
         Err(e) => return Ok((check(FAILED, e.to_string()), direct)),
     };
-    let replayed: Vec<Snapshot> = replayed.iter().map(|(_, s)| *s).collect();
-    let d: Difference = largest_difference(&recorded, &replayed);
-    timing.live_snapshots = d.snapshots;
-    timing.live_heap_difference_percent = d.heap_percent;
-    timing.live_dead_difference_percent = d.dead_percent;
-    if d.snapshots == 0 {
-        return Ok((
-            check(SKIPPED, "too short for a snapshot".to_owned()),
-            direct,
-        ));
-    }
-    let close = d.heap_percent.max(d.dead_percent) <= LIVE_TOLERANCE_PERCENT;
+    let status = live_status(&compared);
     // No measured numbers here: they are part of `timing`.
-    let detail =
-        format!("heap and dead memory within {LIVE_TOLERANCE_PERCENT} % at every snapshot");
-    let check = if close {
-        check(PASSED, detail)
-    } else {
-        check(FAILED, format!("not {detail}"))
-    };
-    Ok((check, direct))
-}
-
-fn record(
-    script: &InputTrace,
-    factory: &Factory<'_>,
-) -> Result<(Recording, u64), Box<dyn std::error::Error>> {
-    let recorder = Arc::new(Recorder::new(
-        Vec::new(),
-        &live::settings(script),
-        DEFAULT_MEMORY_BYTES,
-    )?);
-    run_and_record(script, LiveConfig::default(), factory, &recorder);
-    let file = recorder.finish()?.unwrap_or_default();
-    Ok((Recording::read(&file[..])?, recorder.stats().dropped))
+    let detail = compared.detail();
+    timing.live = Some(compared);
+    Ok((check(status, detail), direct))
 }
 
 fn text(report: &Report<Calibration, Timing>) -> String {
@@ -530,16 +522,17 @@ fn text(report: &Report<Calibration, Timing>) -> String {
     if !r.bugs.is_empty() {
         let _ = writeln!(
             text,
-            "\n{:<36} {:<14} {:<18} caught  rules named",
-            "bug", "faults", "expected rule"
+            "\n{:<34} {:<14} {:<14} {:<18} caught  rules named",
+            "bug", "workload", "faults", "expected rule"
         );
     }
     for b in &r.bugs {
         let rules: Vec<String> = b.rules.iter().map(|(r, n)| format!("{r}: {n}")).collect();
         let _ = writeln!(
             text,
-            "{:<36} {:<14} {:<18} {:>2}/{:<3}  {}{}{}",
+            "{:<34} {:<14} {:<14} {:<18} {:>2}/{:<3}  {}{}{}",
             b.name,
+            b.workload,
             b.faults,
             b.expected_rule,
             b.caught,
@@ -561,7 +554,8 @@ fn text(report: &Report<Calibration, Timing>) -> String {
     for l in &r.layouts {
         let _ = writeln!(
             text,
-            "  {}: units of {} KiB, queues: {}, pools: {}",
+            "  {}, {}: units of {} KiB, queues: {}, pools: {}",
+            l.workload,
             l.name,
             l.unit_bytes >> 10,
             l.queues,
@@ -577,26 +571,18 @@ fn text(report: &Report<Calibration, Timing>) -> String {
         );
     }
     if let Some(e) = &r.clean.example {
-        let (seed, config, faults) = (e.seed, &e.config, e.faults);
+        let (seed, config, workload, faults) = (e.seed, &e.config, e.workload, e.faults);
         let _ = writeln!(
             text,
-            "\nFirst alarm: seed {seed}, {config}, faults: {faults}"
+            "\nFirst alarm: seed {seed}, {config}, workload: {workload}, faults: {faults}"
         );
         if let Some(error) = &e.error {
             let _ = writeln!(text, "ERROR: {error}");
         }
         text.push_str(&e.verdict.text());
     }
-    if t.live_snapshots > 0 {
-        let _ = writeln!(
-            text,
-            "\nLive run against its replay, largest difference at {} snapshots: heap {:.2} %, \
-             dead {:.2} % ({} records dropped)",
-            t.live_snapshots,
-            t.live_heap_difference_percent,
-            t.live_dead_difference_percent,
-            t.live_records_dropped
-        );
+    if let Some(live) = &t.live {
+        text.push_str(&live.text());
     }
     let _ = writeln!(
         text,
@@ -609,4 +595,44 @@ fn text(report: &Report<Calibration, Timing>) -> String {
     );
     text.push_str(&limits());
     text
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ReferenceTarget;
+    use crate::live::tests::off;
+
+    #[test]
+    fn a_bad_live_run_fails_the_check() {
+        let request = Request {
+            target: &ReferenceTarget,
+            bug_seeds: 0,
+            clean_seeds: 0,
+            live_seconds: 1,
+            live_allow_bytes: None,
+            rules: RuleSettings::default(),
+            json: None,
+        };
+        assert_eq!(dead_limit(&request), 1 << 20);
+        for own in [true, false] {
+            assert_eq!(live_status(&off(own, 0, 0)), PASSED);
+            assert_eq!(live_status(&off(own, 0, 28 << 20)), FAILED);
+        }
+        let none = LiveComparison {
+            snapshots: 0,
+            ..off(true, 0, 0)
+        };
+        assert_eq!(live_status(&none), SKIPPED);
+    }
+
+    /// Most mistakes in waiting only show without a grace period, so correct code has to
+    /// be checked there, too.
+    #[test]
+    fn correct_code_is_checked_with_and_without_a_grace_period() {
+        let configs = ReferenceTarget.configs();
+        let (short, usual): (Vec<_>, Vec<_>) =
+            configs.iter().partition(|c| c.contains("grace-ms=1"));
+        assert_eq!((short.len(), usual.len()), (2, 2), "{configs:?}");
+    }
 }

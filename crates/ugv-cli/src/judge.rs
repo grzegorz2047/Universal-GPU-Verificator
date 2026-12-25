@@ -38,6 +38,7 @@ pub(crate) fn run(request: &Request<'_>) -> Result<bool, String> {
     let recording = &request.recording;
     let clock = SystemClock::new();
     let verdict = judge_recording(recording, request.target, &request.rules);
+    let verdict = verdict.map_err(|e| e.to_string())?;
     let judge_ms = clock.now() / 1_000_000;
     let fine = !verdict
         .rules

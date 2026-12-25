@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use ugv_core::{BackendOp, Event, Nanos, Observed, Observer, PlacementId, QueuePoints};
 use ugv_judge::{CustomRule, Rule, Status, Violation};
-use ugv_trace::{HeapId, Outcome, ResourceId};
+use ugv_trace::{HeapId, Input, Outcome, QueueId, ResourceId};
 
 /// The name of the rule in reports and settings.
 pub const NAME: &str = "regions.recycle-empty";
@@ -17,8 +17,6 @@ pub const NAME: &str = "regions.recycle-empty";
 struct Region {
     living: BTreeSet<ResourceId>,
     slots: usize,
-    /// For each queue, the last work here.
-    last: QueuePoints,
     /// When the region could have been recycled, if it can be.
     idle_since: Option<Nanos>,
     blamed: bool,
@@ -27,9 +25,13 @@ struct Region {
 #[derive(Default)]
 struct State {
     regions: BTreeMap<HeapId, Region>,
+    /// For each region, the last work of each queue in it, also when it is cleared.
+    work: BTreeMap<HeapId, QueuePoints>,
     homes: BTreeMap<ResourceId, HeapId>,
     placements: BTreeMap<PlacementId, HeapId>,
-    /// What the code knows to be finished.
+    /// Uses that are recorded but not submitted, with the regions they can be in.
+    recorded: BTreeMap<QueueId, BTreeMap<ResourceId, BTreeSet<HeapId>>>,
+    /// What fences have reached. The code can know, even if it does not ask.
     finished: QueuePoints,
     checks: u64,
     violations: Vec<Violation>,
@@ -55,7 +57,26 @@ impl RecycleEmpty {
     }
 }
 
+fn raise(points: &mut QueuePoints, queue: QueueId, point: u64) {
+    let queue = queue.0 as usize;
+    points.resize(points.len().max(queue + 1), 0);
+    points[queue] = point;
+}
+
 impl State {
+    fn input(&mut self, input: &Input) {
+        match *input {
+            Input::FirstUse { id, queue, .. } | Input::WholeUpload { id, queue } => {
+                let uses = self.recorded.entry(queue).or_default();
+                uses.entry(id).or_default().extend(self.homes.get(&id));
+            }
+            Input::Submitted { queue, .. } | Input::Discarded { queue } => {
+                self.recorded.remove(&queue);
+            }
+            _ => {}
+        }
+    }
+
     fn op(&mut self, op: &BackendOp) {
         match op {
             BackendOp::Placed {
@@ -72,16 +93,21 @@ impl State {
                 accesses,
                 ..
             } => {
-                let queue = queue.0 as usize;
                 for access in accesses {
-                    let heap = self.placements.get(&access.placement);
-                    if let Some(region) = heap.and_then(|h| self.regions.get_mut(h)) {
-                        region.last.resize(region.last.len().max(queue + 1), 0);
-                        region.last[queue] = *point;
+                    if let Some(heap) = self.placements.get(&access.placement) {
+                        raise(self.work.entry(*heap).or_default(), *queue, *point);
                     }
                 }
             }
-            BackendOp::FenceObserved { finished, .. } => self.finished.clone_from(finished),
+            BackendOp::ZerosCopied {
+                queue, point, heap, ..
+            } => raise(self.work.entry(*heap).or_default(), *queue, *point),
+            BackendOp::HeapDestroyed { heap, .. } => {
+                self.work.remove(heap);
+            }
+            BackendOp::FenceReached { queue, point, .. } => {
+                raise(&mut self.finished, *queue, *point);
+            }
             _ => {}
         }
     }
@@ -90,6 +116,11 @@ impl State {
         match *outcome {
             Outcome::SlotAllocated { resource, heap, .. } => {
                 self.homes.insert(resource, heap);
+                for uses in self.recorded.values_mut() {
+                    if let Some(heaps) = uses.get_mut(&resource) {
+                        heaps.insert(heap);
+                    }
+                }
                 let region = self.regions.entry(heap).or_default();
                 region.living.insert(resource);
                 region.slots += 1;
@@ -126,11 +157,16 @@ impl State {
 
     /// Looks at the clock after each maintenance step.
     fn check(&mut self, event: &Event, within: Nanos) {
+        let recorded = self.recorded.values().flat_map(BTreeMap::values);
+        let recorded: BTreeSet<HeapId> = recorded.flatten().copied().collect();
         for (heap, region) in &mut self.regions {
+            let work = self.work.get(heap).map_or(&[][..], |work| work);
             let finished = |(queue, point): (usize, &u64)| {
                 *point <= self.finished.get(queue).copied().unwrap_or(0)
             };
-            let idle = region.living.is_empty() && region.last.iter().enumerate().all(finished);
+            let idle = region.living.is_empty()
+                && !recorded.contains(heap)
+                && work.iter().enumerate().all(finished);
             if !idle {
                 region.idle_since = None;
                 continue;
@@ -160,6 +196,7 @@ impl Observer for RecycleEmpty {
     fn observe(&self, event: &Event) {
         let mut state = self.lock();
         match &event.what {
+            Observed::Input(input) => state.input(input),
             Observed::Op(op) => state.op(op),
             Observed::Outcome(outcome @ Outcome::StepDone { .. }) => {
                 state.outcome(outcome);

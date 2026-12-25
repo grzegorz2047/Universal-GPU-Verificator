@@ -22,7 +22,8 @@ struct State {
 /// What the cache expects its caller to remember about a texture.
 struct Known {
     desc: ResourceDesc,
-    pinned: bool,
+    /// How many views outside refer to it.
+    pins: u32,
     /// The application does not want it any more.
     gone: bool,
 }
@@ -37,8 +38,10 @@ impl State {
     fn change(&mut self, id: ResourceId, change: impl FnOnce(&mut Known)) {
         if let Some(known) = self.known.get_mut(&id) {
             change(known);
-            if known.gone && !known.pinned {
+            if known.gone && known.pins == 0 {
                 self.cache.discard(id.0);
+            } else if known.pins > 0 {
+                self.cache.keep(id.0);
             }
         }
     }
@@ -65,7 +68,7 @@ impl Subject for Adapter {
             Input::ResourceCreated { id, desc } => {
                 let known = Known {
                     desc,
-                    pinned: false,
+                    pins: 0,
                     gone: false,
                 };
                 state.known.insert(id, known);
@@ -74,8 +77,10 @@ impl Subject for Adapter {
                 state.change(id, |known| known.gone = true);
             }
             Input::Uncovered { id, .. } => state.change(id, |known| known.gone = false),
-            Input::Pinned { id } => state.change(id, |known| known.pinned = true),
-            Input::Unpinned { id } => state.change(id, |known| known.pinned = false),
+            Input::Pinned { id } => state.change(id, |known| known.pins += 1),
+            Input::Unpinned { id } => {
+                state.change(id, |known| known.pins = known.pins.saturating_sub(1));
+            }
             Input::WholeUpload { id, queue } => state.use_texture(id, queue.0, Use::Upload),
             Input::FirstUse { id, queue, kind } => {
                 let how = match kind {
@@ -90,6 +95,7 @@ impl Subject for Adapter {
                 drop(state);
                 self.points.hit("after submit");
             }
+            Input::Discarded { queue } => state.cache.throw_away(queue.0 as usize),
             // The cache does not care about addresses. Fences and refused memory
             // are the business of the backend.
             _ => {}
