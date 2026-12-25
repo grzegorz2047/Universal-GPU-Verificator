@@ -100,6 +100,7 @@ impl Subject for Reference {
                 self.books().record(id, queue, kind);
             }
             Input::Submitted { queue, .. } => self.submit(queue),
+            Input::Discarded { queue } => self.books().throw_away(queue.0 as usize),
             // Addresses do not matter here, and the backend tells the rest.
             _ => {}
         }

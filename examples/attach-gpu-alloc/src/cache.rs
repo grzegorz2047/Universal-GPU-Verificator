@@ -127,6 +127,9 @@ fn retry<T>(mut call: impl FnMut() -> Result<T, BackendError>) -> Result<T, Back
     call()
 }
 
+/// In [`Texture::upload_on`]: the upload was thrown away.
+const NOBODY: usize = usize::MAX;
+
 struct Texture {
     placement: PlacementId,
     block: MemoryBlock<DeviceMemory>,
@@ -371,6 +374,19 @@ impl TextureCache {
         }
     }
 
+    /// Forgets the uses noted for `queue`.
+    pub fn throw_away(&mut self, queue: usize) {
+        self.queues[queue].pending.clear();
+        for key in std::mem::take(&mut self.queues[queue].uploads) {
+            // The memory still has old contents. The next use clears it.
+            if let Some(texture) = self.textures.get_mut(&key)
+                && texture.upload_on == Some(queue)
+            {
+                texture.upload_on = Some(NOBODY);
+            }
+        }
+    }
+
     /// Submits the uses noted for `queue`.
     pub fn submit(&mut self, queue: usize) {
         let id = QueueId(queue as u32);
@@ -489,7 +505,7 @@ impl TextureCache {
             self.discard(key);
         }
         for queue in 0..self.queues.len() {
-            self.queues[queue].pending.clear();
+            self.throw_away(queue);
             self.signal(queue);
             let value = self.queues[queue].signaled;
             let _ = retry(|| self.device.gpu.wait(QueueId(queue as u32), value));

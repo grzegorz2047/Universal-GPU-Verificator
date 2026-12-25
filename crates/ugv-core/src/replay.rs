@@ -24,7 +24,7 @@ const MAX_LENGTH: Nanos = 24 * 60 * 60 * 1000 * MS;
 const STEP_SEES: Nanos = MS;
 
 /// Numbers of queues above this are taken for damage.
-const MAX_QUEUES: u32 = 1024;
+pub(crate) const MAX_QUEUES: u32 = 1024;
 
 /// How to replay a recording.
 #[derive(Clone, Debug, PartialEq, Eq)]

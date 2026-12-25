@@ -64,6 +64,7 @@ fn queue_of(input: &Input) -> Option<QueueId> {
         Input::FirstUse { queue, .. }
         | Input::WholeUpload { queue, .. }
         | Input::Submitted { queue, .. }
+        | Input::Discarded { queue }
         | Input::FenceCompleted { queue, .. } => Some(queue),
         _ => None,
     }
@@ -199,7 +200,7 @@ impl Recording {
             Input::FirstUse { .. } | Input::WholeUpload { .. } => Some(Content::Uses),
             Input::Submitted { .. } => Some(Content::Submissions),
             Input::FenceCompleted { .. } => Some(Content::Fences),
-            Input::OutOfMemory { .. } | Input::Maintenance => None,
+            Input::OutOfMemory { .. } | Input::Maintenance | Input::Discarded { .. } => None,
             _ => Some(Content::Resources),
         });
         let outcomes = self.outcomes.records().iter().map(|r| match r.what {

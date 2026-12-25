@@ -121,9 +121,9 @@ pub fn judge_recording(
     recording: &Recording,
     target: &dyn Target,
     rules: &RuleSettings,
-) -> Verdict {
+) -> Result<Verdict, ReplayError> {
     let watch = Watch::new(target, rules, JudgeConfig::for_recording(recording));
-    play_back(recording, &watch.observers);
+    play_back(recording, &watch.observers)?;
     let mut verdict = watch.verdict(rules);
     for (rule, status) in &mut verdict.rules {
         if *rule == Rule::BoundedWork && rules.enabled(rule.name()) {
@@ -131,7 +131,7 @@ pub fn judge_recording(
             *status = Status::Skipped { why };
         }
     }
-    verdict
+    Ok(verdict)
 }
 
 /// The largest difference between two series of snapshots.

@@ -390,6 +390,29 @@ fn a_recording_without_uses_cannot_be_replayed() {
 }
 
 #[test]
+fn too_many_queues_are_refused_and_not_ignored() {
+    let with_queue = |queue: u32| {
+        let text = format!(
+            "{{\"ugv\":1}}\n{{\"type\":\"submitted\",\"queue\":{queue},\"submission\":1}}\n\
+             {{\"type\":\"end\"}}\n"
+        );
+        Recording::read(text.as_bytes()).unwrap()
+    };
+    assert!(play_back(&with_queue(1023), &[]).is_ok());
+    for queue in [1024, u32::MAX] {
+        let recording = with_queue(queue);
+        assert_eq!(play_back(&recording, &[]), Err(ReplayError::TooManyQueues));
+        let error = replay(
+            &recording.inputs,
+            &ReplayConfig::default(),
+            &Naive::build,
+            &[],
+        );
+        assert_eq!(error, Err(ReplayError::TooManyQueues));
+    }
+}
+
+#[test]
 fn a_recording_can_be_shown_as_it_is() {
     #[derive(Default)]
     struct Ops(Mutex<Vec<BackendOp>>);
@@ -404,7 +427,7 @@ fn a_recording_can_be_shown_as_it_is() {
     let recording = Recording::read(&file[..]).unwrap();
     let ops = Arc::new(Ops::default());
     let watch: [Arc<dyn Observer>; 1] = [ops.clone()];
-    play_back(&recording, &watch);
+    play_back(&recording, &watch).unwrap();
     let (queue, point) = (QueueId(0), 1);
     let first = PlacementId(1);
     let ops = ops.0.lock().unwrap();

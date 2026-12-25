@@ -505,6 +505,7 @@ fn check_live(
     };
     timing.live_records_dropped = dropped;
     let verdict = judge_recording(&recording, request.target, &request.rules);
+    let verdict = verdict.map_err(|e| e.to_string())?;
     let passed = verdict.rules.iter();
     let passed = passed.filter(|(_, s)| matches!(s, Status::Passed { .. }));
     let passed: Vec<&str> = passed.map(|(r, _)| r.name()).collect();

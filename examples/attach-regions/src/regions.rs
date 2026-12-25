@@ -276,6 +276,15 @@ impl Regions {
         }
     }
 
+    /// Forgets the uses noted for `queue`.
+    pub fn throw_away(&mut self, queue: usize) {
+        for (heap, _) in std::mem::take(&mut self.queues[queue].pending) {
+            if let Some(region) = self.regions.get_mut(&heap) {
+                region.pending -= 1;
+            }
+        }
+    }
+
     /// Submits the uses noted for `queue`.
     pub fn submit(&mut self, queue: usize) {
         let pending = std::mem::take(&mut self.queues[queue].pending);
@@ -411,7 +420,7 @@ impl Regions {
             self.discard(id);
         }
         for queue in 0..self.queues.len() {
-            self.queues[queue].pending.clear();
+            self.throw_away(queue);
             self.signal(queue);
             let value = self.queues[queue].signaled;
             let _ = retry(|| self.gpu.wait(QueueId(queue as u32), value));

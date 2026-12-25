@@ -1,6 +1,7 @@
+use crate::replay::MAX_QUEUES;
 use crate::{
-    Access, AccessKind, BackendOp, Clock, Journal, Nanos, Observed, Observer, PlacementId, Stage,
-    VirtualClock,
+    Access, AccessKind, BackendOp, Clock, Journal, Nanos, Observed, Observer, PlacementId,
+    ReplayError, Stage, VirtualClock,
 };
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -21,12 +22,20 @@ use ugv_trace::{
 ///   that all earlier work on the same queue is finished.
 /// * Zeroing and waits between queues are not derived.
 ///
-/// Returns the number of events.
-pub fn play_back(recording: &Recording, observers: &[Arc<dyn Observer>]) -> u64 {
+/// Returns the number of events. Fails before the first one if the recording has more
+/// queues than [`replay`](crate::replay()) accepts, too.
+pub fn play_back(
+    recording: &Recording,
+    observers: &[Arc<dyn Observer>],
+) -> Result<u64, ReplayError> {
+    let queues = recording.inputs.queues();
+    if queues > MAX_QUEUES {
+        return Err(ReplayError::TooManyQueues);
+    }
+    let queues = queues as usize;
     let clock = Arc::new(VirtualClock::new());
     let journal = Journal::new(clock.clone(), observers.to_vec());
     let contents = recording.contents();
-    let queues = recording.inputs.queues().min(1024) as usize;
     let mut player = Player {
         journal: &journal,
         now: 0,
@@ -58,7 +67,7 @@ pub fn play_back(recording: &Recording, observers: &[Arc<dyn Observer>]) -> u64 
         journal.add(Observed::Begin(Stage::Finish));
         journal.add(Observed::End(Stage::Finish));
     }
-    journal.len()
+    Ok(journal.len())
 }
 
 struct Player<'a> {
@@ -93,6 +102,11 @@ impl Player<'_> {
             }
             Input::WholeUpload { id, queue } => self.uses(queue, id, AccessKind::WriteAll),
             Input::Submitted { queue, submission } => self.submitted(queue, submission),
+            Input::Discarded { queue } => {
+                if let Some(pending) = self.pending.get_mut(queue.0 as usize) {
+                    pending.clear();
+                }
+            }
             Input::FenceCompleted {
                 queue, submission, ..
             } => self.completed(queue, submission),

@@ -107,6 +107,21 @@ pub enum BackendOp {
         /// What is wrong.
         cause: StaleCause,
     },
+    /// A write in the submission just reported can land while an earlier submission
+    /// on another queue still reads the same placement, because nothing makes the
+    /// writing queue wait for it.
+    UnorderedWrite {
+        /// The queue that writes.
+        queue: QueueId,
+        /// The position of the writing work.
+        point: u64,
+        /// What is written.
+        placement: PlacementId,
+        /// The queue that reads.
+        reader: QueueId,
+        /// The position of the last read on that queue.
+        read_at: u64,
+    },
     /// A queue was told to signal its fence.
     Signaled {
         /// The queue.

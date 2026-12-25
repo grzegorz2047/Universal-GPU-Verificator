@@ -132,7 +132,7 @@ except `shutdown`, and the report says so.
 
 `resource`, `id`, `by`, `heap` and `submission` are names that you give: any 64-bit
 number. Do not use an address of your program for them. `queue` and `pool` count
-from 0 and have 32 bits.
+from 0 and have 32 bits. A recording with more than 1024 queues is refused.
 
 A **slot** is the piece of a heap that belongs to one resource. A slot is dead when
 its resource is not wanted any more but the memory cannot be reused yet.
@@ -154,6 +154,7 @@ its resource is not wanted any more but the memory cannot be reused yet.
 | 11 | `fence-completed` | `queue`, `submission`, `delay_ns` | The GPU finished it, this long after the submission. |
 | 12 | `out-of-memory` | `pool` (0), `requested_bytes` | The system refused to provide memory. Record every refusal: in a replay, those less than 40 ms apart make one period in which requests of this size or more fail. |
 | 13 | `maintenance` | | The code under test gets time for its regular work now, for example once per frame. Fences recorded right after it, up to 1 ms later, finished while that work ran. Without any of these, a replay does it every 10 ms. |
+| 14 | `discarded` | `queue` | Everything recorded for the queue since the last submission was thrown away. The GPU never sees it. |
 
 `kind` in `first-use`: `upload` (writes a part, the rest keeps its contents), `view`
 (reads), `barrier` (neither reads nor writes), `copy` (reads as the source of a
@@ -258,6 +259,7 @@ Records may be in any order in the file. Fields that are not listed are 0.
 | 11 `fence-completed` | `queue` | `submission` | `delay_ns` | | | |
 | 12 `out-of-memory` | `pool` | `requested_bytes` | | | | |
 | 13 `maintenance` | | | | | | |
+| 14 `discarded` | `queue` | | | | | |
 | 257 `slot-allocated`, 258 `slot-freed` | | `resource` | `heap` | `offset` | `bytes` | |
 | 259 `heap-created` | `pool` | `heap` | `bytes` | | | |
 | 260 `heap-destroyed` | | `heap` | `bytes` | | | |

@@ -425,6 +425,8 @@ impl State {
                 cause,
                 ..
             } => self.stale_read((queue, point), placement, offset, cause),
+            // Not judged yet.
+            BackendOp::UnorderedWrite { .. } => {}
             BackendOp::Signaled { queue, .. } | BackendOp::QueueWaited { queue, .. } => {
                 self.queues.entry(queue).or_default().trail.push(note);
             }

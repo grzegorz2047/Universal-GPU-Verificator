@@ -239,7 +239,9 @@ fn split(script: &InputTrace, queues: u32) -> Vec<Vec<Task>> {
                 open.entry(queue).or_default().push(id);
                 (Some(queue), vec![id])
             }
-            Input::Submitted { queue, .. } => (Some(queue), Vec::new()),
+            Input::Submitted { queue, .. } | Input::Discarded { queue } => {
+                (Some(queue), Vec::new())
+            }
             // Fences, memory and maintenance are up to the live run.
             _ => continue,
         };
@@ -249,7 +251,7 @@ fn split(script: &InputTrace, queues: u32) -> Vec<Vec<Task>> {
         for id in ids {
             last.insert(id, (thread, position));
         }
-        if let Input::Submitted { queue, .. } = r.what {
+        if let Input::Submitted { queue, .. } | Input::Discarded { queue } = r.what {
             for id in open.remove(&queue).unwrap_or_default() {
                 last.insert(id, (thread, position));
             }

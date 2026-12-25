@@ -95,6 +95,7 @@ impl Subject for Adapter {
                 drop(state);
                 self.points.hit("after submit");
             }
+            Input::Discarded { queue } => state.cache.throw_away(queue.0 as usize),
             // The cache does not care about addresses. Fences and refused memory
             // are the business of the backend.
             _ => {}

@@ -320,6 +320,16 @@ impl Books {
         }
     }
 
+    /// The uses recorded for `queue` will never be submitted.
+    pub fn throw_away(&mut self, queue: usize) {
+        let Some(q) = self.queues.get_mut(queue) else {
+            return;
+        };
+        for (id, kind) in std::mem::take(&mut q.recorded) {
+            self.close_use(id, kind, queue, None);
+        }
+    }
+
     // ---- Memory ----
 
     fn allocate(&mut self, id: ResourceId, desc: &ResourceDesc) -> Option<Slot> {
@@ -749,9 +759,7 @@ impl Books {
     /// Waits for the GPU and gives back what it can. True if nothing is left.
     pub fn give_everything_back(&mut self) -> bool {
         for i in 0..self.queues.len() {
-            for (id, kind) in std::mem::take(&mut self.queues[i].recorded) {
-                self.close_use(id, kind, i, None);
-            }
+            self.throw_away(i);
             if self.queues[i].owed && self.signal(i).is_err() {
                 continue;
             }

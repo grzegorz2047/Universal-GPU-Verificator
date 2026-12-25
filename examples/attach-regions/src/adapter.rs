@@ -90,6 +90,7 @@ impl Subject for Adapter {
                 state.use_resource(id, queue.0, kind);
             }
             Input::Submitted { queue, .. } => state.regions.submit(queue.0 as usize),
+            Input::Discarded { queue } => state.regions.throw_away(queue.0 as usize),
             _ => {}
         }
     }

@@ -12,7 +12,7 @@ fn judge(head: &str, records: &[&str]) -> Verdict {
     let recording = Recording::read(text.as_bytes()).expect("a valid recording");
     let judge = Arc::new(Judge::new(JudgeConfig::for_recording(&recording)));
     let observers: [Arc<dyn Observer>; 1] = [judge.clone()];
-    play_back(&recording, &observers);
+    play_back(&recording, &observers).expect("few queues");
     judge.verdict()
 }
 

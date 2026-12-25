@@ -162,6 +162,12 @@ pub enum Input {
         /// The name of this piece of work.
         submission: SubmissionId,
     },
+    /// The application threw away everything recorded for `queue` since the last
+    /// submission. The GPU never sees it.
+    Discarded {
+        /// The queue.
+        queue: QueueId,
+    },
     /// The GPU finished a submission. Record this before anything that the code
     /// does because of it, for example where it reads the fence.
     FenceCompleted {
@@ -438,6 +444,7 @@ pub(crate) fn encode_input(seq: u64, at_ns: u64, input: &Input) -> Words {
             requested_bytes,
         } => body(12, pool.0, [requested_bytes, 0, 0, 0, 0]),
         Input::Maintenance => body(13, 0, [0; 5]),
+        Input::Discarded { queue } => body(14, queue.0, [0; 5]),
     }
 }
 
@@ -571,6 +578,7 @@ pub(crate) fn decode(words: &Words) -> Result<Record, &'static str> {
             requested_bytes: a,
         },
         13 => Input::Maintenance,
+        14 => Input::Discarded { queue },
         _ => return Ok(raw(words)),
     }))
 }
