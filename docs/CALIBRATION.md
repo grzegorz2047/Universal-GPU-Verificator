@@ -67,7 +67,8 @@ the lock, and frees without looking again. A forced switch lets the next inputs 
 recording arrive in between. At first, a switch delivered 1 to 64 inputs, and the
 mistake was named in 40 of 50 seeds. In the others, the resource came back but the work
 that uses it was not submitted before the slot was freed, so no rule was broken.
-A switch now delivers 24 to 128 inputs, about one to five frames.
+A switch now delivers up to 24 to 128 inputs, which is mostly the rest of a frame. The
+next maintenance step ends it in any case.
 
 `pins-ignored`: a view outside of the code still refers to a resource, and the code frees
 it as soon as it is covered or released. The author of the judge added this case to

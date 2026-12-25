@@ -57,6 +57,7 @@ struct Calibration {
 
 #[derive(Serialize)]
 struct LayoutReport {
+    workload: &'static str,
     name: &'static str,
     unit_bytes: u64,
     queues: u32,
@@ -219,13 +220,16 @@ pub(crate) fn run(request: &Request<'_>) -> Result<bool, String> {
 }
 
 fn layouts() -> Vec<LayoutReport> {
-    let report = |l: Layout| LayoutReport {
+    let report = |workload, l: Layout| LayoutReport {
+        workload,
         name: l.name,
         unit_bytes: l.unit_bytes,
         queues: l.queues,
         pools: l.settings().pools.len(),
     };
-    Layout::ALL.into_iter().map(report).collect()
+    let all = Scenario::ALL.into_iter();
+    all.flat_map(|s| s.layouts().map(|l| report(s.name(), l)))
+        .collect()
 }
 
 /// The configurations take turns, each with every layout.
@@ -411,7 +415,7 @@ fn check_clean(
         .partition(|name| rules.enabled(name));
     let mut detail = format!(
         "{} alarms in {} runs: {seeds} seeds, {} configurations, {} workloads, \
-         {} kinds of faults, {} memory layouts",
+         {} kinds of faults, {} memory layouts each",
         alarms - work_alarms,
         runs - seeds * checkers.len() as u64,
         checkers.len(),
@@ -492,7 +496,13 @@ fn check_live(
         address_space: 256 << 20,
         ..Streaming::quick(1)
     });
-    let (recording, dropped) = record(&script, factory).map_err(|e| e.to_string())?;
+    let (recording, dropped) = match record(&script, factory) {
+        Ok(result) => result,
+        Err(e) => {
+            let direct = direct(SKIPPED, "there is no usable recording".to_owned());
+            return Ok((check(FAILED, e.to_string()), direct));
+        }
+    };
     timing.live_records_dropped = dropped;
     let verdict = judge_recording(&recording, request.target, &request.rules);
     let passed = verdict.rules.iter();
@@ -554,7 +564,7 @@ fn record(
         &live::settings(script),
         DEFAULT_MEMORY_BYTES,
     )?);
-    run_and_record(script, LiveConfig::default(), factory, &recorder);
+    run_and_record(script, LiveConfig::default(), factory, &recorder)?;
     let file = recorder.finish()?.unwrap_or_default();
     Ok((Recording::read(&file[..])?, recorder.stats().dropped))
 }
@@ -600,7 +610,8 @@ fn text(report: &Report<Calibration, Timing>) -> String {
     for l in &r.layouts {
         let _ = writeln!(
             text,
-            "  {}: units of {} KiB, queues: {}, pools: {}",
+            "  {}, {}: units of {} KiB, queues: {}, pools: {}",
+            l.workload,
             l.name,
             l.unit_bytes >> 10,
             l.queues,

@@ -207,7 +207,8 @@ status codes.
 | `Access` | struct: `uint64_t` placement, `uint32_t` kind (`AccessKind` as numbered) |
 | `Nanos` | `uint64_t` |
 | `Backend`, `Clock`, `OutcomeSink` | a context pointer with a table of function pointers |
-| `Subject` | the same in the other direction: four function pointers from the C side |
+| `Subject` | the same in the other direction: five function pointers from the C side |
+| `InputLog::record` | function that takes the same record as `Subject::input` |
 | `Input`, `Outcome` | the 64-byte record of the [binary format](docs/FORMAT.md#the-binary-form), so there is one definition for files and calls |
 | `Settings` | its JSON text |
 | `SyncPoints::hit` | function with a `const char *` |

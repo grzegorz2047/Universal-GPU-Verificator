@@ -11,6 +11,7 @@ use crate::{
     InputLog, Journal, Nanos, Observed, Observer, Subject, SyncPoints,
 };
 use std::collections::{BTreeMap, VecDeque};
+use std::fmt;
 use std::io::Write;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -81,7 +82,61 @@ struct Tap<W: Write + Send + 'static> {
     queues: Vec<Mutex<Submissions>>,
     /// When the last maintenance step began, as recorded.
     last_step: AtomicU64,
+    /// What the code under test recorded itself.
+    logged: Count,
 }
+
+#[derive(Default)]
+struct Count {
+    inputs: AtomicU64,
+    steps: AtomicU64,
+}
+
+impl Count {
+    fn add(&self, input: &Input) {
+        let step = *input == Input::Maintenance;
+        let count = if step { &self.steps } else { &self.inputs };
+        count.fetch_add(1, Ordering::SeqCst);
+    }
+
+    fn get(&self) -> (u64, u64) {
+        let load = |count: &AtomicU64| count.load(Ordering::SeqCst);
+        (load(&self.inputs), load(&self.steps))
+    }
+}
+
+/// The code under test did not use its [`InputLog`] as it says in
+/// [`Subject::records_inputs`], so the recording is wrong.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WrongInputLog {
+    /// What `records_inputs` returned.
+    announced: bool,
+    /// Inputs and maintenance steps that the code recorded.
+    logged: (u64, u64),
+    /// Inputs and maintenance steps that it was called with.
+    handed: (u64, u64),
+}
+
+impl fmt::Display for WrongInputLog {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let ((inputs, steps), (all_inputs, all_steps)) = (self.logged, self.handed);
+        if self.announced {
+            write!(
+                f,
+                "the code under test says that it records its inputs, but it recorded {inputs} \
+                 of {all_inputs} inputs, {steps} of {all_steps} maintenance steps"
+            )
+        } else {
+            write!(
+                f,
+                "the code under test recorded {inputs} inputs and {steps} maintenance steps, \
+                 but its `records_inputs` returns false, so they are recorded twice"
+            )
+        }
+    }
+}
+
+impl std::error::Error for WrongInputLog {}
 
 #[derive(Default)]
 struct Submissions {
@@ -212,7 +267,8 @@ fn split(script: &InputTrace, queues: u32) -> Vec<Vec<Task>> {
 /// Plays `script` in real time against the code that `factory` builds, and
 /// records what really happens: one thread for the application, one for every
 /// further queue, one for maintenance and the recorder's own. Returns the measured
-/// duration. The caller makes the recorder with [`settings`] and finishes it.
+/// duration, or an error if the code records its inputs in a wrong way. The caller
+/// makes the recorder with [`settings`] and finishes it.
 ///
 /// # Panics
 ///
@@ -222,13 +278,14 @@ pub fn run_and_record<W: Write + Send + 'static>(
     config: LiveConfig,
     factory: &Factory<'_>,
     recorder: &Arc<Recorder<W>>,
-) -> Nanos {
+) -> Result<Nanos, WrongInputLog> {
     let clock = Arc::new(SystemClock::new());
     let queues = script.queues();
     let tap = Arc::new(Tap {
         recorder: recorder.clone(),
         queues: (0..queues).map(|_| Mutex::default()).collect(),
         last_step: AtomicU64::new(0),
+        logged: Count::default(),
     });
     let journal = Arc::new(Journal::new(clock.clone(), vec![tap.clone()]));
     let backend = Arc::new(FakeBackend::new(
@@ -249,7 +306,10 @@ pub fn run_and_record<W: Write + Send + 'static>(
         points: SyncPoints::none(),
         inputs: InputLog::new({
             let (tap, clock) = (tap.clone(), clock.clone());
-            Arc::new(move |input| tap.record(clock.now(), input))
+            Arc::new(move |input| {
+                tap.logged.add(input);
+                tap.record(clock.now(), input);
+            })
         }),
     });
     let threads = split(script, queues);
@@ -263,6 +323,7 @@ pub fn run_and_record<W: Write + Send + 'static>(
         progress: threads.iter().map(|_| AtomicU64::new(0)).collect(),
         streamed_bytes: AtomicU64::new(0),
         stop: AtomicBool::new(false),
+        handed: Count::default(),
     };
     thread::scope(|scope| {
         let live = &live;
@@ -278,8 +339,18 @@ pub fn run_and_record<W: Write + Send + 'static>(
         }
     });
     let end = clock.now();
+    let (announced, logged) = (subject.records_inputs(), tap.logged.get());
+    let handed = live.handed.get();
     subject.finish();
-    end
+    if logged == if announced { handed } else { (0, 0) } {
+        Ok(end)
+    } else {
+        Err(WrongInputLog {
+            announced,
+            logged,
+            handed,
+        })
+    }
 }
 
 struct Live<'a, W: Write + Send + 'static> {
@@ -293,6 +364,8 @@ struct Live<'a, W: Write + Send + 'static> {
     progress: Vec<AtomicU64>,
     streamed_bytes: AtomicU64,
     stop: AtomicBool,
+    /// What the code under test was called with.
+    handed: Count,
 }
 
 /// How often waiting threads look again.
@@ -329,6 +402,7 @@ impl<W: Write + Send + 'static> Live<'_, W> {
         {
             self.backend.set_latency(queue, delay);
         }
+        self.handed.add(input);
         if !self.subject.records_inputs() {
             self.tap.record(self.clock.now(), input);
         }
@@ -340,6 +414,7 @@ impl<W: Write + Send + 'static> Live<'_, W> {
         let mut snapshots = 1;
         while !self.stop.load(Ordering::SeqCst) {
             self.clock.sleep_until(step * config.step_ns);
+            self.handed.add(&Input::Maintenance);
             if !self.subject.records_inputs() {
                 self.tap.record(self.clock.now(), &Input::Maintenance);
             }

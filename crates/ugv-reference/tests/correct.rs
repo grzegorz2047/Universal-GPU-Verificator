@@ -170,7 +170,7 @@ fn with_real_threads() {
         ..Config::default()
     };
     let make = |h: Harness| build(config, h);
-    run_and_record(&script, LiveConfig::default(), &make, &recorder);
+    run_and_record(&script, LiveConfig::default(), &make, &recorder).unwrap();
     let file = recorder.finish().unwrap().unwrap();
     let recording = Recording::read(&file[..]).unwrap();
     let outcomes = recording.outcomes.records();

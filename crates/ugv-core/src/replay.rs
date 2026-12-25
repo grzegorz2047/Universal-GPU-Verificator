@@ -19,6 +19,10 @@ const MS: Nanos = 1_000_000;
 /// The longest recording that is accepted: one day.
 const MAX_LENGTH: Nanos = 24 * 60 * 60 * 1000 * MS;
 
+/// A fence that is recorded right after the beginning of a maintenance step, and is
+/// not later than this, was seen by the step.
+const STEP_SEES: Nanos = MS;
+
 /// Numbers of queues above this are taken for damage.
 const MAX_QUEUES: u32 = 1024;
 
@@ -221,6 +225,7 @@ pub fn replay(
         } else {
             config.step_ns.max(1)
         }),
+        given_up: AtomicBool::new(false),
     });
     let run = AssertUnwindSafe(|| {
         let switcher = Arc::new(Switcher {
@@ -259,7 +264,9 @@ pub fn replay(
             if feed.peek().is_some_and(|(now, _)| now == index) {
                 if r.what == Input::Maintenance {
                     feed.advance(r);
-                    driver.step(crate::Clock::now(&*clock));
+                    let began = crate::Clock::now(&*clock);
+                    feed.move_clock(feed.fences_seen_from(r.at_ns).max(began));
+                    driver.step(began);
                 } else {
                     feed.deliver(r, &*subject);
                 }
@@ -317,6 +324,8 @@ struct Feed {
     maintaining: AtomicBool,
     /// When the next step is due that the recording does not contain.
     next_step: AtomicU64,
+    /// The other thread did not come back in time, and the replay has ended.
+    given_up: AtomicBool,
 }
 
 impl Feed {
@@ -330,6 +339,22 @@ impl Feed {
         // The GPU first, so that its events carry their own times.
         self.backend.run_until(to);
         self.clock.advance_to(to);
+    }
+
+    /// The time of the last fence that the step beginning at `begin` saw. The next
+    /// input is the one after that step.
+    ///
+    /// A real step takes time. If a fence finishes between its beginning and the
+    /// moment when the code looks, it is recorded before anything else happens.
+    fn fences_seen_from(&self, begin: Nanos) -> Nanos {
+        let next = self.next.load(Ordering::SeqCst);
+        let records = self.inputs.records().get(next..).unwrap_or_default();
+        let fences = records
+            .iter()
+            .take_while(|r| matches!(r.what, Input::FenceCompleted { .. }));
+        let times = fences.map(|r| r.at_ns);
+        let seen = times.filter(|at| *at <= begin.saturating_add(STEP_SEES));
+        seen.max().unwrap_or(begin).max(begin)
     }
 
     /// Goes on to the input after `r`, which is the next one.
@@ -378,6 +403,7 @@ impl Feed {
     fn deliver_during_step(&self, count: u64, subject: &dyn Subject) {
         let mut delivered = 0;
         while delivered < count
+            && !self.given_up.load(Ordering::SeqCst)
             && let Some(r) = self.before_next_step()
         {
             self.move_clock(r.at_ns);
@@ -534,10 +560,13 @@ impl SyncHook for Switcher {
         match result {
             Ok(Ok(())) => {}
             Ok(Err(panic)) => resume_unwind(panic),
-            Err(RecvTimeoutError::Timeout | RecvTimeoutError::Disconnected) => panic!(
-                "{what} that another thread began at the point `{name}` did not return within \
-                 20 s; a lock that it needs is probably held at that point"
-            ),
+            Err(RecvTimeoutError::Timeout | RecvTimeoutError::Disconnected) => {
+                self.feed.given_up.store(true, Ordering::SeqCst);
+                panic!(
+                    "{what} that another thread began at the point `{name}` did not return \
+                     within 20 s; a lock that it needs is probably held at that point"
+                )
+            }
         }
     }
 }

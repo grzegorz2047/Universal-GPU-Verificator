@@ -171,8 +171,9 @@ impl FaultPlan {
                 point: None,
                 first: rng.below(4),
                 every: rng.between(1, 4),
-                // About one to five frames of the generated workloads, so that work
-                // is submitted, too, and does not just get recorded.
+                // Enough for the rest of most frames of the generated workloads, so
+                // that work is submitted, too, and does not just get recorded. The
+                // next maintenance step ends the switch in any case.
                 inputs: rng.between(24, 128),
             });
         }

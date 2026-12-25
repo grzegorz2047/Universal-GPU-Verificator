@@ -3,7 +3,8 @@
 //! The design is a common one, and different from the reference implementation of
 //! `ugv` on purpose: textures that go away are collected in a bin. Once per
 //! maintenance step the bin is closed with the fence values that all queues have
-//! to reach, and is emptied when they have. Nothing ever comes back from a bin.
+//! to reach, and is emptied when they have. Nothing comes back from a bin, unless a
+//! view from outside still needs it.
 //! Every new texture is cleared unless its first use is an upload of all of it.
 
 use gpu_alloc::{
@@ -341,6 +342,32 @@ impl TextureCache {
             self.device
                 .outcomes
                 .report(Outcome::ResourceEnded { resource });
+        }
+    }
+
+    /// A view from outside refers to the texture. If it was discarded and still
+    /// exists, it comes back.
+    pub fn keep(&mut self, key: Key) {
+        if self.textures.contains_key(&key) {
+            return;
+        }
+        // The newest first: there can be an older texture with the same name.
+        let bins = self.bins.iter_mut().rev().map(|bin| &mut bin.textures);
+        let found = std::iter::once(&mut self.open)
+            .chain(bins)
+            .find_map(|list| {
+                let index = list.iter().rposition(|(k, _)| *k == key)?;
+                Some(list.remove(index).1)
+            });
+        if let Some(texture) = found {
+            let bytes = texture.block.size();
+            self.dead_bytes -= bytes;
+            self.live_bytes += bytes;
+            self.textures.insert(key, texture);
+            let resource = ResourceId(key);
+            self.device
+                .outcomes
+                .report(Outcome::ResourceRevived { resource });
         }
     }
 

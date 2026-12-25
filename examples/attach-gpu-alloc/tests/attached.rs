@@ -4,6 +4,7 @@ use attach_gpu_alloc::adapter::CacheTarget;
 use ugv_cli::{Checker, RuleSettings, Target};
 use ugv_core::{FaultPlan, Profile, ReplayConfig};
 use ugv_judge::Status;
+use ugv_trace::Recording;
 use ugv_trace::synth::Scenario;
 
 #[test]
@@ -35,5 +36,41 @@ fn the_cache_keeps_the_rules() {
         }
         let work = checker.work(1).unwrap();
         assert_eq!(work.violations, [], "{config}");
+    }
+}
+
+/// A view from outside keeps a texture, also if there are several of them, or if it
+/// comes when the texture has just been covered.
+#[test]
+fn pinned_resources_keep_their_memory() {
+    let rules = RuleSettings::default();
+    let begin = r#"{"ugv": 1, "contains": ["resources", "uses", "submissions", "fences"]}
+{"t": 0, "type": "resource-created", "id": 1, "desc": {"bytes": 65536}}
+{"t": 20000000, "type": "first-use", "id": 1, "queue": 0, "kind": "view"}
+{"t": 20000000, "type": "submitted", "queue": 0, "submission": 1}
+{"t": 25000000, "type": "fence-completed", "queue": 0, "submission": 1, "delay_ns": 5000000}
+"#;
+    let end = r#"{"t": 900000000, "type": "unpinned", "id": 1}
+{"t": 1900000000, "type": "resource-created", "id": 2, "desc": {"bytes": 65536}}
+"#;
+    let twice = r#"{"t": 26000000, "type": "pinned", "id": 1}
+{"t": 26000000, "type": "pinned", "id": 1}
+{"t": 27000000, "type": "unpinned", "id": 1}
+{"t": 28000000, "type": "released", "id": 1}
+"#;
+    let covered = r#"{"t": 26000000, "type": "covered", "id": 1, "by": 9}
+{"t": 26001000, "type": "pinned", "id": 1}
+"#;
+    for middle in [twice, covered] {
+        let text = format!("{begin}{middle}{end}");
+        let recording = Recording::read(text.as_bytes()).unwrap();
+        for config in CacheTarget.configs() {
+            let checker = Checker::new(&CacheTarget, &config, None, &rules).unwrap();
+            let judged = checker.replay(&recording.inputs, &ReplayConfig::default());
+            judged.summary.unwrap();
+            assert_eq!(judged.verdict.violations, [], "{config}: {middle}");
+            let (_, first) = &judged.verdict.rules[0];
+            assert!(matches!(first, Status::Passed { .. }), "{first:?}");
+        }
     }
 }

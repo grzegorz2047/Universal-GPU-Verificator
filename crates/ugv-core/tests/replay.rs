@@ -360,7 +360,7 @@ fn a_live_run_can_be_recorded_and_replayed() {
         snapshot_ns: 200_000_000,
         ..LiveConfig::default()
     };
-    run_and_record(&script, config, &Naive::build, &recorder);
+    run_and_record(&script, config, &Naive::build, &recorder).unwrap();
     let file = recorder.finish().unwrap().unwrap();
     let recording = Recording::read(&file[..]).unwrap();
     assert_eq!(recording.inputs.dropped(), 0);
@@ -482,7 +482,7 @@ fn code_can_record_its_inputs_itself() {
             handled: handled.clone(),
         })
     };
-    run_and_record(&script, LiveConfig::default(), &make, &recorder);
+    run_and_record(&script, LiveConfig::default(), &make, &recorder).unwrap();
     let file = recorder.finish().unwrap().unwrap();
     let recording = Recording::read(&file[..]).unwrap();
     let recorded = recording.inputs.records().iter().map(|r| r.what);
@@ -492,4 +492,119 @@ fn code_can_record_its_inputs_itself() {
     let handled = handled.lock().unwrap();
     assert!(handled.len() > 1000 && handled.contains(&Input::Maintenance));
     assert_eq!(recorded, *handled);
+}
+
+/// A recorded maintenance step sees a fence that finished just after its beginning,
+/// but not one that finished long after.
+#[test]
+fn a_step_sees_fences_that_finish_while_it_runs() {
+    struct Polls(Arc<dyn Backend>, Arc<Mutex<Vec<u64>>>);
+    impl Subject for Polls {
+        fn input(&self, input: &Input) {
+            if let Input::Submitted { queue, submission } = *input {
+                let work = Work {
+                    accesses: &[],
+                    token: 0,
+                };
+                self.0.submit(queue, &work).unwrap();
+                self.0.signal(queue, submission.0).unwrap();
+            }
+        }
+        fn maintain(&self) {
+            let value = self.0.completed(QueueId(0)).unwrap();
+            self.1.lock().unwrap().push(value);
+        }
+        fn memory(&self) -> MemoryReport {
+            MemoryReport::default()
+        }
+        fn finish(&self) {}
+    }
+    let id = ResourceId(1);
+    let queue = QueueId(0);
+    let script = streaming(Streaming::quick(1));
+    let created = script.records().iter().find_map(|r| match r.what {
+        Input::ResourceCreated { desc, .. } => Some(desc),
+        _ => None,
+    });
+    let desc = created.unwrap();
+    let seen = |late: Nanos| {
+        let step = 10 * MS;
+        let submission = SubmissionId(1);
+        let inputs = [
+            (0, Input::ResourceCreated { id, desc }),
+            (
+                0,
+                Input::FirstUse {
+                    id,
+                    queue,
+                    kind: UseKind::View,
+                },
+            ),
+            (0, Input::Submitted { queue, submission }),
+            (step, Input::Maintenance),
+            (
+                step + late,
+                Input::FenceCompleted {
+                    queue,
+                    submission,
+                    delay_ns: step + late,
+                },
+            ),
+            (step + 8 * MS, Input::Released { id }),
+        ];
+        let records = (0..)
+            .zip(inputs)
+            .map(|(seq, (at_ns, what))| Recorded { seq, at_ns, what });
+        let trace = InputTrace::new(Settings::default(), records.collect(), 0);
+        let values = Arc::new(Mutex::new(Vec::new()));
+        let make = |h: Harness| -> Box<dyn Subject> { Box::new(Polls(h.backend, values.clone())) };
+        replay(&trace, &ReplayConfig::default(), &make, &[]).unwrap();
+        values.lock().unwrap()[0]
+    };
+    assert_eq!(seen(MS / 2), 1);
+    assert_eq!(seen(5 * MS), 0);
+}
+
+/// Code that says it records its inputs but leaves some out, or records them although
+/// the harness does it, too.
+#[test]
+fn a_wrong_use_of_the_input_log_is_an_error() {
+    struct Wrong {
+        inputs: InputLog,
+        says: bool,
+    }
+    impl Subject for Wrong {
+        fn input(&self, input: &Input) {
+            self.inputs.record(input);
+        }
+        fn maintain(&self) {}
+        fn records_inputs(&self) -> bool {
+            self.says
+        }
+        fn memory(&self) -> MemoryReport {
+            MemoryReport::default()
+        }
+        fn finish(&self) {}
+    }
+    let script = streaming(Streaming::quick(1));
+    let records = script.records().iter().take(300).copied().collect();
+    let script = InputTrace::new(script.settings().clone(), records, 0);
+    for says in [true, false] {
+        let recorder = Recorder::new(Vec::new(), &settings(&script), DEFAULT_MEMORY_BYTES);
+        let make = |h: Harness| -> Box<dyn Subject> {
+            Box::new(Wrong {
+                inputs: h.inputs,
+                says,
+            })
+        };
+        let recorder = Arc::new(recorder.unwrap());
+        let result = run_and_record(&script, LiveConfig::default(), &make, &recorder);
+        let message = result.unwrap_err().to_string();
+        let expected = if says {
+            "inputs, 0 of "
+        } else {
+            "records_inputs"
+        };
+        assert!(message.contains(expected), "{message}");
+    }
 }
