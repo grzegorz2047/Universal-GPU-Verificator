@@ -1,6 +1,6 @@
 //! What the recording says about the slots that lists use.
 
-use super::{List, NEVER, Notes, index};
+use super::{List, Notes, Slot, Use, index};
 use crate::{BackendOp, MemoryNow, Misnamed, PlacementId, Unclear};
 use std::collections::{BTreeMap, BTreeSet};
 use ugv_trace::{HeapId, ResourceId};
@@ -43,9 +43,6 @@ impl Notes {
         let (creation, since) = (of_slot.creation, of_slot.since);
         if self.names_other_work(list, resource, slot) {
             self.note_ignored(at, list, resource, place, Misnamed::TooLate);
-            for i in self.unnamed.remove(&(list, resource)).unwrap_or_default() {
-                self.perhaps_misnamed(i, at);
-            }
             return;
         }
         let current = self.current(list, resource, creation);
@@ -160,7 +157,7 @@ impl Notes {
     /// the order does: it is the last work that uses the resource.
     fn current(&self, list: List, resource: ResourceId, creation: u64) -> Option<usize> {
         match list {
-            (queue, None) => self.without_list.get(&(queue, resource, creation)),
+            (queue, None) => self.without_list.get(&(queue, resource, creation))?.last(),
             _ => self.lists.get(&list),
         }
         .copied()
@@ -206,10 +203,15 @@ impl Notes {
     fn lost_by(&self, slot: PlacementId) -> Misnamed {
         let slot = &self.slots[index(slot)];
         let end = slot.offset.saturating_add(slot.bytes);
-        // Slots do not overlap, so the last one tells.
-        let mut before = self.placed.range((slot.heap, 0)..(slot.heap, end));
-        let now = before.next_back().map(|(_, now)| &self.slots[index(*now)]);
-        let now = now.filter(|now| now.overlaps(slot));
+        let place = (slot.heap, slot.offset);
+        let before = self.placed.range(..=place).next_back();
+        let after = self.placed.range(place..(slot.heap, end)).next();
+        // The one where the lost slot began, or else the first one in it.
+        let mut now = before.into_iter().chain(after);
+        let now = now.find_map(|(_, now)| {
+            let now = &self.slots[index(*now)];
+            (now.heap == slot.heap && now.overlaps(slot)).then_some(now)
+        });
         let gone = self.heaps_gone.get(&slot.heap);
         let now = match now {
             _ if gone.is_some_and(|gone| slot.freed < *gone) => MemoryNow::HeapDestroyed,
@@ -314,50 +316,42 @@ impl Notes {
     /// Without lists, nothing is submitted again. So a name after the submission does not fit
     /// if the work has another slot by name, or was finished before this one was allocated.
     fn names_other_work(&self, list: List, resource: ResourceId, slot: PlacementId) -> bool {
-        let of_slot = &self.slots[index(slot)];
-        let current = self.current(list, resource, of_slot.creation);
-        let last = current.map(|batch| &self.batches[batch]);
-        let Some(last) = last.filter(|last| list.1.is_none() && last.submitted) else {
+        let Slot {
+            creation, since, ..
+        } = self.slots[index(slot)];
+        let current = self.current(list, resource, creation);
+        let current = current.map(|batch| &self.batches[batch]);
+        let Some(work) = current.filter(|work| list.1.is_none() && work.submitted) else {
             return false;
         };
-        let owner = (resource, of_slot.creation);
-        let unnamed = self.unnamed.get(&(list, resource)).into_iter().flatten();
-        let mut unnamed = unnamed.map(|i| &self.uses[*i]);
-        if let Some(open) = unnamed.rfind(|open| open.creation == owner.1) {
-            let finished = self.finished.get(&list.0).into_iter().flatten();
-            let mut finished = finished.filter(|(point, _)| *point >= last.point);
-            let finished = finished.next().map_or(NEVER, |(_, at)| *at);
-            return Some(open.batch) == current && finished < of_slot.since;
-        }
-        let uses = last.uses.iter().map(|i| &self.uses[*i]);
-        let mut uses = uses.filter(|open| (open.resource, open.creation) == owner);
-        // One that is not known can be this one.
-        uses.all(|open| {
-            let last = open.named.last();
-            let mut names = open.named.iter();
-            last.is_some_and(|(_, name)| name.is_some())
-                && !names.any(|(_, name)| *name == Some(slot))
-        })
+        let finished = self.finished.get(&list.0).map_or(&[][..], Vec::as_slice);
+        let over = finished.partition_point(|(point, _)| *point < work.point);
+        let over = finished.get(over).is_some_and(|(_, at)| *at < since);
+        let fits = |open: &Use| match open.named.last() {
+            None => !over,
+            // It can be this one.
+            Some((_, None)) => true,
+            Some(_) => open.named.iter().any(|(_, name)| *name == Some(slot)),
+        };
+        let mut uses = work.uses.iter().map(|i| &self.uses[*i]);
+        !uses.any(|open| (open.resource, open.creation) == (resource, creation) && fits(open))
     }
 
-    /// Work was thrown away, so names are about the work before it, if there is any.
+    /// Work was thrown away. So names are about the work before it, if there is any.
     pub(super) fn forget_unnamed(&mut self, list: List, batch: usize) {
-        let before = std::mem::take(&mut self.batches[batch].before);
-        let uses = self.batches[batch].uses.iter();
-        let owners = uses.map(|i| (self.uses[*i].resource, self.uses[*i].creation));
-        for owner in owners.collect::<BTreeSet<_>>() {
-            if let Some(before) = before.get(&owner) {
-                let entry = (list.0, owner.0, owner.1);
-                self.without_list.insert(entry, *before);
-            }
-            let Some(unnamed) = self.unnamed.get_mut(&(list, owner.0)) else {
+        for i in &self.batches[batch].uses {
+            let (resource, creation) = (self.uses[*i].resource, self.uses[*i].creation);
+            let work = self.without_list.get_mut(&(list.0, resource, creation));
+            let work = work.filter(|work| list.1.is_none() && work.len() > 1);
+            let before = work.and_then(|work| work.pop_if(|last| *last == batch));
+            let Some(unnamed) = self.unnamed.get_mut(&(list, resource)) else {
                 continue;
             };
-            let uses = &self.uses;
-            let of_owner = |i: &&usize| uses[**i].creation == owner.1;
-            let mut others = unnamed.iter().filter(of_owner);
-            if before.contains_key(&owner) || others.any(|i| uses[*i].batch != batch) {
-                unnamed.retain(|i| uses[*i].batch != batch || uses[*i].creation != owner.1);
+            let of_batch = |i: &usize| self.uses[*i].batch == batch;
+            let of_owner = |i: &usize| self.uses[*i].creation == creation;
+            let mut others = unnamed.iter().filter(|i| of_owner(i) && !of_batch(i));
+            if before.is_some() || others.next().is_some() {
+                unnamed.retain(|i| !of_owner(i) || !of_batch(i));
             }
         }
     }

@@ -1,0 +1,31 @@
+{"ugv": 1, "contains": ["allocations", "submissions", "fences", "uses", "lifetimes"]}
+{"t":0,"type":"slot-allocated","resource":1,"heap":0,"offset":65536,"bytes":65536}
+{"t":0,"type":"slot-allocated","resource":2,"heap":0,"offset":131072,"bytes":65536}
+{"t":0,"type":"slot-allocated","resource":3,"heap":0,"offset":196608,"bytes":65536}
+{"t":0,"type":"slot-allocated","resource":4,"heap":0,"offset":262144,"bytes":65536}
+{"t":0,"type":"slot-allocated","resource":5,"heap":0,"offset":327680,"bytes":65536}
+{"t":1000000,"type":"first-use","id":1,"queue":0,"kind":"view","list":1}
+{"t":1000000,"type":"first-use","id":2,"queue":0,"kind":"view","list":2}
+{"t":1000000,"type":"first-use","id":5,"queue":0,"kind":"view","list":3}
+{"t":1000000,"type":"first-use","id":3,"queue":0,"kind":"view","list":4}
+{"t":1000000,"type":"first-use","id":4,"queue":0,"kind":"view","list":5}
+{"t":1100000,"type":"slot-used","resource":1,"queue":0,"heap":0,"offset":65536,"list":1}
+{"t":1100000,"type":"slot-used","resource":2,"queue":0,"heap":0,"offset":131072,"list":2}
+{"t":1100000,"type":"slot-used","resource":5,"queue":0,"heap":0,"offset":327680,"list":3}
+{"t":1100000,"type":"slot-used","resource":3,"queue":0,"heap":0,"offset":196608,"list":4}
+{"t":1100000,"type":"slot-used","resource":4,"queue":0,"heap":0,"offset":262144,"list":5}
+{"t":10000000,"type":"submitted","queue":0,"submission":1,"list":1}
+{"t":20000000,"type":"submitted","queue":0,"submission":1,"list":2}
+{"t":30000000,"type":"submitted","queue":0,"submission":7,"list":3}
+{"t":40000000,"type":"fence-completed","queue":0,"submission":1,"delay_ns":0}
+{"t":50000000,"type":"submitted","queue":0,"submission":1,"list":4}
+{"t":60000000,"type":"fence-completed","queue":0,"submission":7,"delay_ns":0}
+{"t":61000000,"type":"fence-completed","queue":0,"submission":1,"delay_ns":0}
+{"t":70000000,"type":"submitted","queue":0,"submission":1,"list":5}
+{"t":80000000,"type":"slot-freed","resource":3,"heap":0,"offset":196608,"bytes":65536}
+{"t":81000000,"type":"slot-allocated","resource":9,"heap":0,"offset":196608,"bytes":65536}
+{"t":450000000,"type":"fence-completed","queue":0,"submission":1,"delay_ns":0}
+{"t":460000000,"type":"fence-completed","queue":0,"submission":1,"delay_ns":0}
+{"t":470000000,"type":"submitted","queue":0,"submission":8,"list":6}
+{"t":480000000,"type":"fence-completed","queue":0,"submission":8,"delay_ns":0}
+{"type": "end", "records": 29, "dropped": 0}

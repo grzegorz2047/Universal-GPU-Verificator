@@ -7,18 +7,21 @@
 //! work after the first list is only perhaps finished.
 //!
 //! The times only count if they make sense as a whole: they have to name the submissions one
-//! after the other, without leaving any out, and none more often than it has lists.
+//! after the other, without leaving any out, and none more often than it has lists. Without
+//! them, there can be one completion for each submission, before the next one.
 //!
 //! A program can also measure the time from the first of several lists. Then the time points
 //! to that one, and nothing ever names the others. So they are perhaps finished, too, and if
-//! there is only one completion for lists that follow each other on the queue, and none can
-//! be missing, it is the end of all.
+//! there is only one completion and none can be missing, it is the end of all. That is only
+//! so for lists that follow each other on the queue. If other work lies between them, the
+//! number was used again.
 //!
-//! A program that reads its fences newest first records the end of later work before the last
-//! completion of earlier work. So a number stays open while such a completion still follows.
+//! Everything with a number is looked at together, until the number is used again after its
+//! work was over. So it does not matter if a program reads its fences newest first and records
+//! the end of later work before the last completion of earlier work.
 
 use crate::Nanos;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::ops::Range;
 use ugv_trace::{Input, QueueId, Record, Recorded, SubmissionId};
 
@@ -38,7 +41,7 @@ pub(super) struct Reach {
     pub known: u64,
     /// This is perhaps finished, too.
     pub perhaps: u64,
-    /// There are as many completions as submissions.
+    /// There are as many completions as lists in this submission.
     pub one_for_each: bool,
 }
 
@@ -56,244 +59,184 @@ struct Completion {
     before: usize,
 }
 
-/// What has the same number, since everything with it was last known to be over.
+/// What has the same number, since that was last used again after all of it was over.
 #[derive(Default)]
 struct Number {
     submissions: Vec<Submission>,
     completions: Vec<Completion>,
-    /// A completion that is still to come, by its record.
-    awaits: usize,
-}
-
-/// Submissions that the time does not tell apart, by their positions.
-struct Group {
-    lists: Range<usize>,
-    from: Nanos,
-    to: Nanos,
+    /// Everything before this one was finished when it was submitted, and no completion came
+    /// since.
+    again: Option<usize>,
 }
 
 impl Number {
-    fn groups(&self) -> Vec<Group> {
-        let mut groups: Vec<Group> = Vec::new();
-        for (i, submission) in self.submissions.iter().enumerate() {
-            let at = submission.at_ns;
-            match groups.last_mut() {
-                Some(last) if at.saturating_sub(last.to) < CLOSE => {
-                    last.lists.end = i + 1;
-                    last.to = last.to.max(at);
-                }
-                _ => groups.push(Group {
-                    lists: i..i + 1,
-                    from: at,
-                    to: at,
-                }),
-            }
-        }
-        groups
+    /// The positions of submissions that have the `same` as their neighbours.
+    fn groups(&self, same: impl Fn(&Submission, &Submission) -> bool) -> Vec<Range<usize>> {
+        let mut end = 0;
+        let groups = self.submissions.chunk_by(same).map(|group| {
+            let start = end;
+            end += group.len();
+            start..end
+        });
+        groups.collect()
     }
 
     /// Which group a completion is about, if the time tells.
-    fn told(completion: &Completion, groups: &[Group]) -> Option<usize> {
+    fn told(&self, completion: &Completion, groups: &[Range<usize>]) -> Option<usize> {
         let since = completion.since;
-        let next = groups.partition_point(|g| g.to < since);
+        let from = |group: &Range<usize>| self.submissions[group.start].at_ns;
+        let to = |group: &Range<usize>| self.submissions[group.end - 1].at_ns;
+        let next = groups.partition_point(|group| to(group) < since);
         let fits = |i: &usize| {
             let Some(group) = groups.get(*i) else {
                 return false;
             };
-            let off = group.from.saturating_sub(since);
-            let off = off.max(since.saturating_sub(group.to));
+            let off = from(group).saturating_sub(since);
+            let off = off.max(since.saturating_sub(to(group)));
             let last = i.checked_sub(1).and_then(|i| groups.get(i));
-            let last = last.map(|last| group.from.saturating_sub(last.to));
-            let next = groups.get(i + 1);
-            let next = next.map(|next| next.from.saturating_sub(group.to));
+            let last = last.map(|last| from(group) - to(last));
+            let next = groups.get(i + 1).map(|next| from(next) - to(group));
             let gap = last.into_iter().chain(next).min();
-            group.lists.start < completion.before && gap.is_none_or(|gap| off <= gap / 4)
+            group.start < completion.before && gap.is_none_or(|gap| off <= gap / 4)
         };
         let around = [next.checked_sub(1), Some(next)];
         around.into_iter().flatten().find(fits)
     }
 
-    /// The groups, each with the number of its completions, which come one group after the
-    /// other. If the times do not tell them apart, everything is one group.
-    fn finished_groups(&self) -> Vec<(Range<usize>, usize)> {
-        let groups = self.groups();
-        let mut found: Vec<(Range<usize>, usize)> = Vec::new();
-        let measured = self.completions.iter().any(|c| c.took >= MEASURED);
-        let fits = measured
-            && self.completions.iter().all(|completion| {
-                let group = Self::told(completion, &groups);
-                if group == Some(found.len()) {
-                    found.push((groups[found.len()].lists.clone(), 0));
-                }
-                match found.len().checked_sub(1) {
-                    Some(last) if group == Some(last) => {
-                        found[last].1 += 1;
-                        found[last].1 <= found[last].0.len()
-                    }
-                    _ => false,
-                }
-            });
-        if fits {
-            found
-        } else {
-            vec![(0..self.submissions.len(), self.completions.len())]
+    /// The groups, if the time tells for each completion which one it is about, and that makes
+    /// sense: one comes after the other, with no more completions than lists.
+    fn told_groups(&self) -> Option<Vec<(Range<usize>, usize)>> {
+        if self.completions.iter().all(|c| c.took < MEASURED) {
+            return None;
         }
+        let groups = self.groups(|a, b| b.at_ns - a.at_ns < CLOSE);
+        let mut found: Vec<(Range<usize>, usize)> = Vec::new();
+        for completion in &self.completions {
+            let group = self.told(completion, &groups)?;
+            if group == found.len() {
+                found.push((groups[group].clone(), 0));
+            }
+            let last = found.len().checked_sub(1).filter(|last| *last == group)?;
+            found[last].1 += 1;
+            if found[last].1 > found[last].0.len() {
+                return None;
+            }
+        }
+        Some(found)
     }
 
-    /// Notes how far the completions reach, now that all are known. If later work is
-    /// finished, it is `over`: there is no other completion that is still to come.
-    fn close(self, over: bool, reaches: &mut BTreeMap<usize, Reach>) {
+    /// The lists that a completion is about, with the number of completions for them.
+    fn finished_groups(&self) -> Vec<(Range<usize>, usize)> {
+        if let Some(found) = self.told_groups() {
+            return found;
+        }
+        // Lists that follow each other on the queue.
+        let mut runs = self.groups(|a, b| a.point + 1 == b.point);
+        // One completion for each run, before the next one begins.
+        let mut each = self.completions.iter().zip(&runs);
+        if self.completions.len() <= runs.len()
+            && each.all(|(completion, run)| {
+                run.start < completion.before && completion.before <= run.end
+            })
+        {
+            runs.truncate(self.completions.len());
+            return runs.into_iter().map(|run| (run, 1)).collect();
+        }
+        vec![(0..self.submissions.len(), self.completions.len())]
+    }
+
+    /// Notes how far the completions reach, now that all are known. The queue is `finished` up
+    /// to a point, and then there is no other completion for the work before that.
+    fn close(&self, finished: u64, reaches: &mut BTreeMap<usize, Reach>) {
         let point = |i: usize| self.submissions[i].point;
         // One submission of several lists.
         let together = |lists: Range<usize>| {
             point(lists.end - 1) - point(lists.start) == (lists.len() - 1) as u64
         };
+        let last = self.completions.last();
+        let over = last.is_some_and(|last| point(last.before - 1) <= finished);
         let mut completions = self.completions.iter();
         let mut groups = self.finished_groups().into_iter().peekable();
         while let Some((lists, count)) = groups.next() {
             let last = groups.peek().is_none();
             let over = over || !last;
+            // No time names the lists of the same submission that come after these.
+            let run =
+                (lists.start..self.submissions.len()).take_while(|i| together(lists.start..i + 1));
+            let run = if last {
+                lists.start + run.count()
+            } else {
+                lists.end
+            };
             for (n, completion) in completions.by_ref().take(count).enumerate() {
                 let all = completion.before;
-                let mut end = lists.end.min(all);
-                // No time names the lists after that.
-                if last && end < all && over && self.completions.len() == 1 && together(0..all) {
-                    end = all;
-                }
+                let named = lists.end.min(all);
+                let perhaps = lists.end.max(run).min(all);
+                let end = if over && self.completions.len() == 1 {
+                    perhaps
+                } else {
+                    named
+                };
+                // One for all, unless another one is missing.
+                let single = count == 1 && together(lists.start..end);
                 let first = point(lists.start + n);
+                let known = if single { point(end - 1) } else { first };
                 let reach = Reach {
-                    // One for all, unless another one is missing.
-                    certain: if count == 1 && over {
-                        point(end - 1)
-                    } else {
-                        first
-                    },
-                    known: if count == 1 { point(end - 1) } else { first },
-                    perhaps: point(if last { all } else { end } - 1),
-                    one_for_each: count == lists.len() && (!last || end == all),
+                    certain: if over { known } else { first },
+                    known,
+                    perhaps: point(perhaps - 1),
+                    one_for_each: count == lists.len() && end == perhaps && together(lists.clone()),
                 };
                 reaches.insert(completion.record, reach);
             }
         }
     }
 
-    /// Takes out what is before `point`, if there are completions and all are about that.
-    /// `at` is the record that tells that this is over, and `all` is everything that the
-    /// recording has with this number.
-    fn split(&mut self, at: usize, point: u64, all: Option<&All>) -> Option<Self> {
-        let before = self.completions.last()?.before;
-        if self.submissions[before - 1].point >= point || at < self.awaits {
-            return None;
-        }
-        if let Some(next) = all.and_then(|all| all.next_about(at, self, before)) {
-            self.awaits = next;
-            return None;
-        }
-        let later = self.submissions.split_off(before);
-        Some(Self {
-            submissions: std::mem::replace(&mut self.submissions, later),
-            completions: std::mem::take(&mut self.completions),
-            awaits: 0,
-        })
+    /// Whether a completion is about the use of the number that began last.
+    fn is_about_new(&self, again: usize, completion: &Completion) -> bool {
+        let at_ns = |i: usize| self.submissions[i].at_ns;
+        let (old, new, since) = (at_ns(again - 1), at_ns(again), completion.since);
+        let told = completion.took >= MEASURED && new - old >= CLOSE;
+        let nearer = since.saturating_sub(old) > new.saturating_sub(since);
+        // If the time does not tell, it can only be late if it is the first one.
+        let new = if told {
+            nearer
+        } else {
+            !self.completions.is_empty()
+        };
+        new || self.completions.len() == again
     }
 }
 
-/// All submissions and completions with a number, by their records.
 #[derive(Default)]
-struct All {
-    submissions: Vec<(usize, Nanos)>,
-    /// Each with the time when its work was submitted, if it was measured.
-    completions: Vec<(usize, Option<Nanos>)>,
-}
-
-impl All {
-    /// The next completion after a record, if it is about one of the first `before` submissions
-    /// of the number.
-    fn next_about(&self, at: usize, number: &Number, before: usize) -> Option<usize> {
-        let from = self
-            .completions
-            .partition_point(|(record, _)| *record <= at);
-        let following = &self.completions[from..];
-        let &(next, since) = following.first()?;
-        let seen = self.submissions.partition_point(|(record, _)| *record < at);
-        let again = self.submissions.get(seen).map(|(record, _)| *record);
-        let count = following.partition_point(|(record, _)| again.is_none_or(|end| *record < end));
-        if count > number.submissions.len() - before {
-            // More than the others have lists.
-            return Some(next);
-        }
-        let end = self
-            .submissions
-            .partition_point(|(record, _)| *record < next);
-        // Only the time tells.
-        let known = number.submissions.iter().map(|s| s.at_ns);
-        let later = self.submissions[seen..end].iter().map(|(_, at_ns)| *at_ns);
-        let submissions = known.chain(later);
-        let submissions = submissions.map(|at_ns| Submission { point: 0, at_ns });
-        let together = Number {
-            submissions: submissions.collect(),
-            ..Number::default()
-        };
-        let completion = Completion {
-            record: next,
-            since: since?,
-            took: 0,
-            before: together.submissions.len(),
-        };
-        let groups = together.groups();
-        let told = Number::told(&completion, &groups)?;
-        // If they are too close, it does not.
-        (groups[told].lists.end <= before).then_some(next)
-    }
-
-    fn of(records: &[Recorded<Record>]) -> BTreeMap<(QueueId, SubmissionId), Self> {
-        let mut numbers: BTreeMap<_, Self> = BTreeMap::new();
-        for (at, record) in records.iter().enumerate() {
-            match record.what {
-                Record::Input(Input::Submitted {
-                    queue, submission, ..
-                }) => {
-                    let all = numbers.entry((queue, submission)).or_default();
-                    all.submissions.push((at, record.at_ns));
-                }
-                Record::Input(Input::FenceCompleted {
-                    queue,
-                    submission,
-                    delay_ns,
-                }) => {
-                    let since = record.at_ns.saturating_sub(delay_ns);
-                    let since = (delay_ns >= MEASURED).then_some(since);
-                    let all = numbers.entry((queue, submission)).or_default();
-                    all.completions.push((at, since));
-                }
-                _ => {}
-            }
-        }
-        numbers
-    }
+struct Queue {
+    submissions: u64,
+    /// At least this much is finished, in the order of the queue.
+    finished: u64,
 }
 
 /// For every completion that finishes something, by its record. If the recording `lost`
 /// records, any completion can be missing.
 pub(super) fn reaches(records: &[Recorded<Record>], lost: bool) -> BTreeMap<usize, Reach> {
     let mut reaches = BTreeMap::new();
-    let all = All::of(records);
-    // The number of submissions on each queue.
-    let mut queues: BTreeMap<QueueId, u64> = BTreeMap::new();
+    let mut queues: BTreeMap<QueueId, Queue> = BTreeMap::new();
     let mut numbers: BTreeMap<(QueueId, SubmissionId), Number> = BTreeMap::new();
-    // Those with fewer completions than submissions, but not without any.
-    let mut begun: BTreeSet<(QueueId, SubmissionId)> = BTreeSet::new();
+    let over = |queue: &Queue| if lost { 0 } else { queue.finished };
     for (at, record) in records.iter().enumerate() {
         match record.what {
             Record::Input(Input::Submitted {
                 queue, submission, ..
             }) => {
-                let point = queues.entry(queue).or_default();
-                *point += 1;
                 let number = numbers.entry((queue, submission)).or_default();
+                let queue = queues.entry(queue).or_default();
+                queue.submissions += 1;
+                let last = number.submissions.last();
+                if last.is_some_and(|last| last.point <= queue.finished) {
+                    number.again = Some(number.submissions.len());
+                }
                 number.submissions.push(Submission {
-                    point: *point,
-                    at_ns: record.at_ns,
+                    point: queue.submissions,
+                    at_ns: last.map_or(0, |last| last.at_ns).max(record.at_ns),
                 });
             }
             Record::Input(Input::FenceCompleted {
@@ -301,50 +244,46 @@ pub(super) fn reaches(records: &[Recorded<Record>], lost: bool) -> BTreeMap<usiz
                 submission,
                 delay_ns,
             }) => {
-                let key = (queue, submission);
-                let Some(number) = numbers.get_mut(&key) else {
-                    // It does no harm.
+                let Some(number) = numbers.get_mut(&(queue, submission)) else {
                     continue;
                 };
-                // At least this much is finished, in the order of the queue.
-                let point = number.submissions[number.completions.len()].point;
-                number.completions.push(Completion {
+                let queue = queues.entry(queue).or_default();
+                let mut completion = Completion {
                     record: at,
                     since: record.at_ns.saturating_sub(delay_ns),
                     took: delay_ns,
                     before: number.submissions.len(),
-                });
-                begun.insert(key);
-                if number.completions.len() == number.submissions.len() {
-                    begun.remove(&key);
-                    if let Some(number) = numbers.remove(&key) {
-                        number.close(true, &mut reaches);
-                    }
-                }
-                let of_queue = (queue, SubmissionId(0))..=(queue, SubmissionId(u64::MAX));
-                let others: Vec<_> = begun.range(of_queue).copied().collect();
-                for other in others.into_iter().filter(|other| *other != key) {
-                    let number = numbers.get_mut(&other);
-                    let Some(over) =
-                        number.and_then(|number| number.split(at, point, all.get(&other)))
-                    else {
-                        continue;
+                };
+                if let Some(again) = number.again.take()
+                    && number.is_about_new(again, &completion)
+                {
+                    let submissions = number.submissions.split_off(again);
+                    completion.before = submissions.len();
+                    let new = Number {
+                        submissions,
+                        ..Number::default()
                     };
-                    over.close(!lost, &mut reaches);
-                    begun.remove(&other);
-                    if numbers
-                        .get(&other)
-                        .is_some_and(|n| n.submissions.is_empty())
-                    {
-                        numbers.remove(&other);
-                    }
+                    std::mem::replace(number, new).close(over(queue), &mut reaches);
+                }
+                // One too many does no harm.
+                if let Some(next) = number.submissions.get(number.completions.len()) {
+                    queue.finished = queue.finished.max(next.point);
+                    number.completions.push(completion);
                 }
             }
             _ => {}
         }
     }
-    for number in numbers.into_values() {
-        number.close(false, &mut reaches);
+    // What one number tells about the end of its work can show that the last work with another
+    // one is over.
+    for _ in 0..2 {
+        for ((queue, _), number) in &numbers {
+            let queue = queues.entry(*queue).or_default();
+            number.close(over(queue), &mut reaches);
+            let last = number.completions.last();
+            let last = last.and_then(|last| reaches.get(&last.record));
+            queue.finished = last.map_or(0, |last| last.certain).max(queue.finished);
+        }
     }
     reaches
 }

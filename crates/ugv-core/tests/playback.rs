@@ -2,7 +2,10 @@
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
-use ugv_core::{BackendOp, Event, Misnamed, Observed, Observer, Stage, Unclear, play_back};
+use ugv_core::live::SystemClock;
+use ugv_core::{
+    BackendOp, Clock, Event, Misnamed, Nanos, Observed, Observer, Stage, Unclear, play_back,
+};
 use ugv_trace::{Recording, ResourceId};
 
 #[derive(Default)]
@@ -300,10 +303,16 @@ fn a_completion_that_is_not_the_only_one_finishes_one_list_for_certain() {
         ("SSFSSFSSF", "1 2? 2 4? 3 6?"),
         // The later work came before the last completion.
         ("SSSsFfS", "3 4"),
-        ("SSsSFf", "1 (4) 4? 3"),
+        // Other work lies between the lists, so they are not one submission.
+        ("SSsSFf", "1 4? 3"),
+        ("SsSF", "1 3?"),
+        // The last completion of the first two came after the number was used again.
+        ("SSsFSfFSFF", "1 2? 3 4? 4 5? 5"),
+        // In turn, with one completion for all lists each time.
+        ("SSssFSSfssFSSf", "2 4 6 7 (8) 8?"),
         // The earlier work never had one, so this one can be late.
-        ("SsfSF", "2 (3) 3?"),
-        ("SsfsfSF", "2 3 (4) 4?"),
+        ("SsfSF", "2 3?"),
+        ("SsfsfSF", "2 3 4?"),
         ("F", ""),
         ("FSF", "1"),
     ] {
@@ -451,8 +460,13 @@ fn a_time_from_the_first_list_does_not_matter_if_there_is_only_one_completion() 
     assert_eq!(reach("S S F0 s f4 F2", END), "1 3");
     // It does not if that one is about work that has the number again.
     assert_eq!(reach("S S F0 s S f4 F6", END), "2 3 4");
-    // The number was used again, and one completion is missing.
-    assert_eq!(reach("S s S F0 f2 s f6", END), "1 3? 2 4");
+    // The time names the first submission. With other work between, the others are not lists
+    // of the same one.
+    assert_eq!(reach("S s S F0 f2 s f6", END), "1 2 4");
+    assert_eq!(reach("S s S F0 f2", END), "1 2");
+    // The first two are, and the program used the number again.
+    assert_eq!(reach("S S s S F0", END), "1 2?");
+    assert_eq!(reach("S S s S F0 f2", END), "1 2? 3");
 }
 
 #[test]
@@ -573,6 +587,9 @@ fn a_list_that_is_submitted_again_uses_the_same_slots() {
     assert_eq!(used(script), ["1", "2"]);
     let script = "get-a use:1 submit:1 discard:1 submit:1";
     assert_eq!(used(script), ["1", ""]);
+    // A name after that is about the work before it.
+    let script = "get-a get-b use:1 submit:1 use:1 discard:1 in-a:1";
+    assert_eq!(used(script), ["1"]);
 }
 
 #[test]
@@ -689,4 +706,64 @@ fn a_recording_that_is_not_whole_has_no_shutdown() {
     assert!(finished(END));
     assert!(!finished(""));
     assert!(!finished(r#"{"type":"end","records":1,"dropped":3}"#));
+}
+
+#[test]
+fn a_long_recording_takes_no_longer_for_each_record() {
+    // Two or three submissions are in flight, with exact times. Every second one has the same
+    // number, and the program reads its fences newest first.
+    let numbers = |n: u64| {
+        let mut records = Vec::new();
+        let mut running = Vec::new();
+        for i in 0..n {
+            let t = i * 5_000_000;
+            let number = if i % 2 == 0 { 1 } else { i + 2 };
+            records.push(format!(
+                r#"{{"t":{t},"type":"submitted","queue":0,"submission":{number}}}"#
+            ));
+            running.push((t, number));
+            if i % 2 == 0 && i > 0 {
+                for (since, number) in running.drain(..2).rev() {
+                    let (t, ran) = (t + 1_000_000, t + 1_000_000 - since);
+                    records.push(format!(
+                        r#"{{"t":{t},"type":"fence-completed","queue":0,"submission":{number},"delay_ns":{ran}}}"#
+                    ));
+                }
+            }
+        }
+        records.join("\n")
+    };
+    // Each work without a list has a late name.
+    let names = |n: u64| {
+        let mut records = vec![
+            r#"{"type":"slot-allocated","resource":1,"heap":0,"offset":0,"bytes":65536}"#
+                .to_owned(),
+        ];
+        for i in 1..=n {
+            records.push(format!(
+                r#"{{"type":"first-use","id":1,"queue":0,"kind":"view"}}
+                {{"type":"submitted","queue":0,"submission":{i}}}
+                {{"type":"slot-used","resource":1,"queue":0,"heap":0,"offset":0}}
+                {{"type":"fence-completed","queue":0,"submission":{i},"delay_ns":1}}"#
+            ));
+        }
+        records.join("\n")
+    };
+    let shapes: [&dyn Fn(u64) -> String; 2] = [&numbers, &names];
+    for (shape, records) in shapes.into_iter().enumerate() {
+        // The best of several runs, as something else can slow down any of them.
+        let time = |n: u64| -> Nanos {
+            let text = format!("{HEAD}\n{}\n{END}\n", records(n));
+            let recording = Recording::read(text.as_bytes()).expect("a valid recording");
+            let runs = (0..5).map(|_| {
+                let clock = SystemClock::new();
+                play_back(&recording, &[]).expect("few queues");
+                clock.now()
+            });
+            runs.min().unwrap()
+        };
+        let (short, long) = (time(4_000), time(64_000));
+        // It would be 256 times with the square of the length.
+        assert!(long < 60 * short, "{shape}: {short} ns, {long} ns");
+    }
 }

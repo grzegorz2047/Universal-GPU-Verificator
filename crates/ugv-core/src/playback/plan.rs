@@ -120,8 +120,6 @@ struct Batch {
     /// The number of the first submission, and its position on the queue.
     number: Option<SubmissionId>,
     point: u64,
-    /// Without a list: for each resource that it uses, the last batch before that did.
-    before: BTreeMap<(ResourceId, u64), usize>,
 }
 
 struct Submission {
@@ -164,8 +162,8 @@ struct Notes {
     batches: Vec<Batch>,
     /// The current batch of every list. If it was submitted, it can be submitted again.
     lists: BTreeMap<List, usize>,
-    /// The last batch without a list that uses a resource, for each queue.
-    without_list: BTreeMap<(QueueId, ResourceId, u64), usize>,
+    /// The batches without a list that use a resource, for each queue.
+    without_list: BTreeMap<(QueueId, ResourceId, u64), Vec<usize>>,
     /// Uses for which it matters what else happens to their resource.
     open: BTreeMap<ResourceId, Vec<usize>>,
     /// Those whose resource has no slot, or had none at the submission, until memory is
@@ -450,7 +448,6 @@ impl Notes {
                 submitted: false,
                 number: None,
                 point: 0,
-                before: BTreeMap::new(),
             });
             self.batches.len() - 1
         });
@@ -493,10 +490,9 @@ impl Notes {
         self.batches[batch].uses.push(i);
         if list.1.is_none() {
             let entry = (list.0, resource, creation);
-            let before = self.without_list.insert(entry, batch);
-            if let Some(before) = before.filter(|before| *before != batch) {
-                let batch = &mut self.batches[batch].before;
-                batch.insert((resource, creation), before);
+            let work = self.without_list.entry(entry).or_default();
+            if work.last() != Some(&batch) {
+                work.push(batch);
             }
         }
         let uses = &self.uses;

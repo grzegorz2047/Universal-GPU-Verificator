@@ -121,10 +121,11 @@
 //!   queue, as the recording can have ended before their own completion. If its `delay_ns`
 //!   points to the first list, reuse of the memory of the others is an open case until then,
 //!   too.
-//! * If `delay_ns` makes no sense, as when more completions are told to a submission than it
-//!   has lists, or a submission is left out because the time was measured from the first of
-//!   several lists, all lists with this number since the last work with another number count as
-//!   submitted together.
+//! * A number that is used again while its work runs, if `delay_ns` was not measured or makes no
+//!   sense, as when more completions are told to a submission than it has lists. Then each
+//!   completion finishes only one more list for certain, and all others that were submitted
+//!   before it are perhaps finished. That is not so if there is one completion for each
+//!   submission, before the next one with this number.
 //! * A `ResourceEnded` that can mean another resource, see below. If the resource is pinned
 //!   after such a report and then loses its memory, that is an open case of rule 1.
 //!
@@ -253,11 +254,11 @@
 //!   before the fence.
 //! * Memory that is given away after the first of several completions with the same
 //!   `submission`, if the recording ends or is cut off before the second one. For rule 1, a
-//!   single completion counts as the end of everything that was submitted with this number
-//!   until then.
-//! * That a `fence-completed` is missing, if work with another number is finished later on the
-//!   queue. The only completion with a number is then taken for the end of all its lists, so
-//!   rule 3 can blame correct code for dead memory of the later ones.
+//!   single completion counts as the end of all lists that were submitted together with this
+//!   number until then.
+//! * That a `fence-completed` is missing, if later work is finished on the queue. The only
+//!   completion for several lists is then taken for the end of all of them, so rule 3 can
+//!   blame correct code for dead memory of the later ones.
 //! * Dead memory that stays until its own of as many completions as lists with the same
 //!   `submission`, although the first one meant all lists.
 //! * A `slot-used` that names the wrong slot, if the resource has that one, too. The same
