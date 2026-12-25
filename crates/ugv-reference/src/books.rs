@@ -1,0 +1,751 @@
+//! Which resource has which slot, and when a slot may go to another resource.
+
+use crate::heaps::{Heaps, Room};
+use crate::{Bug, Config};
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
+use ugv_core::{
+    Access, AccessKind, BackendError, Harness, MemoryReport, Nanos, Placement, PlacementId,
+};
+use ugv_trace::{HeapId, Memory, Outcome, PoolId, QueueId, ResourceDesc, ResourceId};
+
+/// Slots larger than a shared heap divided by this get a heap of their own.
+const SHARING: u64 = 16;
+/// How often a call is tried before the code does without it.
+const TRIES: u32 = 4;
+
+/// A fence value for each queue. A queue that is not mentioned has the value 0.
+/// Few resources are used on more than one or two queues, however many there are.
+#[derive(Clone, Default)]
+struct Values(Vec<(usize, u64)>);
+
+impl Values {
+    fn get(&self, queue: usize) -> u64 {
+        let found = self.0.iter().find(|(q, _)| *q == queue);
+        found.map_or(0, |(_, value)| *value)
+    }
+
+    fn raise(&mut self, queue: usize, value: u64) {
+        match self.0.iter_mut().find(|(q, _)| *q == queue) {
+            Some((_, old)) => *old = value.max(*old),
+            None => self.0.push((queue, value)),
+        }
+    }
+}
+
+/// One memory pool.
+#[derive(Default)]
+struct Pool {
+    heaps: Heaps,
+    /// Dead resources that the GPU is done with but that may still come back, the
+    /// one whose time is over first on top.
+    grace: BinaryHeap<Reverse<(Nanos, Entry)>>,
+}
+
+/// One queue and its fence.
+#[derive(Default)]
+pub struct Queue {
+    /// The last value that the queue was successfully told to signal. The next
+    /// signal carries this value plus one.
+    signaled: u64,
+    /// The queue has work that no signal follows yet, so one has to be made up.
+    owed: bool,
+    /// The last value the fence is known to have reached.
+    seen: u64,
+    /// The values of the other queues that this one already waits for.
+    waited: Values,
+    /// Uses recorded for the next submission.
+    recorded: Vec<(ResourceId, AccessKind)>,
+    /// Dead resources that wait for this fence, the lowest value on top.
+    waiting: BinaryHeap<Reverse<(u64, Entry)>>,
+}
+
+impl Queue {
+    /// The value of the next signal, which will cover all work submitted so far.
+    pub fn next_value(&self) -> u64 {
+        self.signaled + 1
+    }
+
+    /// Asks maintenance to signal.
+    pub fn owe_signal(&mut self) {
+        self.owed = true;
+    }
+}
+
+/// A place in one of the lists of dead resources. It is out of date, and skipped,
+/// once the resource has another ticket or is no longer dead.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Entry {
+    id: ResourceId,
+    ticket: u64,
+}
+
+/// A dead resource that is queued for release.
+#[derive(Clone, Copy)]
+struct Candidate {
+    ticket: u64,
+    /// When its time to come back is over.
+    due: Nanos,
+}
+
+struct Slot {
+    room: Room,
+    bytes: u64,
+    placement: PlacementId,
+    /// How many bytes at the start still hold what an earlier resource wrote.
+    old_bytes: u64,
+    /// The fence values after the last uses.
+    used: Values,
+    /// The queue that wrote last, and the value after that.
+    written: Option<(usize, u64)>,
+}
+
+struct Resource {
+    desc: ResourceDesc,
+    covered: bool,
+    released: bool,
+    pins: u32,
+    /// Not in use by the application any more.
+    dead: bool,
+    slot: Option<Slot>,
+    /// Uses in recorded work whose fence value is not known yet.
+    open: u32,
+    candidate: Option<Candidate>,
+    /// Its turn came while there were open uses. Goes on when they are closed.
+    parked: bool,
+}
+
+impl Resource {
+    fn is(&self, entry: Entry) -> bool {
+        self.dead && self.candidate.is_some_and(|c| c.ticket == entry.ticket)
+    }
+}
+
+/// Work on its way to a queue.
+pub struct Batch {
+    queue: usize,
+    uses: Vec<(ResourceId, AccessKind)>,
+    /// The same for the backend.
+    pub accesses: Vec<Access>,
+}
+
+/// Everything the allocator knows. Always behind the one lock.
+pub struct Books {
+    config: Config,
+    harness: Harness,
+    /// The least alignment, and so the least size, of a slot.
+    alignment: u64,
+    /// The size of a shared heap.
+    heap_bytes: u64,
+    resources: BTreeMap<ResourceId, Resource>,
+    pools: Vec<Pool>,
+    pub queues: Vec<Queue>,
+    next_ticket: u64,
+    /// Slots that could not be freed because a call failed.
+    retry: Vec<Entry>,
+    /// Heaps that are to be destroyed because a call failed.
+    unwanted: Vec<(HeapId, u64)>,
+    memory: MemoryReport,
+}
+
+fn try_often<T>(mut call: impl FnMut() -> Result<T, BackendError>) -> Result<T, BackendError> {
+    let mut result = call();
+    for _ in 1..TRIES {
+        if result.is_ok() {
+            break;
+        }
+        result = call();
+    }
+    result
+}
+
+impl Books {
+    pub fn new(config: Config, harness: Harness) -> Self {
+        let settings = &harness.settings;
+        let alignment = settings.alignment.max(settings.unit_bytes);
+        let heap_bytes = config.heap_bytes.unwrap_or(settings.heap_bytes);
+        let (pools, queues) = (settings.pools.len(), harness.queues);
+        Self {
+            config,
+            harness,
+            alignment,
+            heap_bytes: heap_bytes.next_multiple_of(alignment),
+            resources: BTreeMap::new(),
+            pools: (0..pools).map(|_| Pool::default()).collect(),
+            queues: (0..queues).map(|_| Queue::default()).collect(),
+            next_ticket: 0,
+            retry: Vec::new(),
+            unwanted: Vec::new(),
+            memory: MemoryReport::default(),
+        }
+    }
+
+    pub fn memory(&self) -> MemoryReport {
+        self.memory
+    }
+
+    fn has(&self, bug: Bug) -> bool {
+        self.config.bug == Some(bug)
+    }
+
+    /// The size and alignment of the slot for a resource, unless it is absurd.
+    fn slot_shape(&self, desc: &ResourceDesc) -> Option<(u64, u64)> {
+        let alignment = desc.alignment.max(self.alignment);
+        let alignment = alignment.checked_next_power_of_two()?;
+        let bytes = desc.bytes.max(1).checked_next_multiple_of(alignment)?;
+        Some((bytes, alignment))
+    }
+
+    fn report(&self, outcome: Outcome) {
+        self.harness.outcomes.report(outcome);
+    }
+
+    // ---- What the application does ----
+
+    /// A resource exists. It gets memory when it is used. A name that is still in
+    /// the books stays what it is. Memory that is mapped page by page, or that comes
+    /// from an unknown pool, is none of our business.
+    pub fn create(&mut self, id: ResourceId, desc: ResourceDesc) {
+        if desc.memory == Memory::PageMapped || desc.pool.0 as usize >= self.pools.len() {
+            return;
+        }
+        self.resources.entry(id).or_insert(Resource {
+            desc,
+            covered: false,
+            released: false,
+            pins: 0,
+            dead: false,
+            slot: None,
+            open: 0,
+            candidate: None,
+            parked: false,
+        });
+    }
+
+    pub fn cover(&mut self, id: ResourceId, covered: bool) {
+        self.change(id, |r| r.covered = covered);
+    }
+
+    pub fn release(&mut self, id: ResourceId) {
+        self.change(id, |r| r.released = true);
+    }
+
+    pub fn pin(&mut self, id: ResourceId) {
+        self.change(id, |r| r.pins = r.pins.saturating_add(1));
+    }
+
+    pub fn unpin(&mut self, id: ResourceId) {
+        self.change(id, |r| r.pins = r.pins.saturating_sub(1));
+    }
+
+    /// Changes a resource and finds out whether that ends or revives it.
+    fn change(&mut self, id: ResourceId, change: impl FnOnce(&mut Resource)) {
+        let keep_candidate = self.has(Bug::LostRevivedCandidate);
+        let Some(r) = self.resources.get_mut(&id) else {
+            return;
+        };
+        change(r);
+        let was_dead = r.dead;
+        r.dead = (r.covered || r.released) && r.pins == 0;
+        let dead = r.dead;
+        let Some(slot) = &r.slot else {
+            if dead && r.released {
+                self.resources.remove(&id);
+            }
+            return;
+        };
+        let bytes = slot.bytes;
+        match (was_dead, dead) {
+            (false, true) => {
+                let queued = r.candidate.is_some();
+                self.memory.dead_bytes += bytes;
+                self.report(Outcome::ResourceEnded { resource: id });
+                if !queued {
+                    self.add_candidate(id);
+                }
+            }
+            (true, false) => {
+                if !keep_candidate {
+                    r.candidate = None;
+                }
+                r.parked = false;
+                self.memory.dead_bytes -= bytes;
+                self.report(Outcome::ResourceRevived { resource: id });
+            }
+            _ => {}
+        }
+    }
+
+    /// The next submission on `queue` uses a resource. Without memory for it, the
+    /// use is skipped.
+    pub fn record(&mut self, id: ResourceId, queue: QueueId, kind: AccessKind) {
+        let queue = queue.0 as usize;
+        if queue >= self.queues.len() {
+            return;
+        }
+        self.change(id, |r| {
+            r.covered = false;
+            r.released = false;
+        });
+        let Some(r) = self.resources.get(&id) else {
+            return;
+        };
+        if r.slot.is_none() {
+            let desc = r.desc;
+            let slot = self.allocate(id, &desc);
+            if let Some(r) = self.resources.get_mut(&id) {
+                r.slot = slot;
+            }
+        }
+        if let Some(r) = self.resources.get_mut(&id)
+            && r.slot.is_some()
+        {
+            r.open += 1;
+            self.queues[queue].recorded.push((id, kind));
+        }
+    }
+
+    // ---- Memory ----
+
+    fn allocate(&mut self, id: ResourceId, desc: &ResourceDesc) -> Option<Slot> {
+        let (bytes, alignment) = self.slot_shape(desc)?;
+        let room = self.find_room(desc, bytes, alignment)?;
+        let pool = desc.pool;
+        let old_bytes = self.pool(pool).heaps.take(room, bytes);
+        let placed = self.harness.backend.place(&Placement {
+            heap: room.id,
+            offset: room.offset,
+            bytes: desc.bytes.max(1),
+            token: id.0,
+        });
+        self.memory.free_bytes -= bytes;
+        let Ok(placement) = placed else {
+            self.give_back(pool, room, bytes, false);
+            return None;
+        };
+        self.report(Outcome::SlotAllocated {
+            resource: id,
+            heap: room.id,
+            offset: room.offset,
+            bytes,
+        });
+        Some(Slot {
+            room,
+            bytes,
+            placement,
+            old_bytes,
+            used: Values::default(),
+            written: None,
+        })
+    }
+
+    fn pool(&mut self, pool: PoolId) -> &mut Pool {
+        &mut self.pools[pool.0 as usize]
+    }
+
+    fn find_room(&mut self, desc: &ResourceDesc, bytes: u64, alignment: u64) -> Option<Room> {
+        let pool = desc.pool;
+        let strategy = self.config.strategy;
+        let shared = desc.memory == Memory::Placed && bytes <= self.heap_bytes / SHARING;
+        if shared && let Some(room) = self.pool(pool).heaps.find(strategy, bytes, alignment) {
+            return Some(room);
+        }
+        let heap_bytes = if shared { self.heap_bytes } else { bytes };
+        match self.add_heap(pool, heap_bytes, !shared) {
+            Ok(room) => return Some(room),
+            Err(BackendError::OutOfMemory) => {}
+            Err(_) => return None,
+        }
+        // Memory is short, so nobody gets time to come back.
+        while let Some(Reverse((_, entry))) = self.pool(pool).grace.pop() {
+            if self.route(entry, Nanos::MAX) {
+                self.free(entry.id);
+            }
+            if shared && let Some(room) = self.pool(pool).heaps.find(strategy, bytes, alignment) {
+                return Some(room);
+            }
+        }
+        if let Some(spare) = self.pool(pool).heaps.drop_spare() {
+            self.destroy(spare);
+        }
+        self.add_heap(pool, heap_bytes, !shared).ok()
+    }
+
+    fn add_heap(
+        &mut self,
+        pool: PoolId,
+        bytes: u64,
+        dedicated: bool,
+    ) -> Result<Room, BackendError> {
+        let heap = self.harness.backend.create_heap(pool, bytes)?;
+        self.memory.heap_bytes += bytes;
+        self.memory.free_bytes += bytes;
+        self.report(Outcome::HeapCreated { heap, pool, bytes });
+        Ok(self.pool(pool).heaps.add(heap, bytes, dedicated))
+    }
+
+    fn give_back(&mut self, pool: PoolId, room: Room, bytes: u64, used: bool) {
+        self.memory.free_bytes += bytes;
+        if let Some(heap) = self.pool(pool).heaps.give_back(room, bytes, used) {
+            self.destroy(heap);
+        }
+    }
+
+    fn destroy(&mut self, (heap, bytes): (HeapId, u64)) {
+        if self.harness.backend.destroy_heap(heap).is_err() {
+            self.unwanted.push((heap, bytes));
+            return;
+        }
+        self.memory.heap_bytes -= bytes;
+        self.memory.free_bytes -= bytes;
+        self.report(Outcome::HeapDestroyed { heap, bytes });
+    }
+
+    /// Frees the slot of a resource. The GPU must be done with it.
+    fn free(&mut self, id: ResourceId) {
+        let Some(r) = self.resources.get_mut(&id) else {
+            return;
+        };
+        let Some(slot) = &r.slot else {
+            return;
+        };
+        if self.harness.backend.unplace(slot.placement).is_err() {
+            if let Some(Candidate { ticket, .. }) = r.candidate {
+                self.retry.push(Entry { id, ticket });
+            }
+            return;
+        }
+        let (pool, room, bytes) = (r.desc.pool, slot.room, slot.bytes);
+        r.slot = None;
+        r.candidate = None;
+        if r.dead {
+            self.memory.dead_bytes -= bytes;
+        }
+        if r.released {
+            self.resources.remove(&id);
+        }
+        self.report(Outcome::SlotFreed {
+            resource: id,
+            heap: room.id,
+            offset: room.offset,
+            bytes,
+        });
+        self.give_back(pool, room, bytes, true);
+    }
+
+    // ---- Delayed release ----
+
+    /// Queues a dead resource for release after the grace period.
+    fn add_candidate(&mut self, id: ResourceId) {
+        let ticket = self.next_ticket;
+        self.next_ticket += 1;
+        let due = self
+            .harness
+            .clock
+            .now()
+            .saturating_add(self.config.grace_ns);
+        if let Some(r) = self.resources.get_mut(&id) {
+            r.candidate = Some(Candidate { ticket, due });
+        }
+        self.free_due(Entry { id, ticket });
+    }
+
+    /// Finds out what a candidate has to wait for next and puts it there. Returns
+    /// true if there is nothing left at the time `now`, so that the slot can be freed.
+    ///
+    /// The fences come first and the grace period second. So a resource is looked at
+    /// only when it dies, when a fence passes and when it is freed.
+    fn route(&mut self, entry: Entry, now: Nanos) -> bool {
+        let Some(r) = self.resources.get_mut(&entry.id).filter(|r| r.is(entry)) else {
+            return false;
+        };
+        let (Some(slot), Some(candidate)) = (&r.slot, r.candidate) else {
+            return false;
+        };
+        if r.open > 0 {
+            r.parked = true;
+            return false;
+        }
+        for &(queue, value) in &slot.used.0 {
+            let queue = &mut self.queues[queue];
+            if value > queue.seen {
+                queue.waiting.push(Reverse((value, entry)));
+                return false;
+            }
+        }
+        if candidate.due > now {
+            self.pools[r.desc.pool.0 as usize]
+                .grace
+                .push(Reverse((candidate.due, entry)));
+            return false;
+        }
+        true
+    }
+
+    /// Takes all candidates out of the lists whose slots can be freed now. Looks at
+    /// those whose turn has come and, for each list, at one more.
+    pub fn take_due(&mut self, examined: &mut u64) -> Vec<Entry> {
+        let now = self.harness.clock.now();
+        let mut due = std::mem::take(&mut self.retry);
+        *examined += due.len() as u64;
+        if self.has(Bug::RebuildAndSortEveryStep) {
+            due = self.rebuild(examined);
+        }
+        for i in 0..self.queues.len() {
+            while let Some(&Reverse((value, entry))) = self.queues[i].waiting.peek() {
+                *examined += 1;
+                if value > self.queues[i].seen {
+                    break;
+                }
+                self.queues[i].waiting.pop();
+                if self.route(entry, now) {
+                    due.push(entry);
+                }
+            }
+        }
+        for i in 0..self.pools.len() {
+            while let Some(&Reverse((at, entry))) = self.pools[i].grace.peek() {
+                *examined += 1;
+                if at > now {
+                    break;
+                }
+                self.pools[i].grace.pop();
+                if self.route(entry, now) {
+                    due.push(entry);
+                }
+            }
+        }
+        due
+    }
+
+    /// Frees the slot of a candidate if there is nothing left to wait for.
+    /// [`take_due`](Self::take_due) said so, but the resource may have come back in
+    /// the meantime.
+    pub fn free_due(&mut self, entry: Entry) {
+        let now = self.harness.clock.now();
+        if self.route(entry, now) {
+            self.free(entry.id);
+        }
+    }
+
+    /// Fills all lists anew, in the order in which the resources died. Returns those
+    /// whose slots can be freed now.
+    fn rebuild(&mut self, examined: &mut u64) -> Vec<Entry> {
+        for pool in &mut self.pools {
+            pool.grace.clear();
+        }
+        for queue in &mut self.queues {
+            queue.waiting.clear();
+        }
+        let mut all = Vec::new();
+        for (&id, r) in &self.resources {
+            *examined += 1;
+            if let Some(Candidate { ticket, due }) = r.candidate {
+                all.push((due, Entry { id, ticket }));
+            }
+        }
+        all.sort_unstable();
+        let now = self.harness.clock.now();
+        let all = all.into_iter().map(|(_, entry)| entry);
+        all.filter(|entry| self.route(*entry, now)).collect()
+    }
+
+    /// Tries again to destroy heaps.
+    pub fn destroy_unwanted(&mut self, examined: &mut u64) {
+        for heap in std::mem::take(&mut self.unwanted) {
+            *examined += 1;
+            self.destroy(heap);
+        }
+    }
+
+    // ---- Queues and fences ----
+
+    /// Tells a queue to signal the next value.
+    pub fn signal(&mut self, queue: usize) -> Result<(), BackendError> {
+        let q = &mut self.queues[queue];
+        let value = q.next_value();
+        let id = QueueId(queue as u32);
+        self.harness.backend.signal(id, value)?;
+        q.signaled = value;
+        q.owed = false;
+        Ok(())
+    }
+
+    /// Makes up for missing signals and learns how far the queues are.
+    pub fn poll(&mut self, examined: &mut u64) {
+        for i in 0..self.queues.len() {
+            *examined += 1;
+            if self.queues[i].owed {
+                // If it fails again, the next step tries again.
+                let _ = self.signal(i);
+            }
+            let q = &mut self.queues[i];
+            if q.signaled > q.seen
+                && let Ok(value) = self.harness.backend.completed(QueueId(i as u32))
+            {
+                q.seen = q.seen.max(value);
+            }
+        }
+    }
+
+    /// Lets later work on `queue` see what `on` did up to `value`.
+    fn wait_for(&mut self, queue: usize, on: usize, value: u64) -> Result<(), BackendError> {
+        if value <= self.queues[on].seen || value <= self.queues[queue].waited.get(on) {
+            return Ok(());
+        }
+        if value > self.queues[on].signaled {
+            try_often(|| self.signal(on))?;
+        }
+        let gpu = &self.harness.backend;
+        let [id, on_id] = [queue, on].map(|q| QueueId(q as u32));
+        if try_often(|| gpu.queue_wait(id, on_id, value)).is_ok() {
+            self.queues[queue].waited.raise(on, value);
+        } else {
+            try_often(|| gpu.wait(on_id, value))?;
+            self.queues[on].seen = self.queues[on].seen.max(value);
+        }
+        Ok(())
+    }
+
+    /// Turns the uses recorded for `queue` into a batch: zeroes slots with old
+    /// contents and waits for other queues. Uses that cannot be made safe are left
+    /// out. Until the batch is closed, all its slots stay.
+    pub fn prepare(&mut self, queue: usize) -> Batch {
+        let recorded = std::mem::take(&mut self.queues[queue].recorded);
+        let mut batch = Batch {
+            queue,
+            uses: Vec::new(),
+            accesses: Vec::new(),
+        };
+        let mut uploaded = BTreeSet::new();
+        for (id, kind) in recorded {
+            if kind == AccessKind::WriteAll {
+                uploaded.insert(id);
+            }
+            let zeroed = uploaded.contains(&id) || self.zero(id, queue).is_ok();
+            if zeroed && self.wait_for_others(id, kind, queue).is_ok() {
+                batch.uses.push((id, kind));
+                let slot = self.resources[&id].slot.as_ref();
+                batch.accesses.extend(slot.map(|s| Access {
+                    placement: s.placement,
+                    kind,
+                }));
+            } else {
+                uploaded.remove(&id);
+                self.close_use(id, kind, queue, None);
+            }
+        }
+        batch
+    }
+
+    /// Overwrites old contents in the slot of a resource.
+    fn zero(&mut self, id: ResourceId, queue: usize) -> Result<(), BackendError> {
+        if self.has(Bug::ReuseWithoutZeroing) {
+            return Ok(());
+        }
+        let Some(slot) = self.resources.get_mut(&id).and_then(|r| r.slot.as_mut()) else {
+            return Ok(());
+        };
+        if slot.old_bytes == 0 {
+            return Ok(());
+        }
+        let (heap, offset, bytes) = (slot.room.id, slot.room.offset, slot.old_bytes);
+        let gpu = &self.harness.backend;
+        let queue_id = QueueId(queue as u32);
+        try_often(|| gpu.copy_zeros(queue_id, heap, offset, bytes))?;
+        // From now on the queue uses the slot, whatever becomes of the batch.
+        let q = &mut self.queues[queue];
+        q.owe_signal();
+        slot.old_bytes = 0;
+        slot.used.raise(queue, q.next_value());
+        slot.written = Some((queue, q.next_value()));
+        self.report(Outcome::ZeroingIssued {
+            queue: queue_id,
+            heap,
+            offset,
+            bytes,
+        });
+        Ok(())
+    }
+
+    /// Reads wait for the last write, writes for every use.
+    fn wait_for_others(
+        &mut self,
+        id: ResourceId,
+        kind: AccessKind,
+        queue: usize,
+    ) -> Result<(), BackendError> {
+        let Some(slot) = self.resources.get(&id).and_then(|r| r.slot.as_ref()) else {
+            return Ok(());
+        };
+        let before: Vec<(usize, u64)> = match kind {
+            AccessKind::Touch | AccessKind::Read => slot.written.into_iter().collect(),
+            AccessKind::WritePart | AccessKind::WriteAll => slot.used.0.clone(),
+        };
+        let mut others = before.into_iter().filter(|(on, _)| *on != queue);
+        others.try_for_each(|(on, value)| self.wait_for(queue, on, value))
+    }
+
+    /// Notes the fence value that a batch is finished with, or that it never ran.
+    pub fn close(&mut self, batch: &Batch, value: Option<u64>) {
+        for &(id, kind) in &batch.uses {
+            self.close_use(id, kind, batch.queue, value);
+        }
+    }
+
+    fn close_use(&mut self, id: ResourceId, kind: AccessKind, queue: usize, value: Option<u64>) {
+        let Some(r) = self.resources.get_mut(&id) else {
+            return;
+        };
+        r.open -= 1;
+        if let (Some(value), Some(slot)) = (value, &mut r.slot) {
+            slot.used.raise(queue, value);
+            if matches!(kind, AccessKind::WritePart | AccessKind::WriteAll) {
+                slot.written = Some((queue, value));
+            }
+            if kind == AccessKind::WriteAll {
+                slot.old_bytes = 0;
+            }
+        }
+        if r.open == 0
+            && std::mem::take(&mut r.parked)
+            && let Some(Candidate { ticket, .. }) = r.candidate
+        {
+            self.free_due(Entry { id, ticket });
+        }
+    }
+
+    // ---- Shutdown ----
+
+    /// Waits for the GPU and gives back what it can. True if nothing is left.
+    pub fn give_everything_back(&mut self) -> bool {
+        for i in 0..self.queues.len() {
+            for (id, kind) in std::mem::take(&mut self.queues[i].recorded) {
+                self.close_use(id, kind, i, None);
+            }
+            if self.queues[i].owed && self.signal(i).is_err() {
+                continue;
+            }
+            let q = &mut self.queues[i];
+            let id = QueueId(i as u32);
+            if q.signaled > q.seen && self.harness.backend.wait(id, q.signaled).is_ok() {
+                q.seen = q.signaled;
+            }
+        }
+        let ids: Vec<ResourceId> = self.resources.keys().copied().collect();
+        for id in ids {
+            let slot = self.resources.get(&id).and_then(|r| r.slot.as_ref());
+            let finished = |&(queue, value): &(usize, u64)| value <= self.queues[queue].seen;
+            if slot.is_some_and(|s| s.used.0.iter().all(finished)) {
+                self.free(id);
+            }
+        }
+        for i in 0..self.pools.len() {
+            if let Some(spare) = self.pools[i].heaps.drop_spare() {
+                self.destroy(spare);
+            }
+        }
+        self.destroy_unwanted(&mut 0);
+        self.memory.heap_bytes == 0
+    }
+}

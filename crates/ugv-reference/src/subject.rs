@@ -1,0 +1,140 @@
+//! The reference implementation as the harness sees it.
+
+use crate::books::Books;
+use crate::{Bug, Config};
+use std::sync::{Mutex, MutexGuard, PoisonError};
+use ugv_core::{AccessKind, Harness, MemoryReport, Subject, Work};
+use ugv_trace::{Input, Outcome, QueueId, UseKind};
+
+/// How often shutdown tries to get everything back.
+const SHUTDOWN_TRIES: u32 = 100;
+
+pub struct Reference {
+    bug: Option<Bug>,
+    harness: Harness,
+    books: Mutex<Books>,
+}
+
+impl Reference {
+    pub fn new(config: Config, harness: Harness) -> Self {
+        Self {
+            bug: config.bug,
+            harness: harness.clone(),
+            books: Mutex::new(Books::new(config, harness)),
+        }
+    }
+
+    fn books(&self) -> MutexGuard<'_, Books> {
+        self.books.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Submits everything recorded for `queue`.
+    ///
+    /// The lock is not held while the queue gets the work. Until the batch is
+    /// closed, its slots are safe from maintenance on another thread. The fence
+    /// value is chosen after the submit and together with the signal, so whoever
+    /// signals that value or a later one covers this work, too.
+    fn submit(&self, queue: QueueId) {
+        let index = queue.0 as usize;
+        let mut books = self.books();
+        if index >= books.queues.len() {
+            return;
+        }
+        let batch = books.prepare(index);
+        let too_early = self.bug == Some(Bug::FencePublishedBeforeSignal);
+        if too_early {
+            let value = books.queues[index].next_value();
+            books.queues[index].owe_signal();
+            books.close(&batch, Some(value));
+        }
+        drop(books);
+        self.harness.points.hit("batch prepared, not submitted");
+
+        let accesses = &batch.accesses;
+        let work = Work { accesses, token: 0 };
+        if self.harness.backend.submit(queue, &work).is_err() {
+            if !too_early {
+                self.books().close(&batch, None);
+            }
+            return;
+        }
+        self.harness.points.hit("submitted, not signalled");
+
+        let mut books = self.books();
+        let value = books.queues[index].next_value();
+        if books.signal(index).is_err() {
+            if self.bug == Some(Bug::EarlyReturnAfterSignalFailure) {
+                books.close(&batch, None);
+                return;
+            }
+            // The work runs all the same. The next signal carries this value.
+            books.queues[index].owe_signal();
+        }
+        drop(books);
+        self.harness.points.hit("signalled, value not noted");
+
+        if !too_early {
+            self.books().close(&batch, Some(value));
+        }
+    }
+}
+
+impl Subject for Reference {
+    fn input(&self, input: &Input) {
+        match *input {
+            Input::ResourceCreated { id, desc } => self.books().create(id, desc),
+            Input::Covered { id, .. } => self.books().cover(id, true),
+            Input::Uncovered { id, .. } => self.books().cover(id, false),
+            Input::Pinned { id } => self.books().pin(id),
+            Input::Unpinned { id } => self.books().unpin(id),
+            Input::Released { id } => self.books().release(id),
+            Input::WholeUpload { id, queue } => {
+                self.books().record(id, queue, AccessKind::WriteAll);
+            }
+            Input::FirstUse { id, queue, kind } => {
+                let kind = match kind {
+                    UseKind::Upload => AccessKind::WritePart,
+                    UseKind::View | UseKind::Copy => AccessKind::Read,
+                    UseKind::Barrier => AccessKind::Touch,
+                };
+                self.books().record(id, queue, kind);
+            }
+            Input::Submitted { queue, .. } => self.submit(queue),
+            // Addresses do not matter here, and the backend tells the rest.
+            Input::RangeAssigned { .. }
+            | Input::FenceCompleted { .. }
+            | Input::OutOfMemory { .. } => {}
+        }
+    }
+
+    /// Finds out which slots can be freed, then frees them one by one, so that the
+    /// application never waits for a long step.
+    fn maintain(&self) {
+        let mut examined = 0;
+        let mut books = self.books();
+        books.poll(&mut examined);
+        let due = books.take_due(&mut examined);
+        drop(books);
+        self.harness.points.hit("release decided, not done");
+
+        for entry in due {
+            examined += 1;
+            self.books().free_due(entry);
+        }
+        self.books().destroy_unwanted(&mut examined);
+        self.harness.outcomes.report(Outcome::StepDone { examined });
+    }
+
+    fn memory(&self) -> MemoryReport {
+        self.books().memory()
+    }
+
+    fn finish(&self) {
+        let mut books = self.books();
+        for _ in 0..SHUTDOWN_TRIES {
+            if books.give_everything_back() {
+                break;
+            }
+        }
+    }
+}

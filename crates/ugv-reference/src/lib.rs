@@ -1,4 +1,21 @@
-//! The reference implementation.
+//! The reference implementation: a small allocator with delayed release.
+//!
+//! It is what `ugv` is calibrated with, and an example of code that uses the
+//! traits of `ugv-core`. It is correct unless a [`Bug`] is switched on.
+//!
+//! * `heaps` packs slots into heaps. It knows nothing of the GPU.
+//! * `books` knows every resource: whether it is in use, which slot it has and
+//!   which fence values must pass before the slot can be given to another one.
+//! * `subject` connects the books to the harness: it submits work, runs the
+//!   maintenance step and shuts down.
+//!
+//! There is one lock, around the books. It is released wherever another thread
+//! can get in between two steps that belong together, and
+//! [`SyncPoints::hit`](ugv_core::SyncPoints::hit) marks those places.
+
+mod books;
+mod heaps;
+mod subject;
 
 use ugv_core::{Harness, Nanos, Subject};
 
@@ -67,8 +84,8 @@ impl Bug {
 pub struct Config {
     /// Where new resources go.
     pub strategy: Strategy,
-    /// Size of a shared heap.
-    pub heap_bytes: u64,
+    /// Size of a shared heap, if not the one in the settings of the recording.
+    pub heap_bytes: Option<u64>,
     /// How long a dead resource keeps its slot, in case it comes back.
     pub grace_ns: Nanos,
     /// The mistake to make.
@@ -79,7 +96,7 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             strategy: Strategy::FirstFit,
-            heap_bytes: 16 << 20,
+            heap_bytes: None,
             grace_ns: 500_000_000,
             bug: None,
         }
@@ -87,6 +104,6 @@ impl Default for Config {
 }
 
 /// Builds the reference implementation on top of a harness.
-pub fn build(_config: Config, _harness: Harness) -> Box<dyn Subject> {
-    todo!()
+pub fn build(config: Config, harness: Harness) -> Box<dyn Subject> {
+    Box::new(subject::Reference::new(config, harness))
 }
