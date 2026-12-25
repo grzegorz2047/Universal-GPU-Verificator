@@ -1,12 +1,13 @@
 //! Resources that something outside of the code under test refers to: the part of
 //! rule 1 that is about them.
 
+use super::doubts::{not_certain, reason};
 use super::{About, Owner, Placed, Slot, State, ms};
 use crate::verdict::Findings;
 use crate::{Rule, Violation, trail};
 use std::collections::{BTreeMap, BTreeSet};
-use ugv_core::{Event, Nanos};
-use ugv_trace::{Content, HeapId, Input, ResourceId};
+use ugv_core::{Event, Nanos, Unclear};
+use ugv_trace::{Content, HeapId, Input, ListId, QueueId, ResourceId};
 
 /// The pins of one resource.
 struct Pin {
@@ -34,6 +35,8 @@ pub(super) struct Loss {
     end: u64,
     pins: u64,
     pinned_since: Nanos,
+    /// Why it is not certain that any work had used the slot.
+    unclear: Option<Unclear>,
     /// When it was freed.
     index: u64,
     seq: u64,
@@ -48,8 +51,11 @@ pub(super) struct Pins {
     /// of the call.
     announced: Vec<(u32, ResourceId)>,
     /// Losses in a recording that could still be part of a move or of the shutdown,
-    /// with the index of the event.
-    unsure: BTreeMap<ResourceId, (u64, Violation)>,
+    /// with the index of the event, and with what else is not certain.
+    unsure: BTreeMap<ResourceId, (u64, Violation, Option<Unclear>)>,
+    /// Uses, by their command lists, that came after a pin which did not count. Once the
+    /// list is submitted, the code has heard of the use, and of the pin.
+    used_since: BTreeMap<ResourceId, (QueueId, Option<ListId>)>,
     /// The last thing that the application did, as the index of the event.
     last_input: u64,
 }
@@ -67,17 +73,21 @@ impl Pins {
 }
 
 impl Slot {
-    /// Whether work used this slot, which is at `start..end`, by way of `p`.
-    fn used_through(&self, start: u64, end: u64, p: &Placed) -> bool {
+    /// Whether work used this slot, which is at `start..end`, by way of `p`. If only
+    /// perhaps, then with the reason.
+    fn used_through(&self, start: u64, end: u64, p: &Placed) -> Option<Option<Unclear>> {
         if start <= p.start && p.end <= end {
             let mine = match p.slot {
                 Some(number) => number == self.number,
                 None => p.resource == Some(self.resource),
             };
-            mine && !p.uses.is_empty()
+            let doubt = p.doubt.as_ref().map(|doubt| Some(doubt.why));
+            let used = if p.uses.is_empty() { doubt } else { Some(None) };
+            used.filter(|_| mine)
         } else {
             // One of many slots in a buffer. Nobody knows which of them work uses.
-            p.start <= start && end <= p.end && p.last_use > self.since
+            let used = p.start <= start && end <= p.end && p.last_use > self.since;
+            used.then_some(None)
         }
     }
 }
@@ -100,16 +110,19 @@ impl State {
         };
         self.pins.last_input = self.index;
         // The code had time to move the resource before the application came back to it.
-        if let Some((_, violation)) = id.and_then(|id| self.pins.unsure.remove(&id)) {
-            self.blame(violation);
+        if let Some((_, violation, unclear)) = id.and_then(|id| self.pins.unsure.remove(&id)) {
+            match unclear {
+                None => self.blame(violation),
+                Some(why) => self.unsettled_loss(violation, &reason(why, &[])),
+            }
         }
         match *input {
             Input::Pinned { id } => {
-                self.each_slot(id, &trail::shorten(event), |_, _, _, _| {});
+                self.note_at_slots(id, &trail::shorten(event));
                 self.pinned(id);
             }
             Input::Unpinned { id } => {
-                self.each_slot(id, &trail::shorten(event), |_, _, _, _| {});
+                self.note_at_slots(id, &trail::shorten(event));
                 match self.pins.pinned.get_mut(&id) {
                     Some(pin) if pin.count > 1 => pin.count -= 1,
                     Some(_) => self.no_longer_pinned(id),
@@ -119,18 +132,30 @@ impl State {
             Input::ResourceCreated { id, .. } => self.created(id),
             Input::Covered { id, .. } => {
                 self.pins.gone.entry(id).or_insert(Gone::Covered);
+                self.pins.used_since.remove(&id);
             }
             Input::Uncovered { id, .. } => {
                 if self.pins.gone.get(&id) == Some(&Gone::Covered) {
                     self.application_wants(id);
                 }
             }
-            Input::FirstUse { id, .. } | Input::WholeUpload { id, .. } => {
+            Input::FirstUse {
+                id, queue, list, ..
+            }
+            | Input::WholeUpload { id, queue, list } => {
                 self.application_wants(id);
+                let pin = self.pins.pinned.get(&id);
+                if self.config.recorded && pin.is_some_and(|pin| !pin.binding) {
+                    let uses = &mut self.pins.used_since;
+                    uses.entry(id).or_insert((queue, list));
+                }
             }
             Input::Released { id } => {
                 self.pins.gone.insert(id, Gone::Released);
+                self.pins.used_since.remove(&id);
             }
+            Input::Submitted { queue, list, .. } => self.list_ended((queue, list), true),
+            Input::Discarded { queue, list } => self.list_ended((queue, list), false),
             _ => {}
         }
     }
@@ -141,6 +166,28 @@ impl State {
         // The code hears of this after the pin. In a recording, that is not certain.
         if was.is_some() && !self.config.recorded && self.pins.hold(id) {
             self.announce(id);
+        }
+    }
+
+    /// The pins of resources that a list uses count once it is submitted, unless the code
+    /// has reported the resource dead and not revived it.
+    fn list_ended(&mut self, list: (QueueId, Option<ListId>), submitted: bool) {
+        if self.pins.used_since.is_empty() {
+            return;
+        }
+        let mut heard = Vec::new();
+        self.pins.used_since.retain(|id, used| {
+            let ends = *used == list;
+            if ends {
+                heard.push(*id);
+            }
+            !ends
+        });
+        for id in heard.into_iter().filter(|_| submitted) {
+            let newest = self.slots(self.owner(id)).next();
+            if newest.is_some_and(|(_, slot)| slot.dead.is_none()) {
+                self.bind(id);
+            }
         }
     }
 
@@ -200,9 +247,10 @@ impl State {
 
     fn no_longer_pinned(&mut self, id: ResourceId) {
         self.pins.announced.retain(|(_, other)| *other != id);
+        self.pins.used_since.remove(&id);
         let pin = self.pins.pinned.remove(&id);
         if pin.is_some_and(|pin| pin.binding)
-            && self.any_slot(id, |state, at, slot| state.in_use(at, slot))
+            && self.any_slot(id, |state, at, slot| state.in_use(at, slot) == Some(None))
         {
             self.check(Rule::ReuseAfterFence);
         }
@@ -249,21 +297,28 @@ impl State {
         slots.any(|(place, slot)| wanted(self, place, slot))
     }
 
-    /// Whether the slot holds something that work used.
-    fn in_use(&self, (heap, start, end): (HeapId, u64, u64), slot: &Slot) -> bool {
-        self.heaps.get(&heap).is_some_and(|h| {
-            let mut placed = h.placed.overlapping(start, end);
-            placed.any(|(_, _, id)| {
-                let p = self.placements.get(id);
-                p.is_some_and(|p| slot.used_through(start, end, p))
-            })
-        })
+    /// Whether the slot holds something that work used, or perhaps used.
+    fn in_use(
+        &self,
+        (heap, start, end): (HeapId, u64, u64),
+        slot: &Slot,
+    ) -> Option<Option<Unclear>> {
+        let placed = self.heaps.get(&heap)?.placed.overlapping(start, end);
+        let used = placed.filter_map(|(_, _, id)| {
+            let p = self.placements.get(id)?;
+            slot.used_through(start, end, p)
+        });
+        // What is certain comes first.
+        used.min()
     }
 
     /// A slot was reported free and is not in the books any more.
     pub(super) fn slot_freed_while_pinned(&mut self, at: (HeapId, u64, u64), slot: &Slot) {
-        if self.pins.hold(slot.resource) && self.is_current(slot) && self.in_use(at, slot) {
-            self.lose(at, slot.resource, slot.number);
+        if self.pins.hold(slot.resource)
+            && self.is_current(slot)
+            && let Some(unclear) = self.in_use(at, slot)
+        {
+            self.lose(at, slot.resource, slot.number, unclear);
         }
     }
 
@@ -276,25 +331,31 @@ impl State {
             return;
         };
         let slots = h.slots.overlapping(p.start, p.end);
-        let pinned = slots.filter(|(start, end, slot)| {
-            self.pins.hold(slot.resource)
-                && self.is_current(slot)
-                && slot.used_through(*start, *end, p)
+        let pinned =
+            slots.filter(|(.., slot)| self.pins.hold(slot.resource) && self.is_current(slot));
+        let pinned = pinned.filter_map(|(start, end, slot)| {
+            let unclear = slot.used_through(start, end, p)?;
+            Some((start, end, slot.resource, slot.number, unclear))
         });
-        let pinned: Vec<_> = pinned
-            .map(|(start, end, slot)| (start, end, slot.resource, slot.number))
-            .collect();
-        for (start, end, resource, number) in pinned {
-            self.lose((p.heap, start, end), resource, number);
+        for (start, end, resource, number, unclear) in pinned.collect::<Vec<_>>() {
+            self.lose((p.heap, start, end), resource, number, unclear);
         }
     }
 
-    fn lose(&mut self, (heap, start, end): (HeapId, u64, u64), resource: ResourceId, slot: u64) {
+    fn lose(
+        &mut self,
+        (heap, start, end): (HeapId, u64, u64),
+        resource: ResourceId,
+        slot: u64,
+        unclear: Option<Unclear>,
+    ) {
         let Some(pin) = self.pins.pinned.get(&resource).filter(|pin| pin.binding) else {
             return;
         };
         if self.finishing {
-            self.check(Rule::ReuseAfterFence);
+            if unclear.is_none() {
+                self.check(Rule::ReuseAfterFence);
+            }
             return;
         }
         self.changed.losses.push(Loss {
@@ -305,6 +366,7 @@ impl State {
             end,
             pins: pin.count,
             pinned_since: pin.since,
+            unclear,
             index: self.index,
             seq: self.seq,
             at: self.at,
@@ -320,7 +382,7 @@ impl State {
             }
             let violation = self.describe(&loss);
             if self.config.recorded {
-                let unsure = (loss.index, violation);
+                let unsure = (loss.index, violation, loss.unclear);
                 self.pins.unsure.insert(loss.resource, unsure);
             } else {
                 self.blame(violation);
@@ -374,19 +436,31 @@ impl State {
     }
 
     /// The findings if nothing comes after this: resources that lost their memory
-    /// before the application's last input did not get any other.
+    /// before the application's last input did not get any other. In a recording that is
+    /// cut off, that is not certain.
     pub(super) fn with_open_losses(&self) -> Findings {
         let mut findings = self.findings.clone();
         let mut open: Vec<_> = self.pins.unsure.values().collect();
-        open.sort_by_key(|(index, _)| *index);
-        for (index, violation) in open {
+        open.sort_by_key(|(index, ..)| *index);
+        for (index, violation, unclear) in open {
             let rule = violation.rule;
-            if *index < self.pins.last_input
-                && self.missing(rule).is_none()
-                && findings.count(rule, self.config.list_at_most)
-            {
-                findings.list(violation.clone());
+            if *index >= self.pins.last_input || self.missing(rule).is_some() {
+                continue;
             }
+            let most = self.config.list_at_most;
+            let why = if self.config.unfinished {
+                "perhaps it was being moved, and the records about the rest are missing; a \
+                 recording up to its end would settle it"
+                    .to_owned()
+            } else if let Some(why) = unclear {
+                reason(*why, &[])
+            } else {
+                if findings.count(rule, most) {
+                    findings.list(violation.clone());
+                }
+                continue;
+            };
+            findings.open_case(rule, most, || not_certain(violation.clone(), &why));
         }
         findings
     }

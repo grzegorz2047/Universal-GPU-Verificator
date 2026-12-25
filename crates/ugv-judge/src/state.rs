@@ -13,9 +13,13 @@ use ugv_core::{
 };
 use ugv_trace::{Content, HeapId, Outcome, QueueId, ResourceId, Snapshot};
 
+mod deaths;
+mod doubts;
 mod pins;
 mod uses;
 
+use deaths::Death;
+use doubts::{Doubt, Doubts, Needs, UsedSlot, add_doubt};
 use pins::Pins;
 use uses::Uses;
 
@@ -39,6 +43,8 @@ struct Placed {
     uses: Points,
     /// Work reads or writes it. State changes alone do not count.
     contents: bool,
+    /// In a recording: other work that perhaps uses it.
+    doubt: Option<Doubt>,
     /// The last event that uses it, by index.
     last_use: u64,
     /// Something else used its memory before.
@@ -54,8 +60,8 @@ struct Placed {
     recorded_for: BTreeSet<Owner>,
     /// The last reads on every queue since the last write.
     reads: Points,
-    /// The last reads that a write ran into, to report each once.
-    overwritten: Points,
+    /// The last reads and the last writes that a write ran into, to report each once.
+    overwritten: [Points; 2],
 }
 
 /// Memory of a resource, as the code reported it.
@@ -71,6 +77,11 @@ struct Slot {
     dead: Option<Death>,
     /// Work that uses it, other than that of resources still placed in it.
     uses: Points,
+    /// In a recording: the same, but not certain.
+    doubt: Option<Doubt>,
+    /// In a recording: work that is not submitted, first what is certain and then what
+    /// is not.
+    needed: [Needs; 2],
 }
 
 impl Slot {
@@ -80,13 +91,6 @@ impl Slot {
             creation: self.creation,
         }
     }
-}
-
-struct Death {
-    /// Counts up. A deadline names the death it belongs to.
-    number: u64,
-    since: Nanos,
-    blamed: bool,
 }
 
 /// What happened at one place of a heap.
@@ -110,6 +114,8 @@ struct Heap {
     used: RangeMap<()>,
     /// Resources that are gone while work still used them, if that is allowed.
     flying: RangeMap<Points>,
+    /// The same if it is not certain that the work used them.
+    doubts: RangeMap<Doubt>,
     /// The last zeroing copy of each range, while any may still run.
     zeros: RangeMap<Work>,
     /// The last zeroing copy on each queue.
@@ -217,6 +223,9 @@ pub(crate) struct State {
     changed: Changed,
     pins: Pins,
     uses: Uses,
+    doubts: Doubts,
+    /// Reports of a death that can mean one of several resources with the same id.
+    unclear_ends: BTreeMap<ResourceId, u64>,
     /// The code is told to give everything back.
     finishing: bool,
     /// Slots and heaps that were part of a mistake. Their end is no further one.
@@ -332,9 +341,12 @@ impl State {
             };
             (rule, findings.status(rule, unchecked))
         };
+        let (open, open_cases) = findings.open();
         Verdict {
             rules: Rule::ALL.into_iter().map(status).collect(),
             violations: findings.listed().to_vec(),
+            open,
+            open_cases,
         }
     }
 
@@ -363,7 +375,13 @@ impl State {
             Rule::CleanBeforeRead if !self.config.knows_reads => {
                 Some("a recording does not say which queue waits for which; replay it")
             }
-            Rule::ReclaimInTime => needs(&[Allocations, Lifetimes, Submissions, Fences]),
+            Rule::ReclaimInTime => {
+                let missing = needs(&[Allocations, Lifetimes, Submissions, Fences]);
+                missing.or((!self.has(Content::Uses)).then_some(
+                    "the recording contains no `uses`, so nobody can tell if dead memory is \
+                     needed by work that is recorded and not submitted",
+                ))
+            }
             Rule::BooksBalance if !self.has(Content::Heaps) => needs(&[Allocations]),
             _ => None,
         }
@@ -484,6 +502,33 @@ impl State {
                 other_at,
                 earlier,
             } => self.unordered_write((queue, point), placement, (other, other_at), earlier),
+            BackendOp::Recorded { placement, unclear } => {
+                self.recorded(placement, unclear, true);
+            }
+            BackendOp::RecordedOver { placement, unclear } => {
+                self.recorded(placement, unclear, false);
+            }
+            BackendOp::UsesSlot {
+                queue,
+                point,
+                placement,
+                resource,
+                heap,
+                offset,
+                bytes,
+                taken_by,
+                unclear,
+            } => {
+                let used = UsedSlot {
+                    work: (queue, point),
+                    slot: placement,
+                    resource,
+                    range: (heap, offset, end_of(offset, bytes)),
+                    taken_by,
+                    unclear,
+                };
+                self.uses_slot(used, note);
+            }
             BackendOp::Signaled { queue, .. } | BackendOp::QueueWaited { queue, .. } => {
                 self.queues.entry(queue).or_default().trail.push(note);
             }
@@ -561,6 +606,7 @@ impl State {
             reused = true;
             running.join(&uses);
         }
+        let doubts = h.take_doubts(start, end);
         let below = h.placed.evict(start, end);
         for (s, e, old) in &below {
             if let Some(old) = self.placements.get(old)
@@ -581,6 +627,7 @@ impl State {
                 end,
                 uses: Points::default(),
                 contents: false,
+                doubt: None,
                 last_use: 0,
                 reused,
                 slot: None,
@@ -589,7 +636,7 @@ impl State {
                 race: None,
                 recorded_for: BTreeSet::new(),
                 reads: Points::default(),
-                overwritten: Points::default(),
+                overwritten: [Points::default(), Points::default()],
             },
         );
         self.changed.placements.insert(id);
@@ -619,9 +666,12 @@ impl State {
                     )
                 },
             );
-        } else if reused {
+            return;
+        }
+        if reused {
             self.check(Rule::ReuseAfterFence);
         }
+        self.reused_in_doubt(id, (heap, start, end), doubts);
     }
 
     /// Reports two things in one place, unless that was done in the same call.
@@ -662,12 +712,18 @@ impl State {
                 slot.uses.join(&p.uses);
             }
         }
+        if let Some(doubt) = &p.doubt {
+            h.doubts.join(start, end, doubt, Doubt::join);
+            for slot in h.slots.overlapping_mut(start, end) {
+                add_doubt(&mut slot.doubt, doubt);
+            }
+        }
         let resource = h.resource_at(start, end).or(p.resource);
         if running.is_empty() {
             return;
         }
         if self.config.may_free_in_flight {
-            h.flying.join(start, end, &p.uses);
+            h.flying.join(start, end, &p.uses, Points::join);
             return;
         }
         self.broken(
@@ -697,7 +753,6 @@ impl State {
         let id = access.placement;
         self.use_submitted(queue, id);
         let Some(p) = self.placements.get_mut(&id) else {
-            self.freed_slot_used((queue, point), access, note);
             return;
         };
         let Some(h) = self.heaps.get_mut(&p.heap) else {
@@ -822,7 +877,7 @@ impl State {
         });
     }
 
-    /// `writer` does not wait for `reader`, which reads the same placement.
+    /// `writer` does not wait for `other`, which reads or writes the same memory.
     fn unordered_write(&mut self, writer: Work, id: PlacementId, other: Work, earlier: Earlier) {
         let (queue, _) = writer;
         if ordered(&self.known, queue, &[], other) {
@@ -831,10 +886,11 @@ impl State {
         let Some(p) = self.placements.get_mut(&id) else {
             return;
         };
-        if p.overwritten.get(other.0) >= other.1 {
+        let known = &mut p.overwritten[usize::from(earlier == Earlier::Writes)];
+        if known.get(other.0) >= other.1 {
             return;
         }
-        p.overwritten.raise(other.0, other.1);
+        known.raise(other.0, other.1);
         let (heap, start, end) = (p.heap, p.start, p.end);
         let h = self.heaps.get(&heap);
         let resource = h.and_then(|h| h.resource_at(start, end)).or(p.resource);
@@ -940,10 +996,7 @@ impl State {
                 bytes,
             } => self.slot_freed(resource, heap, offset, bytes, note),
             Outcome::ResourceEnded { resource } => self.ended(resource, note),
-            Outcome::ResourceRevived { resource } => {
-                self.each_slot(resource, note, |_, slot, _, _| slot.dead = None);
-                self.code_wants(resource);
-            }
+            Outcome::ResourceRevived { resource } => self.revived(resource, note),
             Outcome::Snapshot(ref figures) if self.depth == 0 && self.has(Content::Snapshots) => {
                 self.settle();
                 self.compare_figures(figures);
@@ -994,6 +1047,8 @@ impl State {
             bytes,
             dead: None,
             uses,
+            doubt: None,
+            needed: Default::default(),
         };
         h.slots.insert(start, end, slot);
         let heap_bytes = h.real.or(h.reported);
@@ -1002,7 +1057,6 @@ impl State {
             self.forget(old.resource, heap, *s);
         }
         self.pins.has_moved(resource);
-        self.memory_taken((heap, start, end), self.owner(resource));
         if !self.any_slot(resource, |_, _, _| true) {
             self.code_wants(resource);
         }
@@ -1068,7 +1122,7 @@ impl State {
         self.forget(slot.resource, heap, start);
         self.slot_freed_while_pinned((heap, start, end), &slot);
         self.changed.freed.push((heap, start, end, slot.number));
-        if slot.dead.is_some_and(|d| !d.blamed) {
+        if slot.dead.is_some_and(|death| death.settled()) {
             self.check(Rule::ReclaimInTime);
         }
         let (owner, reserved) = (slot.resource, slot.bytes);
@@ -1125,115 +1179,15 @@ impl State {
         }
     }
 
-    /// Runs `change` for every slot of an id, and notes the event there.
-    fn each_slot(
-        &mut self,
-        resource: ResourceId,
-        note: &Arc<Event>,
-        mut change: impl FnMut(&mut Self, &mut Slot, HeapId, u64),
-    ) {
+    /// Notes an event at every slot of an id.
+    fn note_at_slots(&mut self, resource: ResourceId, note: &Arc<Event>) {
         for (heap, start) in self.slots_of.get(&resource).cloned().unwrap_or_default() {
             let Some(h) = self.heaps.get_mut(&heap) else {
                 continue;
             };
-            let Some((end, mut slot)) = h.slots.remove(start) else {
-                continue;
-            };
-            h.region(start, end).push(note);
-            change(self, &mut slot, heap, start);
-            if let Some(h) = self.heaps.get_mut(&heap) {
-                h.slots.insert(start, end, slot);
+            if let Some((end, _)) = h.slots.get(start) {
+                h.region(start, end).push(note);
             }
-        }
-    }
-
-    fn ended(&mut self, resource: ResourceId, note: &Arc<Event>) {
-        self.reports_deaths = true;
-        let timed = self.missing(Rule::ReclaimInTime).is_none();
-        self.each_slot(resource, note, |state, slot, heap, start| {
-            if slot.dead.is_some() {
-                return;
-            }
-            let number = state.next;
-            state.next += 1;
-            let since = state.now;
-            let blamed = false;
-            slot.dead = Some(Death {
-                number,
-                since,
-                blamed,
-            });
-            if timed {
-                let due = since.saturating_add(state.config.reclaim_within_ns);
-                state.deadlines.insert((due, number), (heap, start));
-            }
-        });
-    }
-
-    /// Looks at the dead slots whose time may be up.
-    ///
-    /// Every slot is looked at once per time limit at most: the deadline is only
-    /// worked out when the earliest possible one has passed.
-    fn look_at_deadlines(&mut self) {
-        while let Some(entry) = self.deadlines.first_entry() {
-            let (due, number) = *entry.key();
-            if due >= self.now {
-                return;
-            }
-            let (heap, start) = entry.remove();
-            let Some(h) = self.heaps.get(&heap) else {
-                continue;
-            };
-            let Some((end, slot)) = h.slots.get(start) else {
-                continue;
-            };
-            let Some(death) = slot.dead.as_ref().filter(|d| d.number == number) else {
-                continue;
-            };
-            let limit = self.config.reclaim_within_ns;
-            let pinned = self.is_current(slot) && self.pins.hold(slot.resource);
-            if pinned || self.uses.hold(slot) {
-                let due = self.now.saturating_add(limit);
-                self.deadlines.insert((due, number), (heap, start));
-                continue;
-            }
-            let mut uses = slot.uses.clone();
-            for (_, _, id) in h.placed.overlapping(start, end) {
-                if let Some(p) = self.placements.get(id) {
-                    uses.join(&p.uses);
-                }
-            }
-            // Without a fence that covers all its work, nobody can reclaim it.
-            let mut since = Some(death.since);
-            for (queue, point) in uses.iter() {
-                let finished = self.queues.get(&queue).and_then(|q| q.finished_at(point));
-                since = since.zip(finished).map(|(a, b)| a.max(b));
-            }
-            let due = since.unwrap_or(self.now).saturating_add(limit);
-            if due >= self.now {
-                self.deadlines.insert((due, number), (heap, start));
-                continue;
-            }
-            let resource = slot.resource;
-            let waited = self.now - since.unwrap_or(self.now);
-            let queues: Vec<_> = uses.iter().collect();
-            if let Some(slot) = self
-                .heaps
-                .get_mut(&heap)
-                .and_then(|h| h.slots.get_mut(start))
-                && let Some(death) = &mut slot.dead
-            {
-                death.blamed = true;
-            }
-            let about = About::Range(heap, start, end);
-            self.broken(Rule::ReclaimInTime, about, &queues, Some(resource), || {
-                format!(
-                    "{resource} is dead and unused by the GPU for {}, but still has its slot at \
-                     {start:#x}..{end:#x} of {heap} (limit {})",
-                    ms(waited),
-                    ms(limit)
-                )
-            });
         }
     }
 
@@ -1382,17 +1336,18 @@ impl State {
         let mut heap_bytes = 0;
         let mut slot_bytes = 0;
         let mut dead_bytes = 0;
+        let mut deaths = self.reports_slots && self.reports_deaths && self.has(Content::Lifetimes);
         for h in self.heaps.values() {
             heap_bytes += i128::from(h.real.or(h.reported).unwrap_or(0));
             for (_, _, slot) in h.slots.iter() {
                 slot_bytes += i128::from(slot.bytes);
-                if slot.dead.is_some() {
+                if let Some(death) = &slot.dead {
                     dead_bytes += i128::from(slot.bytes);
+                    deaths &= !death.unclear;
                 }
             }
         }
         let heaps = self.has(Content::Heaps);
-        let deaths = self.reports_slots && self.reports_deaths && self.has(Content::Lifetimes);
         let books = [
             ("heap", heaps, heap_bytes),
             ("dead", deaths, dead_bytes),

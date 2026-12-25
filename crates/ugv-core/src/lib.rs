@@ -38,7 +38,7 @@ pub use fake::FakeBackend;
 pub use faults::{Call, FailCall, FaultPlan, LateFence, MemoryRefusal, Profile, Switch};
 pub use journal::{
     BackendOp, Earlier, Event, Journal, Observed, Observer, OutcomeSink, QueuePoints, Stage,
-    StaleCause,
+    StaleCause, Unclear,
 };
 pub use playback::play_back;
 pub use replay::{ReplayConfig, ReplayError, ReplaySummary, replay};

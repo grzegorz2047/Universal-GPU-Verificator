@@ -1,24 +1,20 @@
 //! Which operations are derived from a recording.
 
+use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
-use ugv_core::{Access, BackendOp, Event, Observed, Observer, Stage, play_back};
+use ugv_core::{BackendOp, Event, Observed, Observer, Stage, Unclear, play_back};
 use ugv_trace::Recording;
 
 #[derive(Default)]
 struct Watch {
-    /// The placements that each submission uses.
-    submissions: Mutex<Vec<Vec<u64>>>,
+    ops: Mutex<Vec<BackendOp>>,
     finished: Mutex<bool>,
 }
 
 impl Observer for Watch {
     fn observe(&self, event: &Event) {
         match &event.what {
-            Observed::Op(BackendOp::Submitted { accesses, .. }) => {
-                let used = |a: &Access| a.placement.0;
-                let used = accesses.iter().map(used).collect();
-                self.submissions.lock().unwrap().push(used);
-            }
+            Observed::Op(op) => self.ops.lock().unwrap().push(op.clone()),
             Observed::Begin(Stage::Finish) => *self.finished.lock().unwrap() = true,
             _ => {}
         }
@@ -27,7 +23,6 @@ impl Observer for Watch {
 
 const HEAD: &str =
     r#"{"ugv":1,"contains":["resources","allocations","uses","submissions","shutdown"]}"#;
-const NONE: Vec<u64> = Vec::new();
 const END: &str = r#"{"type":"end"}"#;
 
 fn watch(records: &str, end: &str) -> Arc<Watch> {
@@ -39,109 +34,367 @@ fn watch(records: &str, end: &str) -> Arc<Watch> {
     watch
 }
 
-/// The slots, by the order of their allocation from 1, that each submission uses.
-/// In `script`, every word is a record about resource 1 or queue 0.
-fn used(script: &str) -> Vec<Vec<u64>> {
-    let slot = |what: &str, place: u64| {
+/// The operations for a script in which every word is a record about resource 1 or queue
+/// 0. With a number after a colon, it is about this command list.
+fn ops(script: &str) -> Vec<BackendOp> {
+    let slot = |what: &str, resource: u64, place: u64| {
         let offset = place * 4096;
-        format!(r#"{{"type":"{what}","resource":1,"heap":0,"offset":{offset},"bytes":4096}}"#)
+        format!(
+            r#"{{"type":"{what}","resource":{resource},"heap":0,"offset":{offset},"bytes":4096}}"#
+        )
     };
-    let records = script.split_whitespace().map(|word| match word {
-        "new" => r#"{"type":"resource-created","id":1,"desc":{"bytes":4096}}"#.to_owned(),
-        "get-a" => slot("slot-allocated", 0),
-        "get-b" => slot("slot-allocated", 1),
-        "free-a" => slot("slot-freed", 0),
-        "free-b" => slot("slot-freed", 1),
-        "use" => r#"{"type":"first-use","id":1,"queue":0,"kind":"view"}"#.to_owned(),
-        "submit" => r#"{"type":"submitted","queue":0,"submission":1}"#.to_owned(),
-        "discard" => r#"{"type":"discarded","queue":0}"#.to_owned(),
-        "discard-1" => r#"{"type":"discarded","queue":1}"#.to_owned(),
-        "dead" => r#"{"type":"resource-ended","resource":1}"#.to_owned(),
-        "alive" => r#"{"type":"resource-revived","resource":1}"#.to_owned(),
-        "release" => r#"{"type":"released","id":1}"#.to_owned(),
-        "cover" => r#"{"type":"covered","id":1,"by":2}"#.to_owned(),
-        "uncover" => r#"{"type":"uncovered","id":1,"by":2}"#.to_owned(),
-        other => panic!("{other}"),
+    let named = |place: u64| {
+        let offset = place * 4096;
+        format!(r#"{{"type":"slot-used","resource":1,"queue":0,"heap":0,"offset":{offset}}}"#)
+    };
+    let mut submissions = 0;
+    let records = script.split_whitespace().map(|word| {
+        let (word, list) = word.split_once(':').unwrap_or((word, ""));
+        let record = match word {
+            "new" => r#"{"type":"resource-created","id":1,"desc":{"bytes":4096}}"#.to_owned(),
+            "get-a" => slot("slot-allocated", 1, 0),
+            "get-b" => slot("slot-allocated", 1, 1),
+            "get-c" => slot("slot-allocated", 1, 2),
+            "free-a" => slot("slot-freed", 1, 0),
+            "free-b" => slot("slot-freed", 1, 1),
+            "free-c" => slot("slot-freed", 1, 2),
+            "other-gets-a" => slot("slot-allocated", 2, 0),
+            "in-a" => named(0),
+            "in-b" => named(1),
+            "in-c" => named(2),
+            "use" => r#"{"type":"first-use","id":1,"queue":0,"kind":"view"}"#.to_owned(),
+            "submit" => {
+                submissions += 1;
+                format!(r#"{{"type":"submitted","queue":0,"submission":{submissions}}}"#)
+            }
+            "discard" => r#"{"type":"discarded","queue":0}"#.to_owned(),
+            "discard-1" => r#"{"type":"discarded","queue":1}"#.to_owned(),
+            "refused" => r#"{"type":"out-of-memory","requested_bytes":4096}"#.to_owned(),
+            "dead" => r#"{"type":"resource-ended","resource":1}"#.to_owned(),
+            "alive" => r#"{"type":"resource-revived","resource":1}"#.to_owned(),
+            "release" => r#"{"type":"released","id":1}"#.to_owned(),
+            "cover" => r#"{"type":"covered","id":1,"by":2}"#.to_owned(),
+            "uncover" => r#"{"type":"uncovered","id":1,"by":2}"#.to_owned(),
+            "destroy" => r#"{"type":"heap-destroyed","heap":0,"bytes":65536}"#.to_owned(),
+            other => panic!("{other}"),
+        };
+        if list.is_empty() {
+            record
+        } else {
+            record.replace('}', &format!(r#","list":{list}}}"#))
+        }
     });
     let records: Vec<String> = records.collect();
     let watch = watch(&records.join("\n"), END);
-    let submissions = watch.submissions.lock().unwrap();
-    submissions.clone()
+    let ops = watch.ops.lock().unwrap();
+    ops.clone()
+}
+
+/// For every submission, the slots that it uses, by the order of their allocation from 1.
+/// A question mark means that it is not certain.
+fn used(script: &str) -> Vec<String> {
+    let mut used: Vec<BTreeMap<u64, bool>> = Vec::new();
+    for op in ops(script) {
+        match op {
+            BackendOp::Submitted { accesses, .. } => {
+                used.push(accesses.iter().map(|a| (a.placement.0, true)).collect());
+            }
+            BackendOp::UsesSlot {
+                point,
+                placement,
+                unclear,
+                ..
+            } => {
+                let slots = &mut used[point as usize - 1];
+                let before = slots.insert(placement.0, unclear.is_none());
+                assert_eq!(before, None, "{script}");
+            }
+            _ => {}
+        }
+    }
+    let text = |slots: BTreeMap<u64, bool>| {
+        let slots = slots.iter();
+        let slots =
+            slots.map(|(slot, certain)| format!("{slot}{}", if *certain { "" } else { "?" }));
+        slots.collect::<Vec<_>>().join(" ")
+    };
+    used.into_iter().map(text).collect()
+}
+
+/// Every use, submission and so on belongs to list 1.
+fn in_list(script: &str) -> String {
+    let words = script.split_whitespace().map(|word| match word {
+        "use" | "submit" | "discard" | "in-a" | "in-b" | "in-c" => format!("{word}:1"),
+        _ => word.to_owned(),
+    });
+    words.collect::<Vec<_>>().join(" ")
 }
 
 #[test]
 fn a_use_belongs_to_the_slot_at_the_time_of_the_use_or_to_the_next_one() {
-    for (script, slots) in [
-        ("get-a use submit", vec![1]),
-        ("get-a use free-a submit", vec![1]),
-        ("use get-a free-a submit", vec![1]),
-        ("get-a use get-b free-a submit", vec![1]),
-        ("get-a use free-a get-b submit", vec![1]),
-        ("get-a get-b use free-a submit", vec![2]),
-        ("get-a use get-b use submit", vec![1, 2]),
-        ("use submit", NONE),
+    for (script, with_list, without) in [
+        ("get-a use submit", "1", "1"),
+        ("get-a use submit free-a", "1", "1"),
+        ("use get-a submit", "1", "1"),
+        ("get-a get-b use free-a submit", "2", "2"),
+        ("use submit", "", ""),
+        // Perhaps the work was thrown away, and then the slot freed.
+        ("get-a use free-a submit", "1", "1?"),
+        ("use get-a free-a submit", "1", "1?"),
         // A move that was cancelled.
-        ("get-a get-b free-b use free-a submit", vec![1]),
+        ("get-a get-b free-b use free-a submit", "1", "1?"),
+        // A move after the use. The code can change the recorded work.
+        ("get-a use get-b free-a submit", "1? 2?", "1? 2?"),
+        ("get-a use free-a get-b submit", "1? 2?", "1? 2?"),
+        ("get-a use get-b use submit", "1? 2", "1? 2"),
+        ("use get-a get-b submit", "1? 2?", "1? 2?"),
     ] {
-        assert_eq!(used(script), [slots], "{script}");
+        assert_eq!(used(script), [without], "{script}");
+        assert_eq!(used(&in_list(script)), [with_list], "{script}");
     }
 }
 
 #[test]
-fn a_use_that_the_code_had_not_heard_of_moves_on_to_the_next_slot() {
-    for (script, slot) in [
-        ("get-a dead use free-a get-b submit", 2),
-        ("get-a release use free-a get-b submit", 2),
-        ("get-a cover use free-a get-b submit", 2),
-        ("get-a dead use free-a submit", 1),
-        ("get-a dead use alive free-a get-b submit", 1),
-        ("get-a dead alive use free-a get-b submit", 1),
-        ("get-a cover uncover use free-a get-b submit", 1),
-        // The new slot comes first.
-        ("get-a dead use get-b free-a submit", 2),
-        ("get-a release use get-b free-a submit", 2),
-        ("get-a cover use get-b free-a submit", 2),
-        // The code has answered the use, so it knew when it freed the slot.
-        ("get-a cover free-a use get-b free-b get-a submit", 2),
-        ("get-a cover use get-b free-a use free-b get-a submit", 2),
-        // It only moved a resource that is covered.
-        ("get-a cover get-b free-a use free-b get-a submit", 3),
-        // Revived without memory.
-        ("get-a dead use free-a alive get-b submit", 2),
-        // Dead only after the use, so the code knew.
-        ("get-a use dead free-a get-b submit", 1),
-        ("get-a cover dead free-a get-b use free-b get-a submit", 2),
+fn a_named_slot_is_certain() {
+    for (script, slots) in [
+        // The resource has moved, and the work was changed or not.
+        ("get-a use in-a get-b free-a submit", "1"),
+        ("get-a use get-b in-a free-a submit", "1"),
+        ("get-a use get-b in-b free-a submit", "2"),
+        ("get-a use get-b free-a submit in-b", "2"),
+        ("get-a use in-a get-b in-b free-a submit", "2"),
+        // One name for all uses since the last one.
+        ("get-a use use get-b in-b submit", "2"),
+        ("get-a use in-a get-b use in-b submit", "1 2"),
+        // Then only what was in the slot that was named last has changed.
+        ("get-a use in-a get-b use in-b get-c in-c submit", "1 3"),
+        // The memory came with or after the submission.
+        ("use submit get-a in-a", "1"),
+        ("get-a dead use submit get-b in-b", "2"),
+        // The resource looked as if it was given up.
+        ("get-a cover use in-a submit", "1"),
+        // Memory was refused, but not for this use.
+        ("use refused get-a in-a submit", "1"),
     ] {
-        let slots = used(script);
-        assert!(
-            slots[0].iter().all(|used| *used == slot),
-            "{script}: {slots:?}"
-        );
-        assert!(!slots[0].is_empty(), "{script}");
+        assert_eq!(used(&in_list(script)), [slots], "{script}");
     }
+    // Without a list, the work can still have been thrown away before the release.
+    assert_eq!(used("get-a use in-a get-b free-a submit"), ["1?"]);
+    assert_eq!(used("get-a use get-b in-b free-a submit"), ["2"]);
+    assert_eq!(used("use submit get-a in-a"), ["1"]);
+    // Something that the resource does not have says nothing.
+    assert_eq!(used("get-a use in-b submit"), ["1"]);
+    assert_eq!(used("get-a use free-a other-gets-a in-a submit"), ["1?"]);
+}
+
+#[test]
+fn a_name_that_comes_late_belongs_to_the_newest_work_that_it_fits() {
+    // The second submission is about something else.
+    assert_eq!(used("get-a dead use submit in-a submit"), ["1", ""]);
+    assert_eq!(used("get-a use submit get-b use in-b submit"), ["1", "2"]);
+    // The first use has its slot already.
+    assert_eq!(
+        used("get-a use submit use get-b in-b in-b submit"),
+        ["1", "2"]
+    );
+    // A list that is recorded again is another one.
+    assert_eq!(
+        used("get-a use:1 in-a:1 submit:1 use:1 get-b in-b:1 submit:1"),
+        ["1", "2"]
+    );
+}
+
+#[test]
+fn a_use_of_a_resource_that_was_given_up_is_not_certain() {
+    for (script, slots) in [
+        ("get-a dead use submit", "1?"),
+        ("get-a release use submit", "1?"),
+        ("get-a cover use submit", "1?"),
+        ("get-a dead use free-a get-b submit", "1? 2?"),
+        ("get-a cover use get-b free-a submit", "1? 2?"),
+        ("get-a dead use free-a submit", "1?"),
+        // The code keeps the slot, so it has heard of the use.
+        ("get-a dead use alive submit", "1"),
+        ("get-a dead use alive free-a submit", "1"),
+        ("get-a dead use alive free-a get-b submit", "1? 2?"),
+        // It was wanted already.
+        ("get-a dead alive use submit", "1"),
+        ("get-a cover uncover use submit", "1"),
+        // Without memory, there is only the next slot.
+        ("get-a cover free-a use get-b submit", "2"),
+        ("get-a dead free-a use get-b submit", "2"),
+        // The code has answered the first use.
+        ("get-a cover use get-b free-a use submit", "1? 2"),
+        // It only moved a resource that is covered.
+        ("get-a cover get-b free-a use submit", "2?"),
+        // Dead only after the use, so the code knew.
+        ("get-a use dead free-a submit", "1"),
+        ("get-a use cover submit", "1"),
+    ] {
+        assert_eq!(used(&in_list(script)), [slots], "{script}");
+    }
+    // Once a use was submitted, the application wants the resource again.
+    let script = "get-a cover use submit use submit";
+    assert_eq!(used(script), ["1?", "1"]);
+    // But not if it was covered after that use, or if the code did not react.
+    let script = "get-a cover use uncover cover submit use submit";
+    assert_eq!(used(script), ["1?", "1?"]);
+    assert_eq!(used("get-a dead use submit use submit"), ["1?", "1?"]);
+}
+
+#[test]
+fn a_use_without_memory_may_be_left_out() {
+    for (script, slots) in [
+        ("use refused get-a submit", "1?"),
+        ("use cover get-a submit", "1?"),
+        ("use submit get-a", "1?"),
+        // The second use got the memory.
+        ("use refused use get-a submit", "1"),
+        // What happened before the use does not matter.
+        ("refused use get-a submit", "1"),
+        ("get-a use refused submit", "1"),
+    ] {
+        assert_eq!(used(&in_list(script)), [slots], "{script}");
+    }
+    // Another list got it.
+    let script = "use:1 refused use:2 get-a submit:1 submit:2";
+    assert_eq!(used(script), ["1?", "1"]);
+    // Only the next slot can be meant after the submission.
+    assert_eq!(used("use submit get-a get-b"), ["1?"]);
+    assert_eq!(used("use discard get-a submit"), [""]);
 }
 
 #[test]
 fn uses_end_with_the_submission_or_when_they_are_thrown_away() {
-    assert_eq!(used("get-a use submit submit"), [vec![1], NONE]);
-    assert_eq!(used("get-a use discard submit"), [NONE]);
-    assert_eq!(used("use discard get-a submit"), [NONE]);
-    assert_eq!(used("get-a use discard use submit"), [vec![1]]);
-    assert_eq!(used("get-a use discard-1 submit"), [vec![1]]);
+    assert_eq!(used("get-a use submit submit"), ["1", ""]);
+    assert_eq!(used("get-a use discard-1 submit"), ["1"]);
+    // Without a list, perhaps something else was thrown away.
+    assert_eq!(used("get-a use discard submit submit"), ["1?", ""]);
+    assert_eq!(used("get-a use discard use submit"), ["1"]);
+    assert_eq!(used("get-a use:1 discard:1 submit:2 submit:1"), ["", ""]);
+}
+
+#[test]
+fn each_list_has_its_own_uses() {
+    let script = "get-a get-b use:1 free-b use:2 submit:2 submit:1";
+    assert_eq!(used(script), ["1", "2"]);
+    let script = "get-a use:1 use:2 discard:1 submit:2 submit:1";
+    assert_eq!(used(script), ["1", ""]);
+}
+
+#[test]
+fn a_list_that_is_submitted_again_uses_the_same_slots() {
+    assert_eq!(used("get-a use:1 submit:1 submit:1"), ["1", "1"]);
+    // Also if the resource has another one by then.
+    let script = "get-a use:1 submit:1 get-b free-a submit:1";
+    assert_eq!(used(script), ["1", "1"]);
+    // Unless the recording says something else.
+    let script = "get-a use:1 submit:1 get-b in-b:1 submit:1";
+    assert_eq!(used(script), ["2", "2"]);
+    let script = "get-a use:1 in-a:1 submit:1 get-b in-b:1 submit:1";
+    assert_eq!(used(script), ["1", "2"]);
+    // A new use begins a new list. Resetting it does the same.
+    let script = "get-a use:1 submit:1 get-b use:1 submit:1";
+    assert_eq!(used(script), ["1", "2"]);
+    let script = "get-a use:1 submit:1 discard:1 submit:1";
+    assert_eq!(used(script), ["1", ""]);
+}
+
+#[test]
+fn nothing_is_certain_where_lists_are_mixed() {
+    assert_eq!(used("get-a use submit:1"), [""]);
+    assert_eq!(used("get-a use:1 submit:1 submit"), ["1?", "1?"]);
+    // The slot was freed before the submission that names the list.
+    let script = "get-a use:1 submit free-a submit:2 submit:1";
+    assert_eq!(used(script), ["1?", "1?", "1?"]);
+}
+
+#[test]
+fn it_is_told_who_got_the_memory_before_the_submission() {
+    let taken = |script: &str| {
+        let takers = ops(script).into_iter().filter_map(|op| match op {
+            BackendOp::UsesSlot {
+                taken_by, unclear, ..
+            } => Some((taken_by.map(|id| id.0), unclear)),
+            _ => None,
+        });
+        takers.collect::<Vec<_>>()
+    };
+    let start = "get-a use:1 free-a";
+    let end = "submit:1 other-gets-a";
+    assert_eq!(
+        taken(&format!("{start} other-gets-a {end}")),
+        [(Some(2), None)]
+    );
+    assert_eq!(taken(&format!("{start} {end}")), [(None, None)]);
+    // The same resource in the same place takes nothing from itself.
+    assert_eq!(taken(&format!("{start} get-a {end}")).len(), 2);
+    assert_eq!(
+        taken("new get-a use:1 release free-a new get-a submit:1")[0].0,
+        Some(1)
+    );
+    // A heap that goes takes the memory with it, but does not hide who had it.
+    assert_eq!(taken(&format!("{start} destroy {end}")), []);
+    assert_eq!(
+        taken(&format!("{start} other-gets-a destroy {end}")),
+        [(Some(2), None)]
+    );
+    // Work that is submitted again.
+    let script = "get-a use:1 submit:1 free-a other-gets-a submit:1";
+    assert_eq!(taken(script), [(Some(2), None)]);
+    let script = "get-a use free-a other-gets-a submit";
+    assert_eq!(taken(script), [(Some(2), Some(Unclear::NoList))]);
+}
+
+/// Which slots have to stay for recorded work, in the order of the reports. `+` begins
+/// and `-` ends.
+fn held(script: &str) -> String {
+    let text = |sign: char, slot: u64, unclear: Option<Unclear>| {
+        format!("{sign}{slot}{}", if unclear.is_some() { "?" } else { "" })
+    };
+    let ops = ops(script).into_iter().filter_map(|op| match op {
+        BackendOp::Recorded { placement, unclear } => Some(text('+', placement.0, unclear)),
+        BackendOp::RecordedOver { placement, unclear } => Some(text('-', placement.0, unclear)),
+        BackendOp::Submitted { point, .. } => Some(format!("s{point}")),
+        _ => None,
+    });
+    ops.collect::<Vec<_>>().join(" ")
+}
+
+#[test]
+fn a_dead_slot_is_held_until_the_first_submission() {
+    assert_eq!(held("get-a use:1 dead submit:1 submit:1"), "+1 s1 -1 s2");
+    assert_eq!(held("get-a use:1 dead discard:1"), "+1 -1");
+    assert_eq!(held("get-a use:1 submit:2 dead"), "+1 s1");
+    // Not after that, and not if it is not dead or was freed.
+    assert_eq!(held("get-a use:1 submit:1 dead submit:1"), "s1 s2");
+    assert_eq!(held("get-a use:1 submit:1"), "s1");
+    assert_eq!(held("get-a use:1 dead free-a submit:1"), "+1 s1");
+    // Perhaps it was thrown away, perhaps not.
+    assert_eq!(held("get-a use dead discard submit"), "+1 -1 +1? s1 -1?");
+    assert_eq!(held("get-a use dead discard"), "+1 -1");
+    // The work uses another slot from then on.
+    let script = "get-a use:1 in-a:1 get-b dead in-b:1 submit:1";
+    assert_eq!(held(script), "+1 -1 +2 s1 -2");
+    // Until it moves, the use certainly means the first one.
+    let script = "get-a use:1 dead get-b dead submit:1";
+    assert_eq!(held(script), "+1 -1 +1? +2? s1 -1? -2?");
 }
 
 #[test]
 fn a_new_resource_with_an_old_id_does_not_use_the_old_slot() {
-    assert_eq!(used("new get-a release new use get-b submit"), [vec![2]]);
-    assert_eq!(used("new get-a new use submit"), [NONE]);
-    assert_eq!(used("get-a release new use submit"), [NONE]);
+    assert_eq!(used("new get-a release new use get-b submit"), ["2"]);
+    assert_eq!(used("new get-a new use submit"), [""]);
+    assert_eq!(used("get-a release new use submit"), [""]);
     // The other way round, too.
-    let script = "new get-a cover use release new free-a get-b submit";
-    assert_eq!(used(script), [vec![1]]);
-    assert_eq!(used("new use release new get-a submit"), [NONE]);
+    let script = "new get-a cover use:1 release new free-a get-b submit:1";
+    assert_eq!(used(script), ["1?"]);
+    let script = "new get-a use:1 release new free-a get-b submit:1";
+    assert_eq!(used(script), ["1"]);
+    assert_eq!(used("new use release new get-a submit"), [""]);
     // The creation was only recorded late.
-    assert_eq!(used("get-a cover new use submit"), [vec![1]]);
-    assert_eq!(used("get-a new use submit"), [vec![1]]);
+    assert_eq!(used("get-a cover new use submit"), ["1?"]);
+    assert_eq!(used("get-a new use submit"), ["1"]);
 }
 
 #[test]

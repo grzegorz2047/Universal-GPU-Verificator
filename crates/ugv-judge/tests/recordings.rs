@@ -135,7 +135,7 @@ fn a_recording_without_fences_or_allocations_says_so() {
     }
 }
 
-const RICH: &str = r#"{"ugv":1,"unit_bytes":65536,"alignment":65536,"contains":["allocations","submissions","fences","heaps","lifetimes","shutdown"]}"#;
+const RICH: &str = r#"{"ugv":1,"unit_bytes":65536,"alignment":65536,"contains":["allocations","uses","submissions","fences","heaps","lifetimes","shutdown"]}"#;
 const HEAP: &str = r#"{"type":"heap-created","heap":0,"bytes":1048576}"#;
 const NO_HEAP: &str = r#"{"type":"heap-destroyed","heap":0,"bytes":1048576}"#;
 const DEAD: &str = r#"{"type":"resource-ended","resource":1}"#;
@@ -339,18 +339,90 @@ fn at(ms: u64, record: &str) -> String {
 
 const THROWN_AWAY: &str = r#"{"type":"discarded","queue":0}"#;
 
-/// How often rule 1 is broken. No other rule may be.
+/// The resource has got its slot in the given place.
+const IN_A: &str = r#"{"type":"slot-used","resource":1,"queue":0,"heap":0,"offset":0}"#;
+const IN_MOVED: &str = r#"{"type":"slot-used","resource":1,"queue":0,"heap":0,"offset":65536}"#;
+
+/// The same record about a command list, if it has a field for that.
+fn in_list(number: u64, record: &str) -> String {
+    let kinds = [
+        "first-use",
+        "whole-upload",
+        "submitted",
+        "discarded",
+        "slot-used",
+    ];
+    if kinds.iter().any(|kind| record.contains(kind)) {
+        record.replace('}', &format!(r#","list":{number}}}"#))
+    } else {
+        record.to_owned()
+    }
+}
+
+/// Everything in command list 1.
+fn listed(records: &[&str]) -> Vec<String> {
+    records.iter().map(|r| in_list(1, r)).collect()
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Found {
+    Nothing,
+    /// This often.
+    Broken(u64),
+    /// This often, and with this field in the message.
+    Open(u64, &'static str),
+}
+use Found::{Broken, Nothing, Open};
+
+/// What becomes of `rule`. All others must be kept, without open cases.
 #[track_caller]
-fn reuse(records: &[&str]) -> u64 {
+fn found(rule: Rule, records: &[&str]) -> Found {
     let verdict = judge(&LIFE.replace(r#","shutdown""#, ""), records);
     let broken = broken(&verdict);
-    assert!(
-        broken.iter().all(|(r, _)| *r == Rule::ReuseAfterFence),
-        "{:#?}",
-        verdict.violations
-    );
-    broken.first().map_or(0, |(_, times)| *times)
+    let others = broken.iter().chain(&verdict.open).any(|(r, _)| *r != rule);
+    assert!(!others, "{verdict:#?}");
+    if let Some((_, times)) = broken.first() {
+        assert_eq!(verdict.open, [], "{verdict:#?}");
+        return Broken(*times);
+    }
+    let Some((_, times)) = verdict.open.first() else {
+        assert_eq!(verdict.open_cases, []);
+        return Nothing;
+    };
+    let message = &verdict.open_cases[0].message;
+    assert!(message.contains("Not certain"), "{message}");
+    let fields = ["`slot-used`", "`list`", "an id for each", "up to its end"];
+    let field = fields.into_iter().find(|field| message.contains(field));
+    Open(*times, field.expect("a remedy"))
 }
+
+/// How often rule 1 is broken if all work is in command list 1. No other rule may be, and
+/// nothing may be open.
+#[track_caller]
+fn reuse(records: &[&str]) -> u64 {
+    match reuse_or_open(records) {
+        Nothing => 0,
+        Broken(times) => times,
+        open => panic!("{open:?}"),
+    }
+}
+
+/// The same, but something may be open.
+#[track_caller]
+fn reuse_or_open(records: &[&str]) -> Found {
+    let records = listed(records);
+    let records: Vec<&str> = records.iter().map(String::as_str).collect();
+    found(Rule::ReuseAfterFence, &records)
+}
+
+/// The same without command lists.
+#[track_caller]
+fn without_lists(records: &[&str]) -> Found {
+    found(Rule::ReuseAfterFence, records)
+}
+
+const BY_LIST: Found = Open(1, "`list`");
+const BY_SLOT: Found = Open(1, "`slot-used`");
 
 #[test]
 fn a_use_counts_from_when_it_is_recorded_not_from_the_submission() {
@@ -363,9 +435,28 @@ fn a_use_counts_from_when_it_is_recorded_not_from_the_submission() {
 }
 
 #[test]
+fn without_lists_a_use_whose_slot_was_freed_before_the_submission_is_open() {
+    // Perhaps it was thrown away first, and something else was submitted.
+    assert_eq!(without_lists(&[A, USED, FREE_A, WORK, B, DONE]), BY_LIST);
+    assert_eq!(without_lists(&[A, USED, FREE_A, B, WORK, DONE]), BY_LIST);
+    assert_eq!(without_lists(&[USED, A, FREE_A, B, WORK, DONE]), BY_LIST);
+    assert_eq!(without_lists(&[A, USED, FREE_A, WORK, DONE, B]), Nothing);
+    // If it was still there, nothing else makes sense.
+    let reused = [A, USED, WORK, FREE_A, B, DONE];
+    assert_eq!(without_lists(&reused), Broken(1));
+    // A name for the slot does not tell what was submitted.
+    let named = [A, USED, IN_A, FREE_A, B, WORK, DONE];
+    assert_eq!(without_lists(&named), BY_LIST);
+    assert_eq!(reuse(&named), 1);
+}
+
+#[test]
 fn memory_that_was_given_away_before_the_submission_is_reported_with_both_resources() {
     let life = LIFE.replace(r#","shutdown""#, "");
-    let verdict = judge(&life, &[A, USED, USED, FREE_A, B, WORK, DONE, NEXT]);
+    let records = listed(&[A, USED, USED, FREE_A, B, WORK, DONE, NEXT]);
+    let records: Vec<&str> = records.iter().map(String::as_str).collect();
+    // The list is submitted twice, but that is one mistake.
+    let verdict = judge(&life, &records);
     assert_eq!(broken(&verdict), [(Rule::ReuseAfterFence, 1)]);
     let violation = &verdict.violations[0];
     assert_eq!(violation.resource.map(|r| r.0), Some(1));
@@ -386,43 +477,90 @@ fn a_use_that_is_never_submitted_means_nothing() {
 }
 
 #[test]
+fn without_lists_it_is_open_what_was_thrown_away() {
+    let thrown_away = [A, USED, THROWN_AWAY, WORK, FREE_A, B, DONE];
+    assert_eq!(without_lists(&thrown_away), BY_LIST);
+    assert_eq!(reuse(&thrown_away), 0);
+    let before = [A, USED, THROWN_AWAY, FREE_A, B, WORK, DONE];
+    assert_eq!(without_lists(&before), BY_LIST);
+    // Nothing is submitted after it, or only later work.
+    let last = [A, USED, THROWN_AWAY, FREE_A, B];
+    assert_eq!(without_lists(&last), Nothing);
+    let later = [A, USED, THROWN_AWAY, NEXT, DONE, WORK, FREE_A, B];
+    assert_eq!(without_lists(&later), BY_LIST);
+    // What is recorded after that is certain.
+    let again = [A, USED, THROWN_AWAY, USED, WORK, FREE_A, B, DONE];
+    assert_eq!(without_lists(&again), Broken(1));
+}
+
+#[test]
 fn a_use_on_two_queues_waits_for_both() {
     let on_1 = |record: &str| record.replace(r#""queue":0"#, r#""queue":1"#);
     let (used, work, done) = (on_1(USED), on_1(WORK), on_1(DONE));
     let records = [A, USED, &used, FREE_A, WORK, DONE, B, &work, &done];
     assert_eq!(reuse(&records), 1);
+    assert_eq!(without_lists(&records), BY_LIST);
     let records = [A, USED, &used, FREE_A, WORK, DONE, &work, &done, B];
     assert_eq!(reuse(&records), 0);
 }
 
 #[test]
-fn a_recorded_use_stays_with_the_old_slot_when_the_resource_moves() {
-    assert_eq!(reuse(&[A, USED, MOVED, FREE_A, WORK, B]), 1);
-    assert_eq!(reuse(&[A, USED, FREE_A, MOVED, WORK, B]), 1);
+fn after_a_move_it_is_open_which_slot_recorded_work_uses() {
+    for records in [
+        [A, USED, MOVED, FREE_A, WORK, B],
+        [A, USED, FREE_A, MOVED, WORK, B],
+        [A, USED, MOVED, FREE_A, B, WORK],
+    ] {
+        assert_eq!(reuse_or_open(&records), BY_SLOT, "{records:?}");
+        assert_eq!(without_lists(&records), BY_SLOT, "{records:?}");
+        // The work was changed.
+        assert_eq!(reuse(&[&records[..], &[IN_MOVED]].concat()), 0);
+        // It was not.
+        let mut named = records.to_vec();
+        named.insert(2, IN_A);
+        assert_eq!(reuse(&named), 1, "{records:?}");
+    }
     assert_eq!(reuse(&[A, MOVED, USED, FREE_A, WORK, B]), 0);
+    // The new slot is freed too early, or the old one goes.
+    let b_moved = MOVED.replace(r#""resource":1"#, r#""resource":2"#);
+    let start = [A, USED, IN_A, MOVED, IN_MOVED, FREE_A, B, WORK];
+    assert_eq!(reuse(&start), 0);
+    let end = [FREE_MOVED, &b_moved, DONE];
+    assert_eq!(reuse(&[&start[..], &end].concat()), 1);
 }
 
 #[test]
-fn a_use_that_the_code_had_not_heard_of_belongs_to_the_next_slot() {
+fn a_use_of_a_resource_that_looked_given_up_is_open() {
     for given_up in [DEAD, COVER, GIVE_UP] {
-        assert_eq!(reuse(&[A, given_up, USED, FREE_A, MOVED, WORK, B]), 0);
+        let moved = [A, given_up, USED, FREE_A, MOVED, WORK, B];
+        assert_eq!(reuse_or_open(&moved), BY_SLOT, "{given_up}");
+        assert_eq!(reuse(&[&moved[..], &[IN_MOVED]].concat()), 0);
+        // Even without another slot. The code may have left the work out.
+        let reused = [A, given_up, USED, FREE_A, WORK, B];
+        assert_eq!(reuse_or_open(&reused), BY_SLOT, "{given_up}");
+        let named = [A, given_up, USED, IN_A, FREE_A, WORK, B];
+        assert_eq!(reuse(&named), 1, "{given_up}");
         // It has revived the resource, so it knew.
-        let revived = [A, given_up, USED, ALIVE, FREE_A, MOVED, WORK, B];
-        assert_eq!(reuse(&revived), 1);
-        // Without another slot, the work can only mean the old one.
-        assert_eq!(reuse(&[A, given_up, USED, FREE_A, WORK, B]), 1);
+        let revived = [A, given_up, USED, ALIVE, FREE_A, WORK, B];
+        assert_eq!(reuse(&revived), 1, "{given_up}");
     }
-    let back = [A, COVER, UNCOVER, USED, FREE_A, MOVED, WORK, B];
+    let back = [A, COVER, UNCOVER, USED, FREE_A, WORK, B];
     assert_eq!(reuse(&back), 1);
+    // After the first submission, the code has heard that it is wanted.
+    let twice = [A, COVER, USED, WORK, DONE, USED, NEXT, FREE_A, B];
+    assert_eq!(reuse(&twice), 1);
 }
 
 #[test]
 fn the_same_memory_for_the_same_resource_is_still_in_use_by_the_recorded_work() {
-    assert_eq!(reuse(&[A, USED, FREE_A, A, WORK, DONE, FREE_A, B]), 0);
-    assert_eq!(reuse(&[A, USED, FREE_A, A, WORK, FREE_A, B]), 1);
+    let start = [A, USED, IN_A, FREE_A, A, WORK];
+    assert_eq!(reuse(&[&start[..], &[DONE, FREE_A, B]].concat()), 0);
+    assert_eq!(reuse(&[&start[..], &[FREE_A, B]].concat()), 1);
     // So it cannot be reclaimed yet.
     let late = at(5_000, r#"{"type":"maintenance"}"#);
-    assert_eq!(rules(&[A, USED, FREE_A, A, WORK, DEAD, &late]), []);
+    let records = listed(&[&start[..], &[DEAD, &late]].concat());
+    let records: Vec<&str> = records.iter().map(String::as_str).collect();
+    assert_eq!(rules(&records), []);
 }
 
 #[test]
@@ -451,9 +589,15 @@ fn rule_3_does_not_count_the_time_in_which_recorded_work_still_uses_the_resource
     let away = at(3_000, THROWN_AWAY);
     assert_eq!(judged(&[A, USED, DEAD, &away, &four]), []);
     assert_eq!(judged(&[A, USED, DEAD, &away, &six]), late);
-    // Without the uses, nobody knows what the work needs.
-    let head = LIFE.replace(r#""uses","#, "").replace(r#","shutdown""#, "");
-    assert_eq!(broken(&judge(&head, &[A, USED, DEAD, &end])), late);
+}
+
+#[test]
+fn without_uses_rule_3_is_skipped() {
+    let end = at(9_000, r#"{"type":"maintenance"}"#);
+    let head = LIFE.replace(r#""uses","#, "");
+    let verdict = judge(&head, &[A, WORK, DONE, DEAD, &end, FREE_A]);
+    assert_eq!(broken(&verdict), []);
+    assert!(why(&verdict, Rule::ReclaimInTime).contains("`uses`"));
 }
 
 #[test]
@@ -463,15 +607,21 @@ fn a_new_slot_for_a_dead_resource_may_come_before_the_old_one_is_freed() {
     let next = at(1, NEXT);
     let b_moved = MOVED.replace(r#""resource":1"#, r#""resource":2"#);
     for tail in [
-        [USED, MOVED, &next, FREE_A, B],
-        [USED, MOVED, FREE_A, B, &next],
-        [USED, MOVED, FREE_A, &next, B],
+        [USED, MOVED, IN_MOVED, &next, FREE_A, B],
+        [USED, MOVED, IN_MOVED, FREE_A, B, &next],
+        [USED, MOVED, IN_MOVED, FREE_A, &next, B],
     ] {
         assert_eq!(reuse(&tail), 0, "{tail:?}");
     }
     // The work uses the new slot.
-    assert_eq!(reuse(&[USED, MOVED, &next, FREE_MOVED, &b_moved]), 1);
-    assert_eq!(reuse(&[USED, MOVED, FREE_MOVED, &b_moved, &next]), 1);
+    assert_eq!(
+        reuse(&[USED, MOVED, IN_MOVED, &next, FREE_MOVED, &b_moved]),
+        1
+    );
+    assert_eq!(
+        reuse(&[USED, MOVED, IN_MOVED, FREE_MOVED, &b_moved, &next]),
+        1
+    );
 }
 
 const NEW: &str = r#"{"type":"resource-created","id":1,"desc":{"bytes":65536}}"#;
@@ -535,7 +685,7 @@ fn a_new_resource_with_the_same_id_is_another_one_for_recorded_work() {
         0
     );
     // The old use does not go to the new slot, although the code may not know of it.
-    let start = [NEW, A, COVER, USED, GIVE_UP, NEW, FREE_A];
+    let start = [NEW, A, COVER, USED, IN_A, GIVE_UP, NEW, FREE_A];
     let b_moved = MOVED.replace(r#""resource":1"#, r#""resource":3"#);
     assert_eq!(reuse(&[&start[..], &[B, MOVED, WORK]].concat()), 1);
     let tail = [MOVED, WORK, FREE_MOVED, &b_moved];
@@ -550,7 +700,7 @@ fn a_dead_slot_does_not_excuse_the_loss_of_a_living_pinned_one() {
         r#"{"type":"fence-completed","queue":0,"submission":2,"delay_ns":1}"#,
     );
     let start = [
-        NEW, A, USED, WORK, DONE, COVER, DEAD, USED, MOVED, &next, &done,
+        NEW, A, USED, WORK, DONE, COVER, DEAD, USED, MOVED, IN_MOVED, &next, &done,
     ];
     let last = r#"{"type":"submitted","queue":0,"submission":3}"#;
     for tail in [
@@ -577,12 +727,11 @@ fn memory_that_comes_back_in_another_size_is_in_use_where_the_work_uses_it() {
     // The second half of `large`.
     let b = B.replace(r#""offset":0"#, r#""offset":65536"#);
     let (large_a, free_large) = (large(A), large(FREE_A));
-    assert_eq!(reuse(&[&large_a, USED, &free_large, A, WORK, &b]), 1);
-    assert_eq!(
-        reuse(&[A, USED, FREE_A, &large_a, WORK, &free_large, &b]),
-        0
-    );
-    assert_eq!(reuse(&[A, USED, FREE_A, &large_a, WORK, &free_large, B]), 1);
+    let shrunk = [&large_a, USED, IN_A, &free_large, A, WORK, &b];
+    assert_eq!(reuse(&shrunk), 1);
+    let grown = [A, USED, IN_A, FREE_A, &large_a, WORK, &free_large];
+    assert_eq!(reuse(&[&grown[..], &[&b]].concat()), 0);
+    assert_eq!(reuse(&[&grown[..], &[B]].concat()), 1);
     // Work before the use is not forgotten in the rest, either.
     assert_eq!(reuse(&[&large_a, USED, WORK, &free_large, A, &b]), 2);
 }
@@ -592,6 +741,299 @@ fn a_pin_after_a_second_creation_does_not_concern_a_first_one_that_was_not_recor
     let late = at(5_000, r#"{"type":"maintenance"}"#);
     let records = [A, USED, WORK, DONE, GIVE_UP, DEAD, NEW, PIN, &late];
     assert_eq!(rules(&records), [(Rule::ReclaimInTime, 1)]);
+}
+
+// Command lists, and what is left open without them
+
+/// The record about resource 2 instead of 1.
+fn of_2(record: &str) -> String {
+    let record = record.replace(r#""id":1"#, r#""id":2"#);
+    let record = record.replace(r#""resource":1"#, r#""resource":2"#);
+    record.replace(r#""by":2"#, r#""by":3"#)
+}
+
+/// A slot of resource 3 in the place of another one.
+fn for_3(record: &str) -> String {
+    let record = record.replace(r#""resource":1"#, r#""resource":3"#);
+    record.replace(r#""resource":2"#, r#""resource":3"#)
+}
+
+/// Judged as it is, for rule 1.
+#[track_caller]
+fn as_it_is(records: &[&str]) -> Found {
+    found(Rule::ReuseAfterFence, records)
+}
+
+#[test]
+fn two_open_lists_of_which_one_is_thrown_away_need_numbers() {
+    // Resource 2 is in the other place.
+    let (a2, free_2) = (of_2(MOVED), of_2(FREE_MOVED));
+    let used_2 = of_2(USED);
+    let away = [&a2, A, USED, &used_2];
+    // List 1 with resource 1 was thrown away, and list 2 is submitted.
+    let (use_1, use_2) = (in_list(1, USED), in_list(2, &used_2));
+    let (reset_1, work_2) = (in_list(1, THROWN_AWAY), in_list(2, WORK));
+    let named = [&a2, A, &use_1, &use_2, &reset_1];
+    for discarded in [false, true] {
+        let reset: &[&str] = if discarded { &[THROWN_AWAY] } else { &[] };
+        let with = |tail: &[&str]| as_it_is(&[&away[..], reset, tail].concat());
+        // The memory of list 1 is free, and somebody else gets it.
+        assert_eq!(with(&[FREE_A, &for_3(A), WORK, DONE]), BY_LIST);
+        // The memory of list 2 is not.
+        let b = for_3(MOVED);
+        assert_eq!(with(&[&free_2, &b, WORK, DONE]), BY_LIST);
+        let late = with(&[WORK, &free_2, &b, DONE]);
+        assert_eq!(late, if discarded { BY_LIST } else { Broken(1) });
+    }
+    let with = |tail: &[&str]| as_it_is(&[&named[..], tail].concat());
+    assert_eq!(with(&[FREE_A, &for_3(A), &work_2, DONE]), Nothing);
+    assert_eq!(with(&[&free_2, &for_3(MOVED), &work_2, DONE]), Broken(1));
+    assert_eq!(with(&[&work_2, &free_2, &for_3(MOVED), DONE]), Broken(1));
+}
+
+#[test]
+fn a_use_that_was_dropped_for_lack_of_memory_is_open() {
+    let refused = r#"{"type":"out-of-memory","requested_bytes":65536}"#;
+    let (first, second) = (in_list(1, USED), in_list(2, USED));
+    let (work_1, work_2) = (in_list(1, WORK), in_list(2, NEXT));
+    let done_2 = DONE.replace(r#""submission":1"#, r#""submission":2"#);
+    // List 2 has got the memory, and its work is over. That of list 1 is still running.
+    let start = [&first, refused, &second, A, &work_2, &work_1];
+    let name = |list| in_list(list, IN_A);
+    let end = [&done_2, FREE_A, B, DONE];
+    // The queue works in order, so the fence of the first submission is not enough.
+    let on_1 = |record: &str| record.replace(r#""queue":0"#, r#""queue":1"#);
+    let start = start.map(|r| {
+        if r.contains(r#""list":1"#) {
+            on_1(r)
+        } else {
+            r.to_owned()
+        }
+    });
+    let mut records: Vec<&str> = start.iter().map(String::as_str).collect();
+    let in_2 = name(2);
+    records.push(&in_2);
+    let done_1 = on_1(DONE);
+    let end = [end[0], end[1], end[2], &done_1];
+    assert_eq!(as_it_is(&[&records[..], &end].concat()), BY_SLOT);
+    // It was not dropped.
+    let in_1 = on_1(&name(1));
+    let both = [&records[..], &[&in_1], &end].concat();
+    assert_eq!(as_it_is(&both), Broken(1));
+    // Freed while the list with the memory runs.
+    let early = [&records[..], &[FREE_A, B, &done_2, &done_1]].concat();
+    assert_eq!(as_it_is(&early), Broken(1));
+}
+
+#[test]
+fn memory_that_comes_after_the_submission_is_open_unless_it_is_named() {
+    let early = [USED, WORK, A, FREE_A, B, DONE];
+    assert_eq!(without_lists(&early), BY_SLOT);
+    assert_eq!(reuse_or_open(&early), BY_SLOT);
+    let named = [USED, WORK, A, IN_A, FREE_A, B, DONE];
+    assert_eq!(without_lists(&named), Broken(1));
+    assert_eq!(reuse(&named), 1);
+    let right = [USED, WORK, A, DONE, FREE_A, B];
+    assert_eq!(without_lists(&right), Nothing);
+    // A long job. The dead memory has to stay for it.
+    let late = DONE.replace("5000,", "5000000000,");
+    let free = at(5_001, FREE_A);
+    let long = [USED, WORK, A, DEAD, &late, &free];
+    let rule_3 = |records: &[&str]| found(Rule::ReclaimInTime, records);
+    assert_eq!(rule_3(&long), BY_SLOT);
+    let named = [USED, WORK, A, IN_A, DEAD, &late, &free];
+    assert_eq!(rule_3(&named), Nothing);
+    // Not even the work explains this.
+    let free = at(7_100, FREE_A);
+    assert_eq!(rule_3(&[USED, WORK, A, DEAD, &late, &free]), Broken(1));
+}
+
+#[test]
+fn a_list_that_is_submitted_again_uses_the_same_memory_again() {
+    let done_2 = DONE.replace(r#""submission":1"#, r#""submission":2"#);
+    let start = [A, USED, WORK, DONE];
+    let again = |records: &[&str]| reuse(&[&start[..], records].concat());
+    // It was given away in between, or right after that.
+    assert_eq!(again(&[FREE_A, B, NEXT]), 1);
+    assert_eq!(again(&[FREE_A, NEXT, B]), 1);
+    assert_eq!(again(&[NEXT, FREE_A, B]), 1);
+    assert_eq!(again(&[NEXT, &done_2, FREE_A, B]), 0);
+    // A list that was reset does not come back.
+    assert_eq!(again(&[THROWN_AWAY, FREE_A, B, NEXT]), 0);
+    // Resetting it does not touch the work that runs.
+    assert_eq!(again(&[NEXT, THROWN_AWAY, FREE_A, B]), 1);
+    // It has changed slots in between.
+    assert_eq!(again(&[IN_A, MOVED, IN_MOVED, FREE_A, B, NEXT]), 0);
+}
+
+#[test]
+fn a_submitted_list_does_not_hold_memory_until_it_is_submitted_again() {
+    let rule_3 = |records: &[&str]| {
+        let records = listed(records);
+        let records: Vec<&str> = records.iter().map(String::as_str).collect();
+        found(Rule::ReclaimInTime, &records)
+    };
+    let maintenance = r#"{"type":"maintenance"}"#;
+    let (three, end) = (at(3_000, NEXT), at(4_000, maintenance));
+    assert_eq!(rule_3(&[A, USED, WORK, DONE, DEAD, &end]), Broken(1));
+    assert_eq!(rule_3(&[A, USED, DEAD, &three, &end]), Nothing);
+}
+
+#[test]
+fn several_lists_can_be_one_submission() {
+    let (first, second) = (in_list(1, USED), in_list(2, &of_2(USED)));
+    let (work_1, work_2) = (in_list(1, WORK), in_list(2, WORK));
+    let (a2, free_2) = (of_2(MOVED), of_2(FREE_MOVED));
+    let start = [A, &a2, &first, &second, &work_1, &work_2];
+    let end = |records: &[&str]| as_it_is(&[&start[..], records].concat());
+    let (new, new_2) = (for_3(A), for_3(MOVED));
+    assert_eq!(end(&[DONE, FREE_A, &new, &free_2, &new_2]), Nothing);
+    assert_eq!(end(&[FREE_A, &new, DONE, &free_2, &new_2]), Broken(1));
+    assert_eq!(end(&[&free_2, &new_2, DONE]), Broken(1));
+    // One completion for each list. The first one is taken as the end of both.
+    assert_eq!(end(&[DONE, DONE, FREE_A, &new, &free_2, &new_2]), Nothing);
+    assert_eq!(end(&[DONE, FREE_A, &new, DONE, &free_2, &new_2]), Nothing);
+    assert_eq!(end(&[&free_2, &new_2, DONE, DONE]), Broken(1));
+    // A fence between the two finishes only the first one.
+    let start = [A, &a2, &first, &second, &work_1, DONE, &work_2];
+    let end = |records: &[&str]| as_it_is(&[&start[..], records].concat());
+    assert_eq!(end(&[FREE_A, &new]), Nothing);
+    assert_eq!(end(&[&free_2, &new_2, DONE]), Broken(1));
+    assert_eq!(end(&[DONE, &free_2, &new_2]), Nothing);
+}
+
+#[test]
+fn records_with_and_without_lists_on_one_queue_leave_everything_open() {
+    let used = in_list(1, USED);
+    let work = in_list(1, WORK);
+    let early = [A, &used, &work, FREE_A, B, DONE];
+    assert_eq!(as_it_is(&early), Broken(1));
+    assert_eq!(as_it_is(&[&early[..], &[NEXT]].concat()), BY_LIST);
+    // The use could be in the first submission.
+    let before = [A, &used, NEXT, FREE_A, B, &work];
+    assert_eq!(as_it_is(&before), BY_LIST);
+    // Another queue is not concerned.
+    let other = NEXT.replace(r#""queue":0"#, r#""queue":1"#);
+    assert_eq!(as_it_is(&[&early[..], &[&other]].concat()), Broken(1));
+}
+
+#[test]
+fn one_cause_is_one_open_case() {
+    // Two uses, two submissions, and the memory is given out twice.
+    let records = [A, USED, USED, FREE_A, B, WORK, FREE_B, &for_3(A), NEXT];
+    assert_eq!(without_lists(&records), BY_LIST);
+    let records = [A, COVER, USED, WORK, NEXT, FREE_A, B, FREE_B, &for_3(A)];
+    assert_eq!(reuse_or_open(&records), BY_SLOT);
+    // More cases than are listed.
+    let mut records = Vec::new();
+    for id in 10..30 {
+        let id = |record: &str| {
+            let record = record.replace(r#""id":1"#, &format!(r#""id":{id}"#));
+            let record = record.replace(r#""resource":1"#, &format!(r#""resource":{id}"#));
+            record.replace(r#""offset":0"#, &format!(r#""offset":{}"#, id_offset(id)))
+        };
+        let taken = id(A).replace(r#""resource":"#, r#""resource":100"#);
+        records.extend([id(A), id(USED), id(FREE_A), taken, WORK.to_owned()]);
+    }
+    let records: Vec<&str> = records.iter().map(String::as_str).collect();
+    let verdict = judge(&LIFE.replace(r#","shutdown""#, ""), &records);
+    assert_eq!(verdict.open, [(Rule::ReuseAfterFence, 20)]);
+    assert_eq!(verdict.open_cases.len(), 10);
+    assert_eq!(broken(&verdict), []);
+}
+
+fn id_offset(id: u64) -> u64 {
+    id * 65536
+}
+
+#[test]
+fn an_open_case_is_no_check() {
+    let life = LIFE.replace(r#","shutdown""#, "");
+    let verdict = judge(&life, &[A, USED, FREE_A, B, WORK]);
+    assert_eq!(verdict.open, [(Rule::ReuseAfterFence, 1)]);
+    why(&verdict, Rule::ReuseAfterFence);
+    let off = judge(
+        &life.replace(r#","fences""#, ""),
+        &[A, USED, FREE_A, B, WORK],
+    );
+    assert_eq!(off.open, []);
+}
+
+#[test]
+fn memory_that_was_given_away_counts_although_the_heap_is_gone() {
+    let (created, gone) = (
+        r#"{"type":"heap-created","heap":0,"bytes":65536}"#,
+        r#"{"type":"heap-destroyed","heap":0,"bytes":65536}"#,
+    );
+    let records = [created, A, USED, FREE_A, B, FREE_B, gone, WORK];
+    assert_eq!(reuse(&records), 1);
+    // A new heap with the same id has nothing to do with it.
+    let records = [created, A, USED, FREE_A, gone, created, WORK, B];
+    assert_eq!(reuse(&records), 0);
+}
+
+// Which slot dies, and which one comes back
+
+#[test]
+fn a_report_of_a_death_means_the_newest_living_slot() {
+    let end = at(4_000, r#"{"type":"maintenance"}"#);
+    let rule_3 = |records: &[&str]| found(Rule::ReclaimInTime, records);
+    let start = [A, USED, WORK, DONE];
+    let with = |records: &[&str]| rule_3(&[&start[..], records].concat());
+    // The resource has moved, and only its new slot is dead.
+    assert_eq!(with(&[MOVED, DEAD, FREE_MOVED, &end]), Nothing);
+    assert_eq!(with(&[MOVED, DEAD, FREE_A, &end]), Broken(1));
+    assert_eq!(with(&[MOVED, DEAD, DEAD, FREE_MOVED, &end]), Broken(1));
+    // Only the newest one comes back.
+    assert_eq!(with(&[DEAD, MOVED, DEAD, ALIVE, FREE_A, &end]), Nothing);
+    assert_eq!(with(&[DEAD, MOVED, DEAD, ALIVE, &end]), Broken(1));
+}
+
+#[test]
+fn a_late_report_of_a_death_is_not_held_against_a_new_resource_with_the_same_id() {
+    let end = at(4_000, r#"{"type":"maintenance"}"#);
+    let rule_3 = |records: &[&str]| found(Rule::ReclaimInTime, records);
+    let start = [NEW, A, USED, WORK, DONE, GIVE_UP, NEW, MOVED, DEAD];
+    let with = |records: &[&str]| rule_3(&[&start[..], records].concat());
+    assert_eq!(with(&[FREE_A, &end]), Open(1, "an id for each"));
+    assert_eq!(with(&[&end, FREE_A]), Open(2, "an id for each"));
+    // With a report for each of them, both are dead.
+    assert_eq!(with(&[DEAD, FREE_A, &end]), Broken(1));
+    assert_eq!(with(&[FREE_A, DEAD, &end]), Broken(1));
+    // The new one comes back, so the other one was meant, or not.
+    assert_eq!(with(&[ALIVE, FREE_A, &end]), Nothing);
+    // There was a report for the old one in time.
+    let start = [NEW, A, USED, WORK, DONE, GIVE_UP, DEAD, NEW, MOVED, DEAD];
+    let with = |records: &[&str]| rule_3(&[&start[..], records].concat());
+    assert_eq!(with(&[FREE_A, &end]), Broken(1));
+}
+
+// Pins that count later
+
+#[test]
+fn a_pin_counts_once_a_use_after_it_was_submitted() {
+    let count = |records: &[&str]| after_use(&[records, &[FREE_A, NEXT]].concat());
+    for gone in [COVER, GIVE_UP] {
+        assert_eq!(count(&[gone, PIN, USED, NEXT]), 1);
+        assert_eq!(count(&[gone, PIN, USED]), 0);
+        assert_eq!(count(&[gone, PIN, USED, THROWN_AWAY, NEXT]), 0);
+        // Covered again, or dead and not revived.
+        assert_eq!(count(&[gone, PIN, USED, COVER, NEXT]), 0);
+        assert_eq!(count(&[gone, DEAD, PIN, USED, NEXT]), 0);
+        // A use that is older than the end of the resource says nothing.
+        assert_eq!(count(&[USED, gone, PIN, NEXT]), 0);
+        // Work on another queue.
+        let other = NEXT.replace(r#""queue":0"#, r#""queue":1"#);
+        assert_eq!(count(&[gone, PIN, USED, &other]), 0);
+    }
+}
+
+#[test]
+fn it_is_open_if_a_pinned_resource_was_perhaps_never_used() {
+    let life = [A, COVER, USED, WORK, PIN, FREE_A, NEXT];
+    assert_eq!(reuse_or_open(&life), BY_SLOT);
+    let named = [A, COVER, USED, IN_A, WORK, PIN, FREE_A, NEXT];
+    assert_eq!(reuse(&named), 1);
 }
 
 // Recordings that are not whole
@@ -611,6 +1053,24 @@ fn what_is_left_when_a_recording_is_cut_off_is_no_leak() {
         let verdict = judge_with_end(SMALLEST, &[WORK], end);
         let cut_off = why(&verdict, Rule::BooksBalance).contains("cut off");
         assert_eq!(cut_off, !whole, "{end}");
+    }
+}
+
+#[test]
+fn a_move_that_is_cut_off_is_no_loss_of_a_pinned_resource() {
+    let records = [A, USED, WORK, DONE, PIN, FREE_A, NEXT];
+    for (end, whole) in [
+        (r#"{"type":"end"}"#, true),
+        ("", false),
+        (r#"{"type":"end","dropped":1}"#, false),
+    ] {
+        let verdict = judge_with_end(LIFE, &records, end);
+        let times = [(Rule::ReuseAfterFence, 1)];
+        assert_eq!(broken(&verdict), times[..usize::from(whole)], "{end}");
+        assert_eq!(verdict.open, times[..usize::from(!whole)], "{end}");
+        // The application came back to it, so the move was over.
+        let used = [&records[..], &[USED]].concat();
+        assert_eq!(broken(&judge_with_end(LIFE, &used, end)), times, "{end}");
     }
 }
 
