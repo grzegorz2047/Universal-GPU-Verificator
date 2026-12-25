@@ -30,6 +30,9 @@ pub struct LiveSummary {
     /// The code under test recorded its inputs itself, so their order is the one in
     /// which it handled them.
     pub records_inputs: bool,
+    /// The sequence number with which the shutdown began. The application did nothing any
+    /// more, and the last maintenance step was over.
+    pub shutdown_seq: u64,
 }
 
 /// The time since this clock was made.
@@ -385,6 +388,7 @@ pub fn run_and_record<W: Write + Send + 'static>(
         }
     });
     let end = clock.now();
+    let shutdown_seq = recorder.next_seq();
     let (announced, logged) = (subject.records_inputs(), tap.logged.get());
     let handed = live.handed.get();
     subject.finish();
@@ -392,6 +396,7 @@ pub fn run_and_record<W: Write + Send + 'static>(
         Ok(LiveSummary {
             duration_ns: end,
             records_inputs: announced,
+            shutdown_seq,
         })
     } else {
         Err(WrongInputLog {

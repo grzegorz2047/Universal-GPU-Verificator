@@ -41,6 +41,10 @@ pub struct ReplayConfig {
     pub step_sees_ns: Nanos,
     /// How long maintenance goes on after the last input, before shutdown.
     pub settle_ns: Nanos,
+    /// The sequence number with which the recorded program began to shut down. The replay
+    /// then shuts down at the same place, without `settle_ns`. The records from there on
+    /// only say how long work took: no maintenance step has seen those fences.
+    pub shutdown_seq: Option<u64>,
     /// How long work takes if the recording does not say it.
     pub latency_ns: Nanos,
     /// How every request for a heap was answered in the recording, in order. For a
@@ -75,6 +79,7 @@ impl Default for ReplayConfig {
             snapshots_after: Vec::new(),
             step_sees_ns: MS,
             settle_ns: 3000 * MS,
+            shutdown_seq: None,
             latency_ns: 4 * MS,
             heap_requests: None,
             faults: FaultPlan::default(),
@@ -259,8 +264,11 @@ pub fn replay(
     backend.refuse_memory(refusals(inputs));
 
     let recorded_steps = has(|i| matches!(i, Input::Maintenance));
+    let shutdown = config.shutdown_seq.unwrap_or(u64::MAX);
+    let handled = inputs.records().partition_point(|r| r.seq < shutdown);
     let feed = Arc::new(Feed {
         inputs: inputs.clone(),
+        handled,
         next: AtomicUsize::new(0),
         delays: delays(inputs),
         clock: clock.clone(),
@@ -326,13 +334,15 @@ pub fn replay(
                 }
             }
         }
-        let end = inputs.records().last().map_or(0, |r| r.at_ns);
+        let end = inputs.records()[..handled].last().map_or(0, |r| r.at_ns);
         if recorded_steps {
             let first = end + config.step_ns.max(1);
             feed.next_step.store(first, Ordering::SeqCst);
         }
         driver.recorded_snapshots(u64::MAX);
-        driver.run_until(end + config.settle_ns);
+        if config.shutdown_seq.is_none() {
+            driver.run_until(end + config.settle_ns);
+        }
         staged(&journal, Stage::Finish, || subject.finish());
         (driver.steps, driver.snapshots)
     });
@@ -374,6 +384,8 @@ fn is_handled(input: &Input) -> bool {
 /// the one for forced switches share it, but only one of them runs at a time.
 struct Feed {
     inputs: InputTrace,
+    /// So many of them come before the shutdown.
+    handled: usize,
     /// The position of the next input.
     next: AtomicUsize,
     delays: Delays,
@@ -396,7 +408,11 @@ impl Feed {
     /// The next input and its position.
     fn peek(&self) -> Option<(usize, &Recorded<Input>)> {
         let index = self.next.load(Ordering::SeqCst);
-        Some((index, self.inputs.records().get(index)?))
+        Some((index, self.records().get(index)?))
+    }
+
+    fn records(&self) -> &[Recorded<Input>] {
+        &self.inputs.records()[..self.handled]
     }
 
     fn move_clock(&self, to: Nanos) {
@@ -412,7 +428,7 @@ impl Feed {
     /// moment when the code looks, it is recorded before anything else happens.
     fn fences_seen_from(&self, begin: Nanos, for_ns: Nanos) -> Nanos {
         let next = self.next.load(Ordering::SeqCst);
-        let records = self.inputs.records().get(next..).unwrap_or_default();
+        let records = self.records().get(next..).unwrap_or_default();
         let fences = records
             .iter()
             .take_while(|r| matches!(r.what, Input::FenceCompleted { .. }));
@@ -430,7 +446,7 @@ impl Feed {
             && is_handled(&r.what)
         {
             // What was recorded before the next input was handled belongs to this one.
-            let mut later = self.inputs.records()[next..].iter();
+            let mut later = self.records()[next..].iter();
             let end = later.find(|r| is_handled(&r.what));
             let end = end.map_or(u64::MAX, |r| r.seq);
             let from = requests.partition_point(|q| q.seq < r.seq);

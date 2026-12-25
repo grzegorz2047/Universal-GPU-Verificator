@@ -161,6 +161,12 @@ impl<W: Write + Send + 'static> Recorder<W> {
         })
     }
 
+    /// The sequence number of the next record. If other threads record at the same time, it
+    /// can belong to one of their records.
+    pub fn next_seq(&self) -> u64 {
+        self.shared.next_seq.load(Ordering::Relaxed)
+    }
+
     /// Records what the application or the GPU did.
     pub fn input(&self, at_ns: u64, input: &Input) {
         let seq = self.shared.next_seq.fetch_add(1, Ordering::Relaxed);
