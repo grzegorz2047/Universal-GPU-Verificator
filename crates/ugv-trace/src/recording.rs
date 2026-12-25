@@ -198,7 +198,7 @@ impl Recording {
             Input::FirstUse { .. } | Input::WholeUpload { .. } => Some(Content::Uses),
             Input::Submitted { .. } => Some(Content::Submissions),
             Input::FenceCompleted { .. } => Some(Content::Fences),
-            Input::OutOfMemory { .. } => None,
+            Input::OutOfMemory { .. } | Input::Maintenance => None,
             _ => Some(Content::Resources),
         });
         let outcomes = self.outcomes.records().iter().map(|r| match r.what {

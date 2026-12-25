@@ -8,7 +8,7 @@ use std::fmt;
 use std::hash::{Hash, Hasher};
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::{RecvTimeoutError, channel};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
 use std::thread;
 use std::time::Duration;
@@ -25,7 +25,8 @@ const MAX_QUEUES: u32 = 1024;
 /// How to replay a recording.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReplayConfig {
-    /// Time between maintenance steps.
+    /// Time between maintenance steps. Not used while the recording says itself
+    /// when maintenance ran.
     pub step_ns: Nanos,
     /// Time between memory snapshots.
     pub snapshot_ns: Nanos,
@@ -123,22 +124,34 @@ pub(crate) fn delays(inputs: &InputTrace) -> BTreeMap<(QueueId, SubmissionId), N
 }
 
 /// When the system refused memory in the recording. A record marks one moment;
-/// memory is taken to be short from just before it until 20 ms after.
+/// records of a pool that are less than 40 ms apart mark one period. It extends
+/// 1 ms to both sides, and requests as large as the smallest refused one fail.
 pub(crate) fn refusals(inputs: &InputTrace) -> Vec<MemoryRefusal> {
-    let refusal = |at: Nanos, input: &Input| match *input {
-        Input::OutOfMemory {
+    let mut periods: Vec<MemoryRefusal> = Vec::new();
+    for r in inputs.records() {
+        let Input::OutOfMemory {
             pool,
             requested_bytes,
-        } => Some(MemoryRefusal {
-            pool: Some(pool),
-            from: at.saturating_sub(MS),
-            until: at + 20 * MS,
-            at_least: requested_bytes,
-        }),
-        _ => None,
-    };
-    let records = inputs.records().iter();
-    records.filter_map(|r| refusal(r.at_ns, &r.what)).collect()
+        } = r.what
+        else {
+            continue;
+        };
+        let (from, until) = (r.at_ns.saturating_sub(MS), r.at_ns + MS);
+        let mut last = periods.iter_mut().rev();
+        match last.find(|p| p.pool == Some(pool)) {
+            Some(last) if r.at_ns < last.until + 40 * MS => {
+                last.until = last.until.max(until);
+                last.at_least = last.at_least.min(requested_bytes);
+            }
+            _ => periods.push(MemoryRefusal {
+                pool: Some(pool),
+                from,
+                until,
+                at_least: requested_bytes,
+            }),
+        }
+    }
+    periods
 }
 
 /// Replays `inputs` against the code that `factory` builds.
@@ -200,6 +213,7 @@ pub fn replay(
             hits: Mutex::default(),
             subject: OnceLock::new(),
             busy: AtomicBool::new(false),
+            helper: Mutex::default(),
         });
         let points = if config.faults.switches.is_empty() {
             SyncPoints::none()
@@ -222,10 +236,15 @@ pub fn replay(
             journal: &journal,
             subject: &*subject,
             steps: 0,
+            next_step: config.step_ns.max(1),
             streamed_bytes: 0,
             snapshots: Vec::new(),
         };
         let delays = delays(inputs);
+        let recorded_steps = has(|i| matches!(i, Input::Maintenance));
+        if recorded_steps {
+            driver.next_step = Nanos::MAX;
+        }
         for r in inputs.records() {
             driver.run_until(r.at_ns);
             seq.store(r.seq, Ordering::Relaxed);
@@ -233,6 +252,9 @@ pub fn replay(
             driver.input(&r.what, &delays);
         }
         let end = inputs.records().last().map_or(0, |r| r.at_ns);
+        if recorded_steps {
+            driver.next_step = end + config.step_ns.max(1);
+        }
         driver.run_until(end + config.settle_ns);
         staged(&journal, Stage::Finish, || subject.finish());
         (driver.steps, driver.snapshots)
@@ -270,6 +292,8 @@ struct Driver<'a> {
     journal: &'a Journal,
     subject: &'a dyn Subject,
     steps: u64,
+    /// When the next step is due that the recording does not contain.
+    next_step: Nanos,
     streamed_bytes: u64,
     snapshots: Vec<(Nanos, Snapshot)>,
 }
@@ -277,20 +301,22 @@ struct Driver<'a> {
 impl Driver<'_> {
     /// Moves time to `to`, with all maintenance steps on the way.
     fn run_until(&mut self, to: Nanos) {
-        loop {
-            let step_at = (self.steps + 1) * self.config.step_ns.max(1);
-            if step_at > to {
-                break;
-            }
-            self.move_clock(step_at);
-            staged(self.journal, Stage::Maintain, || self.subject.maintain());
-            self.steps += 1;
-            let taken = self.snapshots.len() as u64;
-            if step_at >= (taken + 1) * self.config.snapshot_ns.max(1) {
-                self.snapshot(step_at);
-            }
+        while self.next_step <= to {
+            self.move_clock(self.next_step);
+            self.step(self.next_step);
+            self.next_step += self.config.step_ns.max(1);
         }
         self.move_clock(to);
+    }
+
+    /// A maintenance step, and a snapshot if one is due.
+    fn step(&mut self, now: Nanos) {
+        staged(self.journal, Stage::Maintain, || self.subject.maintain());
+        self.steps += 1;
+        let taken = self.snapshots.len() as u64;
+        if now >= (taken + 1) * self.config.snapshot_ns.max(1) {
+            self.snapshot(now);
+        }
     }
 
     fn move_clock(&self, to: Nanos) {
@@ -314,6 +340,7 @@ impl Driver<'_> {
     fn input(&mut self, input: &Input, delays: &BTreeMap<(QueueId, SubmissionId), Nanos>) {
         match *input {
             Input::FenceCompleted { .. } | Input::OutOfMemory { .. } => return,
+            Input::Maintenance => return self.step(crate::Clock::now(self.clock)),
             Input::ResourceCreated { desc, .. } => {
                 self.streamed_bytes = self.streamed_bytes.saturating_add(desc.bytes);
             }
@@ -336,6 +363,33 @@ struct Switcher {
     subject: OnceLock<Weak<dyn Subject>>,
     /// Set during a switch. Points that the other thread reaches do nothing.
     busy: AtomicBool,
+    /// The other thread, once it is needed. It ends with the switcher.
+    helper: Mutex<Option<Helper>>,
+}
+
+struct Helper {
+    steps: Sender<Arc<dyn Subject>>,
+    results: Receiver<thread::Result<()>>,
+}
+
+impl Helper {
+    fn start(journal: Arc<Journal>) -> Self {
+        let (steps, requests) = channel::<Arc<dyn Subject>>();
+        let (done, results) = channel();
+        thread::spawn(move || {
+            for subject in requests {
+                let step = AssertUnwindSafe(|| {
+                    staged(&journal, Stage::Maintain, || subject.maintain());
+                });
+                let result = catch_unwind(step);
+                drop(subject);
+                if done.send(result).is_err() {
+                    break;
+                }
+            }
+        });
+        Self { steps, results }
+    }
 }
 
 impl Switcher {
@@ -365,17 +419,12 @@ impl SyncHook for Switcher {
             return;
         };
         self.busy.store(true, Ordering::SeqCst);
-        let (done, wait) = channel();
-        let journal = self.journal.clone();
-        thread::spawn(move || {
-            let step = AssertUnwindSafe(|| {
-                staged(&journal, Stage::Maintain, || subject.maintain());
-            });
-            let _ = done.send(catch_unwind(step));
-        });
+        let mut helper = self.helper.lock().unwrap_or_else(PoisonError::into_inner);
+        let helper = helper.get_or_insert_with(|| Helper::start(self.journal.clone()));
+        let _ = helper.steps.send(subject);
         // The limit only turns a deadlock into a message. It cannot change the
         // result of a run that completes.
-        let result = wait.recv_timeout(Duration::from_secs(20));
+        let result = helper.results.recv_timeout(Duration::from_secs(20));
         self.busy.store(false, Ordering::SeqCst);
         match result {
             Ok(Ok(())) => {}

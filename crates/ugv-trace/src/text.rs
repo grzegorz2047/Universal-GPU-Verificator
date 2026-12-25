@@ -8,7 +8,7 @@ use serde::Serialize;
 use serde_json::{Map, Value, json};
 use std::io::{self, Write};
 
-const INPUTS: [&str; 12] = [
+const INPUTS: [&str; 13] = [
     "resource-created",
     "range-assigned",
     "covered",
@@ -21,6 +21,7 @@ const INPUTS: [&str; 12] = [
     "submitted",
     "fence-completed",
     "out-of-memory",
+    "maintenance",
 ];
 
 const OUTCOMES: [&str; 9] = [
@@ -215,5 +216,5 @@ fn record(mut fields: Map<String, Value>, settings: &Settings) -> Result<Record,
 
 /// Whether a number belongs to a type that has a name here.
 fn known(kind: u16) -> bool {
-    (1..=12).contains(&kind) || (0x101..=0x109).contains(&kind)
+    (1..=13).contains(&kind) || (0x101..=0x109).contains(&kind)
 }

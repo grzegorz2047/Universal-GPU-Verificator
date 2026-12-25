@@ -1,0 +1,293 @@
+use crate::{RuleSettings, Target, calibrate, compare, judge, replay};
+use clap::{Args, Parser, Subcommand, ValueEnum};
+use std::fs::File;
+use std::io::{BufReader, BufWriter, Write as _};
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+use ugv_core::Profile;
+use ugv_trace::Recording;
+use ugv_trace::synth::{Streaming, streaming};
+
+/// Replays GPU memory workloads against allocator and resource-lifetime code and
+/// reports broken rules.
+///
+/// Exit status: 0 if nothing was found, 1 if a rule was broken or a check failed,
+/// 2 if the command could not run. Look for SKIPPED in the report: such a check
+/// did not run, and 0 says nothing about it.
+#[derive(Parser)]
+#[command(name = "ugv", version)]
+struct Cli {
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Generate a workload and write it to a file.
+    Synth {
+        /// The file to write: text if it ends in `.jsonl`, otherwise binary.
+        out: PathBuf,
+        #[command(flatten)]
+        synth: Synth,
+    },
+    /// Rewrite a recording as text or as binary. Nothing is lost either way.
+    Convert {
+        /// The recording to read, in either form.
+        input: PathBuf,
+        /// The file to write: text if it ends in `.jsonl`, otherwise binary.
+        out: PathBuf,
+    },
+    /// Apply the rules to the decisions in a recording, without running any code.
+    ///
+    /// For recordings of programs in any language. Allocations, frees, submissions
+    /// and fences are enough for the rules 1 and 4.
+    Judge {
+        /// The recording, as text or binary.
+        recording: PathBuf,
+        /// Settings file for the rules.
+        #[arg(long)]
+        rules: Option<PathBuf>,
+        /// Write JSON to this file, or to standard output for `-`.
+        #[arg(long)]
+        json: Option<PathBuf>,
+    },
+    /// Replay a workload and check all rules.
+    Replay {
+        #[command(flatten)]
+        source: Source,
+        /// The configuration of the code under test [default: its first one].
+        #[arg(long)]
+        config: Option<String>,
+        /// Switch a known mistake on.
+        #[arg(long)]
+        bug: Option<String>,
+        /// What goes wrong, in addition to what the recording contains.
+        #[arg(long, value_parser = parse_profile, default_value = "none")]
+        faults: Profile,
+        /// Selects when things go wrong.
+        #[arg(long, default_value_t = 1)]
+        fault_seed: u64,
+        /// Settings file for the rules.
+        #[arg(long)]
+        rules: Option<PathBuf>,
+        /// Write JSON to this file, or to standard output for `-`.
+        #[arg(long)]
+        json: Option<PathBuf>,
+    },
+    /// Replay a workload in two configurations and compare their memory.
+    Compare {
+        #[command(flatten)]
+        source: Source,
+        /// The first configuration [default: the first one of the target].
+        #[arg(long)]
+        a: Option<String>,
+        /// The second configuration [default: the second one of the target].
+        #[arg(long)]
+        b: Option<String>,
+        /// Settings file for the rules.
+        #[arg(long)]
+        rules: Option<PathBuf>,
+        /// Write JSON to this file, or to standard output for `-`.
+        #[arg(long)]
+        json: Option<PathBuf>,
+        /// Write a page with charts to this file.
+        #[arg(long)]
+        html: Option<PathBuf>,
+    },
+    /// Check the harness itself, and the code under test, over many seeds.
+    Calibrate {
+        /// Seeds for each known bug.
+        #[arg(long, default_value_t = 50)]
+        bug_seeds: u64,
+        /// Seeds for the correct code, in every configuration.
+        #[arg(long, default_value_t = 200)]
+        clean_seeds: u64,
+        /// Length of the run in real time, 0 to skip it.
+        #[arg(long, default_value_t = 12)]
+        live_seconds: u64,
+        /// Settings file for the rules.
+        #[arg(long)]
+        rules: Option<PathBuf>,
+        /// Write JSON to this file, or to standard output for `-`.
+        #[arg(long)]
+        json: Option<PathBuf>,
+    },
+}
+
+fn parse_profile(name: &str) -> Result<Profile, String> {
+    let found = Profile::ALL.into_iter().find(|p| p.name() == name);
+    found.ok_or_else(|| {
+        let names: Vec<_> = Profile::ALL.iter().map(|p| p.name()).collect();
+        format!("use one of: {}", names.join(", "))
+    })
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum Size {
+    /// 6 s with 1,500 small textures.
+    Quick,
+    /// 30 s with 30,000 small textures.
+    Full,
+}
+
+#[derive(Args)]
+struct Synth {
+    /// Selects the workload.
+    #[arg(long, default_value_t = 1)]
+    seed: u64,
+    /// How much of it.
+    #[arg(long, value_enum, default_value_t = Size::Full)]
+    size: Size,
+}
+
+impl Synth {
+    fn generate(&self) -> Recording {
+        let settings = match self.size {
+            Size::Quick => Streaming::quick(self.seed),
+            Size::Full => Streaming::full(self.seed),
+        };
+        Recording::of_inputs(streaming(settings))
+    }
+}
+
+#[derive(Args)]
+struct Source {
+    /// The recording to replay. Without it, a workload is generated.
+    #[arg(conflicts_with_all = ["seed", "size"])]
+    recording: Option<PathBuf>,
+    #[command(flatten)]
+    synth: Synth,
+}
+
+impl Source {
+    fn load(&self) -> Result<Recording, String> {
+        match &self.recording {
+            Some(path) => read(path),
+            None => Ok(self.synth.generate()),
+        }
+    }
+}
+
+fn read(path: &Path) -> Result<Recording, String> {
+    let error = |e: &dyn std::fmt::Display| format!("{}: {e}", path.display());
+    let file = File::open(path).map_err(|e| error(&e))?;
+    Recording::read(BufReader::new(file)).map_err(|e| error(&e))
+}
+
+fn write(path: &Path, recording: &Recording) -> Result<(), String> {
+    let error = |e: &dyn std::fmt::Display| format!("{}: {e}", path.display());
+    let file = File::create(path).map_err(|e| error(&e))?;
+    let out = BufWriter::new(file);
+    let text = path
+        .extension()
+        .is_some_and(|e| e == "jsonl" || e == "json");
+    let mut out = if text {
+        recording.write_text(out).map_err(|e| error(&e))?
+    } else {
+        recording.write_binary(out).map_err(|e| error(&e))?
+    };
+    out.flush().map_err(|e| error(&e))?;
+    let count = recording.records().len();
+    println!("{}: {count} records", path.display());
+    Ok(())
+}
+
+fn rules(path: Option<PathBuf>) -> Result<RuleSettings, String> {
+    path.map_or(Ok(RuleSettings::default()), |p| RuleSettings::read(&p))
+}
+
+/// Runs the command line for `target`. The result is the exit status.
+pub fn main_with(target: &dyn Target) -> ExitCode {
+    let cli = Cli::parse();
+    match run(target, cli.command) {
+        Ok(true) => ExitCode::SUCCESS,
+        Ok(false) => ExitCode::from(1),
+        Err(message) => {
+            eprintln!("error: {message}");
+            ExitCode::from(2)
+        }
+    }
+}
+
+/// Returns whether everything that was checked is in order.
+fn run(target: &dyn Target, command: Command) -> Result<bool, String> {
+    let config = |given: Option<String>, index: usize| {
+        let configs = target.configs();
+        let first = configs.first().cloned();
+        given
+            .or_else(|| configs.get(index).cloned())
+            .or(first)
+            .ok_or_else(|| "the target has no configuration".to_owned())
+    };
+    match command {
+        Command::Synth { out, synth } => {
+            write(&out, &synth.generate())?;
+            Ok(true)
+        }
+        Command::Convert { input, out } => {
+            let recording = read(&input)?;
+            for note in recording.notes() {
+                eprintln!("note: {note}");
+            }
+            write(&out, &recording)?;
+            Ok(true)
+        }
+        Command::Judge {
+            recording,
+            rules: file,
+            json,
+        } => judge::run(&judge::Request {
+            target,
+            recording: read(&recording)?,
+            rules: rules(file)?,
+            json,
+        }),
+        Command::Replay {
+            source,
+            config: given,
+            bug,
+            faults,
+            fault_seed,
+            rules: file,
+            json,
+        } => replay::run(&replay::Request {
+            target,
+            recording: source.load()?,
+            config: config(given, 0)?,
+            bug,
+            faults,
+            fault_seed,
+            rules: rules(file)?,
+            json,
+        }),
+        Command::Compare {
+            source,
+            a,
+            b,
+            rules: file,
+            json,
+            html,
+        } => compare::run(&compare::Request {
+            target,
+            recording: source.load()?,
+            configs: [config(a, 0)?, config(b, 1)?],
+            rules: rules(file)?,
+            json,
+            html,
+        }),
+        Command::Calibrate {
+            bug_seeds,
+            clean_seeds,
+            live_seconds,
+            rules: file,
+            json,
+        } => calibrate::run(&calibrate::Request {
+            target,
+            bug_seeds,
+            clean_seeds,
+            live_seconds,
+            rules: rules(file)?,
+            json,
+        }),
+    }
+}

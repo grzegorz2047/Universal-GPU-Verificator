@@ -66,6 +66,7 @@
 //!   that no work ever touched it is then blamed wrongly; the message mentions the
 //!   assumption. Recording the uses avoids that.
 
+mod custom;
 mod points;
 mod ranges;
 mod state;
@@ -77,6 +78,7 @@ use state::State;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use ugv_core::{Event, Observer};
 
+pub use custom::CustomRule;
 pub use verdict::{JudgeConfig, Rule, Status, Verdict, Violation};
 pub use work::{WAITING, WorkConfig, WorkMeter, WorkSample, judge_work};
 

@@ -51,6 +51,7 @@ fn sample() -> Recording {
             pool,
             requested_bytes: 1 << 40,
         },
+        Input::Maintenance,
     ];
     inputs.extend(kinds.map(|kind| Input::FirstUse { id, queue, kind }));
     let (resource, offset, bytes) = (id, 65_536, 131_072);

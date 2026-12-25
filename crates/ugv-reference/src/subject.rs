@@ -101,9 +101,7 @@ impl Subject for Reference {
             }
             Input::Submitted { queue, .. } => self.submit(queue),
             // Addresses do not matter here, and the backend tells the rest.
-            Input::RangeAssigned { .. }
-            | Input::FenceCompleted { .. }
-            | Input::OutOfMemory { .. } => {}
+            _ => {}
         }
     }
 

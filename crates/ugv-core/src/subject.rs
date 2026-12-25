@@ -38,8 +38,9 @@ pub struct MemoryReport {
 pub trait Subject: Send + Sync {
     /// The application did something.
     ///
-    /// [`Input::FenceCompleted`] and [`Input::OutOfMemory`] never arrive here.
-    /// They tell the fake backend how to behave, and the code under test learns
+    /// [`Input::Maintenance`] never arrives here, but calls
+    /// [`maintain`](Self::maintain). [`Input::FenceCompleted`] and
+    /// [`Input::OutOfMemory`] do not arrive either. They tell the fake backend how to behave, and the code under test learns
     /// about them the way it does in reality: from the backend.
     fn input(&self, input: &Input);
 

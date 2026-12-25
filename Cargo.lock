@@ -64,6 +64,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "attach-regions"
+version = "0.1.0"
+dependencies = [
+ "ugv-cli",
+ "ugv-core",
+ "ugv-judge",
+ "ugv-trace",
+]
+
+[[package]]
 name = "bitflags"
 version = "2.13.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"

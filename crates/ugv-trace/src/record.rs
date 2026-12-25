@@ -92,6 +92,7 @@ fn first_pool() -> PoolId {
 /// touched by the work that will become the next submission on that queue.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "kebab-case", deny_unknown_fields)]
+#[non_exhaustive]
 pub enum Input {
     /// The application created a resource. No memory is needed until first use.
     ResourceCreated {
@@ -179,6 +180,10 @@ pub enum Input {
         /// Size of the refused request.
         requested_bytes: u64,
     },
+    /// The application gave the code under test time for its regular work, for
+    /// example once per frame. If a recording has none of these, a replay runs
+    /// maintenance at fixed intervals.
+    Maintenance,
 }
 
 /// Memory figures at one moment. `heap = in use + dead + free`.
@@ -201,6 +206,7 @@ pub struct Snapshot {
 /// returns to the harness.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "kebab-case", deny_unknown_fields)]
+#[non_exhaustive]
 pub enum Outcome {
     /// A resource received memory.
     SlotAllocated {
@@ -431,6 +437,7 @@ pub(crate) fn encode_input(seq: u64, at_ns: u64, input: &Input) -> Words {
             pool,
             requested_bytes,
         } => body(12, pool.0, [requested_bytes, 0, 0, 0, 0]),
+        Input::Maintenance => body(13, 0, [0; 5]),
     }
 }
 
@@ -563,6 +570,7 @@ pub(crate) fn decode(words: &Words) -> Result<Record, &'static str> {
             pool: PoolId(small),
             requested_bytes: a,
         },
+        13 => Input::Maintenance,
         _ => return Ok(raw(words)),
     }))
 }

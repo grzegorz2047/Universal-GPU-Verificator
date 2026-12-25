@@ -1,0 +1,24 @@
+[package]
+name = "ugv-cli"
+description = "Command line of the ugv test harness, also usable with other targets as a library"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "ugv"
+path = "src/main.rs"
+
+[dependencies]
+ugv-trace.workspace = true
+ugv-core.workspace = true
+ugv-judge.workspace = true
+ugv-reference.workspace = true
+clap = { version = "4.5", features = ["derive"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+
+[lints]
+workspace = true

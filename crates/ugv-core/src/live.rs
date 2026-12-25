@@ -172,7 +172,8 @@ fn split(script: &InputTrace, queues: u32) -> Vec<Vec<Task>> {
                 (Some(queue), vec![id])
             }
             Input::Submitted { queue, .. } => (Some(queue), Vec::new()),
-            Input::FenceCompleted { .. } | Input::OutOfMemory { .. } => continue,
+            // Fences, memory and maintenance are up to the live run.
+            _ => continue,
         };
         let thread = queue.map_or(0, |q| q.0 as usize);
         let after = ids.iter().filter_map(|id| last.get(id).copied());
@@ -322,6 +323,8 @@ impl<W: Write + Send + 'static> Live<'_, W> {
         let mut snapshots = 1;
         while !self.stop.load(Ordering::SeqCst) {
             self.clock.sleep_until(step * config.step_ns);
+            let begin = self.clock.now();
+            self.tap.recorder.input(begin, &Input::Maintenance);
             self.subject.maintain();
             let now = self.clock.now();
             if now >= snapshots * config.snapshot_ns {

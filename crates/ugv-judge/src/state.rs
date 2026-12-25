@@ -788,13 +788,12 @@ impl State {
             Outcome::ResourceRevived { resource } => {
                 self.each_slot(resource, note, |_, slot, _, _| slot.dead = None);
             }
-            Outcome::ZeroingIssued { .. } | Outcome::StepDone { .. } => {}
-            Outcome::Snapshot(ref figures) => {
-                if self.depth == 0 && self.has(Content::Snapshots) {
-                    self.settle();
-                    self.compare_figures(figures);
-                }
+            Outcome::Snapshot(ref figures) if self.depth == 0 && self.has(Content::Snapshots) => {
+                self.settle();
+                self.compare_figures(figures);
             }
+            // Zeroing and steps are not judged by their reports.
+            _ => {}
         }
     }
 

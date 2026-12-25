@@ -64,7 +64,8 @@ impl Layout {
         QueueId(self.queues.min(2) - 1)
     }
 
-    fn settings(self) -> Settings {
+    /// The settings of a recording from such a system.
+    pub fn settings(self) -> Settings {
         let pool = |name: &str, access| Pool {
             name: name.to_owned(),
             bytes: (4 << 30) * self.scale,

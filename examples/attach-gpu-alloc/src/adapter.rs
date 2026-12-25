@@ -1,0 +1,158 @@
+//! What has to be written to attach [`TextureCache`] to `ugv`.
+
+use crate::cache::{Shape, TextureCache, Use};
+use std::collections::BTreeMap;
+use std::sync::{Mutex, MutexGuard, PoisonError};
+use ugv_cli::Target;
+use ugv_core::{Factory, Harness, MemoryReport, OutcomeSink, Subject, SyncPoints};
+use ugv_trace::{Input, Memory, Outcome, ResourceDesc, ResourceId, UseKind};
+
+/// Tells the cache what a recording contains.
+struct Adapter {
+    outcomes: std::sync::Arc<dyn OutcomeSink>,
+    points: SyncPoints,
+    state: Mutex<State>,
+}
+
+struct State {
+    cache: TextureCache,
+    known: BTreeMap<ResourceId, Known>,
+}
+
+/// What the cache expects its caller to remember about a texture.
+struct Known {
+    desc: ResourceDesc,
+    pinned: bool,
+    /// The application does not want it any more.
+    gone: bool,
+}
+
+impl Adapter {
+    fn lock(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+impl State {
+    fn change(&mut self, id: ResourceId, change: impl FnOnce(&mut Known)) {
+        if let Some(known) = self.known.get_mut(&id) {
+            change(known);
+            if known.gone && !known.pinned {
+                self.cache.discard(id.0);
+            }
+        }
+    }
+
+    fn use_texture(&mut self, id: ResourceId, queue: u32, how: Use) {
+        if let Some(known) = self.known.get_mut(&id) {
+            known.gone = false;
+            let shape = Shape {
+                bytes: known.desc.bytes,
+                align: known.desc.alignment,
+                pool: known.desc.pool.0,
+            };
+            self.cache.use_texture(id.0, shape, queue as usize, how);
+        }
+    }
+}
+
+impl Subject for Adapter {
+    fn input(&self, input: &Input) {
+        let mut state = self.lock();
+        match *input {
+            // The cache cannot map pages, so it never hears of such resources.
+            Input::ResourceCreated { desc, .. } if desc.memory == Memory::PageMapped => {}
+            Input::ResourceCreated { id, desc } => {
+                let known = Known {
+                    desc,
+                    pinned: false,
+                    gone: false,
+                };
+                state.known.insert(id, known);
+            }
+            Input::Covered { id, .. } | Input::Released { id } => {
+                state.change(id, |known| known.gone = true);
+            }
+            Input::Uncovered { id, .. } => state.change(id, |known| known.gone = false),
+            Input::Pinned { id } => state.change(id, |known| known.pinned = true),
+            Input::Unpinned { id } => state.change(id, |known| known.pinned = false),
+            Input::WholeUpload { id, queue } => state.use_texture(id, queue.0, Use::Upload),
+            Input::FirstUse { id, queue, kind } => {
+                let how = match kind {
+                    UseKind::Upload => Use::Update,
+                    UseKind::View | UseKind::Copy => Use::Sample,
+                    UseKind::Barrier => Use::Transition,
+                };
+                state.use_texture(id, queue.0, how);
+            }
+            Input::Submitted { queue, .. } => {
+                state.cache.submit(queue.0 as usize);
+                drop(state);
+                self.points.hit("after submit");
+            }
+            // The cache does not care about addresses. Fences and refused memory
+            // are the business of the backend.
+            _ => {}
+        }
+    }
+
+    fn maintain(&self) {
+        let examined = self.lock().cache.maintain();
+        self.outcomes.report(Outcome::StepDone { examined });
+    }
+
+    fn memory(&self) -> MemoryReport {
+        let (heap_bytes, dead_bytes, free_bytes) = self.lock().cache.memory();
+        MemoryReport {
+            heap_bytes,
+            dead_bytes,
+            free_bytes,
+        }
+    }
+
+    fn finish(&self) {
+        self.lock().cache.shut_down();
+    }
+}
+
+/// The cache as a target for the commands of `ugv`.
+pub struct CacheTarget;
+
+impl Target for CacheTarget {
+    fn name(&self) -> &str {
+        "texture cache on gpu-alloc"
+    }
+
+    fn configs(&self) -> Vec<String> {
+        vec!["buddy".into(), "free-list".into()]
+    }
+
+    fn factory(&self, config: &str, bug: Option<&str>) -> Result<Box<Factory<'static>>, String> {
+        let transient = match config {
+            "buddy" => false,
+            "free-list" => true,
+            _ => return Err(format!("`{config}` is neither buddy nor free-list")),
+        };
+        if let Some(bug) = bug {
+            return Err(format!("`{bug}`: the cache has no bugs to switch on"));
+        }
+        Ok(Box::new(move |h: Harness| {
+            let cache = TextureCache::new(
+                &h.settings,
+                h.queues,
+                h.backend,
+                h.clock,
+                h.outcomes.clone(),
+                transient,
+            );
+            Box::new(Adapter {
+                outcomes: h.outcomes,
+                points: h.points,
+                state: Mutex::new(State {
+                    cache,
+                    known: BTreeMap::new(),
+                }),
+            })
+        }))
+    }
+}
