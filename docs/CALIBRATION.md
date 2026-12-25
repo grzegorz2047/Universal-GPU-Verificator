@@ -127,13 +127,21 @@ records its inputs itself, under its lock. 36 runs each way:
 | | Outside the lock | Inside |
 |---|---|---|
 | Runs whose replay made the same decisions in the same order (over 15,000) | 0 | **36** |
-| Runs with a difference at a snapshot | 11 | 3 |
+| Runs with a difference at a snapshot | 16 | 10 |
 | Largest difference, heap | 64 MiB | none |
-| Largest difference, dead memory | 28 MiB | 0.12 MiB |
+| Largest difference, dead memory | 28 MiB | 24 MiB |
 
 So the differences in what the code does disappear. What remains is the moment of the
-snapshot: an input can arrive between the end of a maintenance step and the snapshot,
-and one or two textures of 64 KiB then count or do not.
+snapshot: an input can arrive between the end of a maintenance step and the snapshot.
+The generated workload gives up 24 MiB at the very moment of the first snapshot, and
+sometimes these count already in one of the two runs. The limit of one heap allows that.
+
+The lock alone was not enough on slower machines. In CI, the heap was still off by 64 MiB
+once. A fence can finish after a maintenance step was recorded and before the code looks
+at the fence. With a pause of 0.5 ms put in between, 6 of 6 runs differed from their
+replay. The recording does show such a fence, and a replayed step now sees fences that
+finished up to 1 ms after its beginning, if nothing else was recorded before them. After
+that, 8 of 8 runs with the pause made the same decisions.
 
 CI runs this check for the reference implementation and both examples.
 
