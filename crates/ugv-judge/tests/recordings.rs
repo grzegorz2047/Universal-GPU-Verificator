@@ -2165,3 +2165,43 @@ fn a_name_that_got_lost_makes_the_next_one_uncertain_for_older_uses() {
         Nothing
     );
 }
+
+#[test]
+fn after_a_wrong_name_a_late_one_can_still_mean_the_work_that_runs() {
+    let on_1 = in_list(1, IN_A).replace(r#""queue":0"#, r#""queue":1"#);
+    let (no_slot, of_2) = (in_list(1, WRONG), in_list(1, &of_2(IN_A)));
+    let list = in_list(2, IN_A);
+    // The slot of another resource.
+    let other = in_list(1, &IN_A.replace(r#""offset":0"#, r#""offset":131072"#));
+    let of_7 = THIRD.replace(r#""resource":1"#, r#""resource":7"#);
+    let (used, work, named) = (in_list(1, USED), in_list(1, WORK), in_list(1, IN_MOVED));
+    let in_a = in_list(1, IN_A);
+    let used_later = in_list(3, USED);
+    let new = for_3(MOVED);
+    let end = [&named[..], FREE_MOVED, &new, DONE];
+    let with = |records: &[&str]| as_it_is(&[&[A, &of_7], records, &end].concat());
+    assert_eq!(with(&[&used, &work, MOVED]), BY_SLOT);
+    for wrong in [&no_slot, &other, &of_2, &list, &on_1] {
+        // Before the use, after it, and after the submission.
+        assert_eq!(with(&[wrong, &used, &work, MOVED]), BY_SLOT, "{wrong}");
+        assert_eq!(with(&[&used, wrong, &work, MOVED]), BY_SLOT, "{wrong}");
+        assert_eq!(with(&[&used, &work, wrong, MOVED]), BY_SLOT, "{wrong}");
+        assert_eq!(with(&[&used, &work, MOVED, wrong]), BY_SLOT, "{wrong}");
+        // Something else in between.
+        let between = [&used[..], wrong, &work, MOVED, &used_later];
+        assert_eq!(with(&between), BY_SLOT, "{wrong}");
+        // Another use in the list has its name.
+        let two = [&used[..], &in_a, &used, wrong, &work, MOVED];
+        assert_eq!(with(&two), BY_SLOT, "{wrong}");
+        // The right name comes before the submission.
+        let right = [&used[..], wrong, &in_a, &work, MOVED];
+        assert_eq!(with(&right), Nothing, "{wrong}");
+    }
+    // The work was perhaps changed, so its slot is not known at the submission.
+    for wrong in [&no_slot, &other] {
+        let changed = [&used[..], &in_a, wrong, &work, MOVED];
+        assert_eq!(with(&changed), BY_SLOT, "{wrong}");
+    }
+    // Without that, it was known.
+    assert_eq!(with(&[&used, &in_a, &work, MOVED]), Nothing);
+}

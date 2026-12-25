@@ -118,7 +118,14 @@ impl Notes {
             self.can_mean(i, slot);
         }
         for i in meant {
-            if self.comes_too_late(i, slot) {
+            if self.uses[i]
+                .named
+                .last()
+                .is_some_and(|(_, name)| name.is_none())
+            {
+                // Work that was submitted with a wrong name can mean this slot, too.
+                self.can_mean(i, slot);
+            } else if self.comes_too_late(i, slot) {
                 self.name_is_unknown(i, self.uses[i].begin);
                 self.can_mean(i, slot);
             }
@@ -222,7 +229,8 @@ impl Notes {
         open.named.is_empty()
             && open.end < since
             && self.batches[open.batch].submitted
-            && (open.answered < since || !open.slots.contains(&slot))
+            // After a wrong name, it is not known either if the work waited for this slot.
+            && (open.answered < since || open.misnamed.is_some() || !open.slots.contains(&slot))
     }
 
     /// A name says nothing. So it is not known which slot the uses mean that it was made
