@@ -106,6 +106,14 @@ What the judge is known to miss is listed at the top of
 [`crates/ugv-judge/src/lib.rs`](crates/ugv-judge/src/lib.rs), and how it did with
 mistakes it was not written for in [`docs/CALIBRATION.md`](docs/CALIBRATION.md).
 
+The time to judge a recording grows with its length. Two shapes are known in which it grows
+with the square, and neither matters in practice:
+
+* Tens of thousands of uses of the same resource that are not submitted yet, in many open
+  command lists or in one: 40,000 take about 6 s.
+* An id that is used again and again, in a recording that names no slot for its uses but
+  slots for resources that no list uses: 100,000 records take about 2 s.
+
 Not supported yet:
 
 * Resources that are mapped page by page can be recorded but are not judged.

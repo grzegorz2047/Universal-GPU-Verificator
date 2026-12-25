@@ -85,7 +85,7 @@ pub enum Misnamed {
         freed_seq: u64,
         /// Its time.
         freed_at_ns: Nanos,
-        /// What became of the memory.
+        /// What became of the memory in the place that is named.
         now: MemoryNow,
     },
     /// Work without a list that was submitted before is the last that uses the resource. It has
@@ -98,7 +98,8 @@ pub enum Misnamed {
 pub enum MemoryNow {
     /// Nobody has it.
     Nobodys,
-    /// Another resource has it, or some of it. It can have the same id.
+    /// Another resource has it, or some of it if nobody has the place itself. It can have the
+    /// same id.
     Of(ResourceId),
     /// The resource itself has got it again, or some of it, in another slot.
     InAnotherSlot,
@@ -268,7 +269,7 @@ pub enum BackendOp {
         queue: QueueId,
         /// The last work that is perhaps finished.
         point: u64,
-        /// There are as many completions as lists with this number. So a later one tells
+        /// There are as many completions as lists in this submission. So a later one tells
         /// for certain when the rest was finished.
         one_for_each: bool,
     },

@@ -1,6 +1,6 @@
 //! What the recording says about the slots that lists use.
 
-use super::{List, NEVER, Notes, index};
+use super::{List, Notes, Use, index};
 use crate::{BackendOp, MemoryNow, Misnamed, PlacementId, Unclear};
 use std::collections::{BTreeMap, BTreeSet};
 use ugv_trace::{HeapId, ResourceId};
@@ -27,13 +27,8 @@ impl Notes {
             let why = lost.map_or(Misnamed::SlotOf(owner), |lost| self.lost_by(lost));
             self.name_ignored(at, list, resource, place, why, lost);
             // Perhaps only the resource is wrong.
-            for i in self
-                .unnamed
-                .get(&(list, owner))
-                .cloned()
-                .into_iter()
-                .flatten()
-            {
+            let unnamed = self.unnamed.get(&(list, owner, creation)).cloned();
+            for i in unnamed.into_iter().flatten() {
                 self.perhaps_misnamed(i, at);
             }
             let for_new = self.has_new(list, owner, creation);
@@ -41,32 +36,32 @@ impl Notes {
             return;
         }
         let (creation, since) = (of_slot.creation, of_slot.since);
-        if self.names_other_work(list, resource, slot) {
-            self.note_ignored(at, list, resource, place, Misnamed::TooLate);
-            for i in self.unnamed.remove(&(list, resource)).unwrap_or_default() {
-                self.perhaps_misnamed(i, at);
-            }
-            return;
-        }
         let current = self.current(list, resource, creation);
-        let mut unnamed = self.unnamed.get(&(list, resource)).into_iter().flatten();
-        let last = unnamed.rfind(|i| self.uses[**i].creation == creation);
-        let newest = last.map(|i| self.uses[*i].batch);
-        let uses = &self.uses;
-        let unnamed = self.unnamed.entry((list, resource)).or_default();
-        let mut meant = Vec::new();
-        unnamed.retain(|i| {
-            let open = &uses[*i];
-            // Work that was submitted and is not the current list must fit otherwise.
-            let had = since < open.end;
-            let mine = open.creation == creation
-                && Some(open.batch) == newest
-                && (newest == current || had || open.slots.contains(&slot));
-            if mine {
-                meant.push(*i);
+        if let Some(batch) = current.filter(|batch| self.batches[*batch].submitted)
+            && list.1.is_none()
+        {
+            // Nothing is submitted again, so this cannot be a change. Work that was finished
+            // before the slot was allocated does not have it either.
+            let point = self.batches[batch].point;
+            let finished = self.finished.get(&list.0).map_or(&[][..], Vec::as_slice);
+            let over = finished.partition_point(|(to, _)| *to < point);
+            let over = finished.get(over).is_some_and(|(_, at)| *at < since);
+            let uses = self.uses_of(current, resource, creation).iter();
+            let mut names = uses.map(|i| self.uses[*i].named.last().and_then(|(_, name)| *name));
+            let known = names.clone().all(|name| name.is_some());
+            if !names.any(|name| name.map_or(!over, |name| name == slot)) {
+                self.note_ignored(at, list, resource, place, Misnamed::TooLate);
+                return;
             }
-            !mine
+            if known {
+                return;
+            }
+        }
+        // Work that was submitted and is not the current list must fit otherwise.
+        let mut meant = self.take_newest((list, resource, creation), |open| {
+            Some(open.batch) == current || since < open.end || open.slots.contains(&slot)
         });
+        let newest = meant.first().map(|i| self.uses[*i].batch);
         let mut fits = false;
         if meant.is_empty() || newest != current {
             // The program has changed the recorded work.
@@ -156,32 +151,54 @@ impl Notes {
         self.misnamed.remove(&(list, resource));
     }
 
+    /// Takes out the uses of the newest work without a name that a name fits.
+    fn take_newest(
+        &mut self,
+        owner: (List, ResourceId, u64),
+        fits: impl Fn(&Use) -> bool,
+    ) -> Vec<usize> {
+        let unnamed = self.unnamed.remove(&owner).unwrap_or_default();
+        let uses = |i: usize| &self.uses[i];
+        let newest = unnamed.last().map(|i| uses(*i).batch);
+        let mine = |i: &usize| Some(uses(*i).batch) == newest && fits(uses(*i));
+        let (meant, others): (Vec<_>, Vec<_>) = unnamed.into_iter().partition(mine);
+        if !others.is_empty() {
+            self.unnamed.insert(owner, others);
+        }
+        meant
+    }
+
     /// The batch that a name for a list is about, if nothing else tells. Without lists, only
     /// the order does: it is the last work that uses the resource.
     fn current(&self, list: List, resource: ResourceId, creation: u64) -> Option<usize> {
         match list {
-            (queue, None) => self.without_list.get(&(queue, resource, creation)),
+            (queue, None) => self.without_list.get(&(queue, resource, creation))?.last(),
             _ => self.lists.get(&list),
         }
         .copied()
     }
 
+    /// The uses of a resource in a batch.
+    fn uses_of(&self, batch: Option<usize>, resource: ResourceId, creation: u64) -> &[usize] {
+        let uses = batch.and_then(|batch| self.batches[batch].uses.get(&(resource, creation)));
+        uses.map_or(&[], Vec::as_slice)
+    }
+
     /// The creations of a resource that a name for a list can be about.
     fn creations(&self, list: List, resource: ResourceId) -> BTreeSet<u64> {
-        let (queue, number) = list;
-        if number.is_none() {
-            let all = (queue, resource, 0)..=(queue, resource, u64::MAX);
-            let last = self.without_list.range(all).next_back();
-            return last
-                .map(|((.., creation), _)| *creation)
-                .into_iter()
-                .collect();
+        let ids = (list, resource, 0)..=(list, resource, u64::MAX);
+        let unnamed = self.unnamed.range(ids);
+        let mut creations: BTreeSet<u64> = unnamed.map(|((.., creation), _)| *creation).collect();
+        if list.1.is_none() {
+            let ids = (list.0, resource, 0)..=(list.0, resource, u64::MAX);
+            let last = self.without_list.range(ids).next_back();
+            creations.extend(last.map(|((.., creation), _)| *creation));
+        } else if let Some(batch) = self.lists.get(&list) {
+            let ids = (resource, 0)..=(resource, u64::MAX);
+            let recorded = self.batches[*batch].uses.range(ids);
+            creations.extend(recorded.map(|((_, creation), _)| *creation));
         }
-        let current = self.lists.get(&list);
-        let recorded = current.map(|batch| &self.batches[*batch].uses);
-        let recorded = recorded.into_iter().flatten().map(|i| &self.uses[*i]);
-        let recorded = recorded.filter(|open| open.resource == resource);
-        recorded.map(|open| open.creation).collect()
+        creations
     }
 
     /// The last slot that a resource has lost in a place. If the id was used again, this is
@@ -195,9 +212,7 @@ impl Notes {
         let newest = self.created.get(&resource).copied().unwrap_or(0);
         let lost = |creation: u64| self.lost.get(&(resource, creation, heap, offset)).copied();
         lost(newest).or_else(|| {
-            let unnamed = self.unnamed.get(&(list, resource)).into_iter().flatten();
-            let unnamed = unnamed.map(|i| self.uses[*i].creation);
-            let old = unnamed.chain(self.creations(list, resource));
+            let old = self.creations(list, resource).into_iter();
             old.filter_map(lost).max()
         })
     }
@@ -206,10 +221,15 @@ impl Notes {
     fn lost_by(&self, slot: PlacementId) -> Misnamed {
         let slot = &self.slots[index(slot)];
         let end = slot.offset.saturating_add(slot.bytes);
-        // Slots do not overlap, so the last one tells.
-        let mut before = self.placed.range((slot.heap, 0)..(slot.heap, end));
-        let now = before.next_back().map(|(_, now)| &self.slots[index(*now)]);
-        let now = now.filter(|now| now.overlaps(slot));
+        let place = (slot.heap, slot.offset);
+        let before = self.placed.range(..=place).next_back();
+        let after = self.placed.range(place..(slot.heap, end)).next();
+        // The one where the lost slot began, or else the first one in it.
+        let mut now = before.into_iter().chain(after);
+        let now = now.find_map(|(_, now)| {
+            let now = &self.slots[index(*now)];
+            (now.heap == slot.heap && now.overlaps(slot)).then_some(now)
+        });
         let gone = self.heaps_gone.get(&slot.heap);
         let now = match now {
             _ if gone.is_some_and(|gone| slot.freed < *gone) => MemoryNow::HeapDestroyed,
@@ -268,8 +288,8 @@ impl Notes {
     /// Whether a list has uses of a resource without a name.
     fn has_new(&self, list: List, resource: ResourceId, creation: u64) -> bool {
         let current = self.current(list, resource, creation);
-        let unnamed = self.unnamed.get(&(list, resource)).into_iter().flatten();
-        let mut batches = unnamed.map(|i| self.uses[*i].batch);
+        let unnamed = self.unnamed.get(&(list, resource, creation));
+        let mut batches = unnamed.into_iter().flatten().map(|i| self.uses[*i].batch);
         batches.any(|batch| Some(batch) == current)
     }
 
@@ -285,17 +305,13 @@ impl Notes {
             return Default::default();
         };
         let current = self.current(list, resource, creation);
-        let recorded = current.map(|batch| &self.batches[batch].uses);
         let mut meant = Vec::new();
         let mut perhaps = Vec::new();
-        for &i in recorded.into_iter().flatten() {
+        for &i in self.uses_of(current, resource, creation) {
             let open = &self.uses[i];
             let Some(&name) = open.named.last() else {
                 continue;
             };
-            if (open.resource, open.creation) != (resource, creation) {
-                continue;
-            }
             let same = match last.1 {
                 Some(_) => name.1 == last.1,
                 None => name == last,
@@ -311,53 +327,23 @@ impl Notes {
         (meant, perhaps)
     }
 
-    /// Without lists, nothing is submitted again. So a name after the submission does not fit
-    /// if the work has another slot by name, or was finished before this one was allocated.
-    fn names_other_work(&self, list: List, resource: ResourceId, slot: PlacementId) -> bool {
-        let of_slot = &self.slots[index(slot)];
-        let current = self.current(list, resource, of_slot.creation);
-        let last = current.map(|batch| &self.batches[batch]);
-        let Some(last) = last.filter(|last| list.1.is_none() && last.submitted) else {
-            return false;
-        };
-        let owner = (resource, of_slot.creation);
-        let unnamed = self.unnamed.get(&(list, resource)).into_iter().flatten();
-        let mut unnamed = unnamed.map(|i| &self.uses[*i]);
-        if let Some(open) = unnamed.rfind(|open| open.creation == owner.1) {
-            let finished = self.finished.get(&list.0).into_iter().flatten();
-            let mut finished = finished.filter(|(point, _)| *point >= last.point);
-            let finished = finished.next().map_or(NEVER, |(_, at)| *at);
-            return Some(open.batch) == current && finished < of_slot.since;
-        }
-        let uses = last.uses.iter().map(|i| &self.uses[*i]);
-        let mut uses = uses.filter(|open| (open.resource, open.creation) == owner);
-        // One that is not known can be this one.
-        uses.all(|open| {
-            let last = open.named.last();
-            let mut names = open.named.iter();
-            last.is_some_and(|(_, name)| name.is_some())
-                && !names.any(|(_, name)| *name == Some(slot))
-        })
-    }
-
-    /// Work was thrown away, so names are about the work before it, if there is any.
+    /// Work was thrown away. So names are about the work before it, if there is any.
     pub(super) fn forget_unnamed(&mut self, list: List, batch: usize) {
-        let before = std::mem::take(&mut self.batches[batch].before);
-        let uses = self.batches[batch].uses.iter();
-        let owners = uses.map(|i| (self.uses[*i].resource, self.uses[*i].creation));
-        for owner in owners.collect::<BTreeSet<_>>() {
-            if let Some(before) = before.get(&owner) {
-                let entry = (list.0, owner.0, owner.1);
-                self.without_list.insert(entry, *before);
+        for &(resource, creation) in self.batches[batch].uses.keys() {
+            let owner = (list, resource, creation);
+            let mut unnamed = self.unnamed.remove(&owner).unwrap_or_default();
+            let other = |i: &usize| self.uses[*i].batch != batch;
+            let work = self.without_list.get_mut(&(list.0, resource, creation));
+            if let Some(work) = work.filter(|work| list.1.is_none() && work.len() > 1) {
+                work.pop();
+                let before = work.last().copied();
+                unnamed = self.uses_of(before, resource, creation).to_vec();
+                unnamed.retain(|i| self.uses[*i].named.is_empty());
+            } else if unnamed.iter().any(other) {
+                unnamed.retain(other);
             }
-            let Some(unnamed) = self.unnamed.get_mut(&(list, owner.0)) else {
-                continue;
-            };
-            let uses = &self.uses;
-            let of_owner = |i: &&usize| uses[**i].creation == owner.1;
-            let mut others = unnamed.iter().filter(of_owner);
-            if before.contains_key(&owner) || others.any(|i| uses[*i].batch != batch) {
-                unnamed.retain(|i| uses[*i].batch != batch || uses[*i].creation != owner.1);
+            if !unnamed.is_empty() {
+                self.unnamed.insert(owner, unnamed);
             }
         }
     }
@@ -393,20 +379,9 @@ impl Notes {
             return;
         }
         // Those since the last name, or the ones of which the slot has changed.
-        let mut unnamed: BTreeMap<u64, Vec<usize>> = BTreeMap::new();
-        for i in self.unnamed.remove(&(list, resource)).unwrap_or_default() {
-            let open = &self.uses[i];
-            unnamed.entry(open.creation).or_default().push(i);
-        }
         for creation in self.creations(list, resource) {
-            unnamed.entry(creation).or_default();
-        }
-        for (creation, mut meant) in unnamed {
-            let newest = meant.last().map(|i| self.uses[*i].batch);
-            let first = meant.partition_point(|i| Some(self.uses[*i].batch) != newest);
-            let older = meant.drain(..first);
-            let unnamed = self.unnamed.entry((list, resource)).or_default();
-            unnamed.extend(older);
+            let meant = self.take_newest((list, resource, creation), |_| true);
+            let newest = meant.first().map(|i| self.uses[*i].batch);
             let current = self.current(list, resource, creation);
             let for_new = newest.is_some() && newest == current;
             let changed = self.perhaps_changed(at, list, resource, creation, for_new);

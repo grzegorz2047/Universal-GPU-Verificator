@@ -115,13 +115,12 @@ struct Use {
 /// The uses of a command list, from its first record to its last.
 struct Batch {
     list: List,
-    uses: Vec<usize>,
+    /// By resource and creation.
+    uses: BTreeMap<(ResourceId, u64), Vec<usize>>,
     submitted: bool,
     /// The number of the first submission, and its position on the queue.
     number: Option<SubmissionId>,
     point: u64,
-    /// Without a list: for each resource that it uses, the last batch before that did.
-    before: BTreeMap<(ResourceId, u64), usize>,
 }
 
 struct Submission {
@@ -164,8 +163,8 @@ struct Notes {
     batches: Vec<Batch>,
     /// The current batch of every list. If it was submitted, it can be submitted again.
     lists: BTreeMap<List, usize>,
-    /// The last batch without a list that uses a resource, for each queue.
-    without_list: BTreeMap<(QueueId, ResourceId, u64), usize>,
+    /// The batches without a list that use a resource, for each queue, if names matter.
+    without_list: BTreeMap<(QueueId, ResourceId, u64), Vec<usize>>,
     /// Uses for which it matters what else happens to their resource.
     open: BTreeMap<ResourceId, Vec<usize>>,
     /// Those whose resource has no slot, or had none at the submission, until memory is
@@ -175,8 +174,9 @@ struct Notes {
     refused_at: Option<usize>,
     /// Uses that perhaps belong to the next submission of the queue.
     perhaps: BTreeMap<QueueId, Vec<usize>>,
-    /// Uses for which nothing has named a slot, and the slot that was named last.
-    unnamed: BTreeMap<(List, ResourceId), Vec<usize>>,
+    /// Uses for which nothing has named a slot, without a list only those of the last work,
+    /// and the slot that was named last. Nothing stays here without uses.
+    unnamed: BTreeMap<(List, ResourceId, u64), Vec<usize>>,
     last_named: BTreeMap<(List, ResourceId, u64), (usize, Option<PlacementId>)>,
     /// The lists in which each slot of a resource was named, perhaps not as the last one.
     named_in: BTreeMap<(ResourceId, u64), BTreeMap<PlacementId, BTreeSet<List>>>,
@@ -446,11 +446,10 @@ impl Notes {
         let batch = current.unwrap_or_else(|| {
             self.batches.push(Batch {
                 list,
-                uses: Vec::new(),
+                uses: BTreeMap::new(),
                 submitted: false,
                 number: None,
                 point: 0,
-                before: BTreeMap::new(),
             });
             self.batches.len() - 1
         });
@@ -490,15 +489,10 @@ impl Notes {
             answered: NEVER,
             named: Vec::new(),
         });
-        self.batches[batch].uses.push(i);
-        if list.1.is_none() {
-            let entry = (list.0, resource, creation);
-            let before = self.without_list.insert(entry, batch);
-            if let Some(before) = before.filter(|before| *before != batch) {
-                let batch = &mut self.batches[batch].before;
-                batch.insert((resource, creation), before);
-            }
-        }
+        let owner = (resource, creation);
+        let uses = self.batches[batch].uses.entry(owner).or_default();
+        let first = uses.is_empty();
+        uses.push(i);
         let uses = &self.uses;
         let open = self.open.entry(resource).or_default();
         if open.len() >= 64 {
@@ -510,9 +504,14 @@ impl Notes {
             self.without_slot.push(i);
         }
         if self.names_slots {
-            let unnamed = self.unnamed.entry((list, resource)).or_default();
-            if unnamed.len() >= 64 {
-                unnamed.retain(|other| uses[*other].batch == batch);
+            if first && list.1.is_none() {
+                let work = self.without_list.entry((list.0, resource, creation));
+                work.or_default().push(batch);
+            }
+            let unnamed = self.unnamed.entry((list, resource, creation));
+            let unnamed = unnamed.or_default();
+            if first && (list.1.is_none() || unnamed.len() >= 64) {
+                unnamed.clear();
             }
             unnamed.push(i);
             self.unnamed_of.entry(resource).or_default().push(i);
@@ -563,20 +562,17 @@ impl Notes {
     }
 
     fn discarded(&mut self, at: usize, list: List) {
-        let Some(batch) = self.lists.remove(&list) else {
+        let batch = self.lists.remove(&list);
+        let Some(batch) = batch.filter(|batch| !self.batches[*batch].submitted) else {
             return;
         };
-        if self.batches[batch].submitted {
-            return;
-        }
-        let (queue, number) = list;
-        let mixed = self.mixed.contains(&queue);
-        for &i in &self.batches[batch].uses {
+        let mixed = self.mixed.contains(&list.0);
+        for &i in self.batches[batch].uses.values().flatten() {
             // It is over, also if the resource gets a slot later.
             self.uses[i].waiting = false;
         }
         self.forget_unnamed(list, batch);
-        self.end(at, batch, number.is_none() || mixed);
+        self.end(at, batch, list.1.is_none() || mixed);
     }
 
     /// Notes how far a queue is after a record.
@@ -592,10 +588,9 @@ impl Notes {
     fn end(&mut self, at: usize, batch: usize, next: bool) {
         let submitted = self.batches[batch].submitted;
         let list = self.batches[batch].list;
-        let queue = list.0;
         self.forget_misnamed(list);
         let certain = submitted && !next;
-        for i in self.batches[batch].uses.clone() {
+        for i in self.batches[batch].uses.clone().into_values().flatten() {
             let last = self.uses[i].slots.last();
             let without = last.is_some_and(|slot| self.slots[index(*slot)].freed != NEVER);
             let open = &mut self.uses[i];
@@ -605,7 +600,7 @@ impl Notes {
                 open.doubt_since(refused);
             }
             if next {
-                self.perhaps.entry(queue).or_default().push(i);
+                self.perhaps.entry(list.0).or_default().push(i);
                 open.perhaps_until = if self.unfinished { NEVER } else { 0 };
             }
             if open.waiting {
@@ -806,8 +801,9 @@ impl Notes {
         let at = submission.at;
         let mixed = self.mixed.contains(&submission.queue);
         let mixed = mixed.then_some(Unclear::MixedLists);
-        let own = submission.batch.map(|batch| &self.batches[batch].uses);
-        let own = own.into_iter().flatten().map(|i| (*i, mixed));
+        let uses = |batch: usize| self.batches[batch].uses.values().flatten();
+        let own = submission.batch.into_iter().flat_map(uses);
+        let own = own.map(|i| (*i, mixed));
         let perhaps = submission.perhaps.iter().map(|(i, why)| (*i, Some(*why)));
         let mut accesses: Vec<Access> = Vec::new();
         let mut elsewhere: BTreeMap<PlacementId, Option<Unclear>> = BTreeMap::new();

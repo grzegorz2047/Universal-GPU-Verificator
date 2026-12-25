@@ -1,0 +1,10 @@
+{"ugv": 1, "contains": ["allocations", "submissions", "fences", "uses"]}
+{"t": 1000000, "type": "slot-allocated", "resource": 1, "heap": 0, "offset": 0, "bytes": 65536}
+{"t": 2000000, "type": "first-use", "id": 1, "queue": 0, "kind": "view"}
+{"t": 3000000, "type": "slot-used", "resource": 1, "queue": 0, "heap": 0, "offset": 458752}
+{"t": 4000000, "type": "first-use", "id": 1, "queue": 0, "kind": "view"}
+{"t": 5000000, "type": "submitted", "queue": 0, "submission": 1}
+{"t": 6000000, "type": "fence-completed", "queue": 0, "submission": 1, "delay_ns": 1000000}
+{"t": 7000000, "type": "slot-allocated", "resource": 1, "heap": 0, "offset": 131072, "bytes": 65536}
+{"t": 8000000, "type": "slot-used", "resource": 1, "queue": 0, "heap": 0, "offset": 131072}
+{"type": "end", "records": 8, "dropped": 0}

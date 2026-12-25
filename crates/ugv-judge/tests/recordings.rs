@@ -2230,12 +2230,13 @@ fn a_single_completion_with_the_time_from_the_first_list_is_the_end_of_all() {
     assert_eq!(only_open(&verdict), RULE_1_OPEN);
     let message = &verdict.open_cases[0].message;
     assert!(message.contains("`fence-completed`"), "{message}");
-    // The number is used again while the first work runs, and nothing tells of the end.
+    // Other work lies between the two. So the number is used again while the first work runs,
+    // and the time names that.
     let verdict = judge_changed(text, |records| {
         let other = records[3].replace(r#""submission":1"#, r#""submission":7"#);
         records.insert(4, other);
     });
-    assert_eq!(only_open(&verdict), RULE_1_OPEN);
+    assert_eq!(broken(&verdict), RULE_1_OPEN);
 }
 
 #[test]
@@ -2525,6 +2526,70 @@ fn fences_that_are_read_newest_first_end_nothing_too_early() {
 }
 
 #[test]
+fn a_number_that_is_used_again_without_a_time_is_open_until_its_completions_are_clear() {
+    // The fences are read newest first, so a completion is about older work than it seems.
+    let dead = include_str!("recordings/number-used-again-read-newest-first-and-dead.jsonl");
+    assert_eq!(only_open(&judge_file(dead)), [(Rule::ReclaimInTime, 1)]);
+    let reused = include_str!("recordings/number-used-again-read-newest-first-and-reused.jsonl");
+    assert_eq!(only_open(&judge_file(reused)), RULE_1_OPEN);
+    // There can be one completion for each submission or for each list, as the last work still
+    // runs. In the second pair, this is about work with a number of its own.
+    let last_runs = [
+        (
+            include_str!("recordings/number-used-again-and-the-last-work-runs-reused.jsonl"),
+            Rule::ReuseAfterFence,
+        ),
+        (
+            include_str!("recordings/number-used-again-and-the-last-work-runs-dead.jsonl"),
+            Rule::ReclaimInTime,
+        ),
+        (
+            include_str!("recordings/number-used-again-and-other-work-runs-reused.jsonl"),
+            Rule::ReuseAfterFence,
+        ),
+        (
+            include_str!("recordings/number-used-again-and-other-work-runs-dead.jsonl"),
+            Rule::ReclaimInTime,
+        ),
+    ];
+    // The completion of the work before comes after the number was used again.
+    let in_turn = [
+        (
+            include_str!("recordings/number-used-in-turn-read-newest-first-reused.jsonl"),
+            Rule::ReuseAfterFence,
+        ),
+        (
+            include_str!("recordings/number-used-in-turn-read-newest-first-dead.jsonl"),
+            Rule::ReclaimInTime,
+        ),
+        (
+            include_str!("recordings/number-used-in-turn-for-two-lists-dead.jsonl"),
+            Rule::ReclaimInTime,
+        ),
+    ];
+    for (n, (text, rule)) in last_runs.into_iter().chain(in_turn).enumerate() {
+        assert_eq!(only_open(&judge_file(text)), [(rule, 1)], "{n}");
+    }
+}
+
+#[test]
+fn a_measured_time_names_only_lists_that_follow_each_other() {
+    // The recording stops soon, and other work lies between the two uses of the number.
+    let text = include_str!("recordings/number-used-again-with-other-work-between.jsonl");
+    let verdict = judge_file(text);
+    assert_eq!(broken(&verdict), [(Rule::ReuseAfterFence, 1)]);
+    assert_eq!(
+        (verdict.violations[0].seq, &verdict.open[..]),
+        (12, &[][..])
+    );
+    // Nothing was measured.
+    let verdict = judge_changed(text, |records| {
+        records[9] = records[9].replace(r#""delay_ns":20000000"#, r#""delay_ns":0"#);
+    });
+    assert_eq!(only_open(&verdict), RULE_1_OPEN);
+}
+
+#[test]
 fn a_late_name_without_a_list_is_not_about_work_that_was_thrown_away() {
     let text = include_str!("recordings/name-after-discarded-work.jsonl");
     let verdict = judge_file(text);
@@ -2574,6 +2639,28 @@ fn another_name_after_the_submission_without_a_list_is_counted_and_changes_nothi
     });
     assert_eq!((only_open(&verdict), verdict.ignored_names), (vec![], 1));
     assert_eq!(verdict.first_ignored_names[0].why, Misnamed::TooLate);
+    // The work was finished before that slot existed. The mistake is found with and without
+    // the name.
+    let text = include_str!("recordings/late-name-without-a-list-after-a-mistake.jsonl");
+    let verdict = judge_file(text);
+    assert_eq!(broken(&verdict), [(Rule::ReuseAfterFence, 1)]);
+    assert_eq!((verdict.violations[0].seq, &verdict.open[..]), (4, &[][..]));
+    assert_eq!(verdict.first_ignored_names[0].why, Misnamed::TooLate);
+    let without = judge_changed(text, |records| drop(records.remove(7)));
+    assert_eq!(without.violations[0].message, verdict.violations[0].message);
+    assert_eq!((without.ignored_names, verdict.ignored_names), (0, 1));
+    // The same goes if some uses had a wrong name before.
+    let text = include_str!("recordings/late-name-after-a-wrong-one-and-the-end-of-the-work.jsonl");
+    let verdict = judge_file(text);
+    assert_eq!((only_open(&verdict), verdict.ignored_names), (vec![], 2));
+    let text = include_str!("recordings/late-name-after-a-wrong-one-and-a-mistake.jsonl");
+    let verdict = judge_file(text);
+    assert_eq!(broken(&verdict), [(Rule::ReuseAfterFence, 1)]);
+    assert_eq!((verdict.ignored_names, &verdict.open[..]), (2, &[][..]));
+    // Only the slot that was named last fits.
+    let text = include_str!("recordings/late-name-of-an-earlier-slot.jsonl");
+    let verdict = judge_file(text);
+    assert_eq!((only_open(&verdict), verdict.ignored_names), (vec![], 1));
     // The first slot is still certain, also for other work that uses the resource.
     let verdict = judge_changed(second, |records| {
         records.splice(6..8, [FREE_A.to_owned(), B.to_owned()]);
@@ -2599,6 +2686,22 @@ fn another_name_after_the_submission_without_a_list_is_counted_and_changes_nothi
 }
 
 #[test]
+fn a_name_without_a_list_is_only_about_the_last_work() {
+    // Work before that, or on another queue, uses the resource and has no name. The mistake
+    // is about that.
+    let texts = [
+        include_str!("recordings/same-name-again-after-the-submission.jsonl"),
+        include_str!("recordings/same-name-again-after-discarded-work.jsonl"),
+        include_str!("recordings/changed-slot-before-the-submission.jsonl"),
+    ];
+    for (n, text) in texts.into_iter().enumerate() {
+        let verdict = judge_file(text);
+        assert_eq!(broken(&verdict), [(Rule::ReuseAfterFence, 1)], "{n}");
+        assert_eq!((verdict.ignored_names, &verdict.open[..]), (0, &[][..]));
+    }
+}
+
+#[test]
 fn a_lost_slot_is_described_by_what_became_of_it() {
     let told = |verdict: &Verdict| {
         assert_eq!((verdict.ignored_names, verdict.lost_slots_named), (0, 1));
@@ -2619,7 +2722,28 @@ fn a_lost_slot_is_described_by_what_became_of_it() {
         message.contains("and the memory belongs to another r1 now, so"),
         "{message}"
     );
+    // The resource has got only the second half again, and the place that is named belongs to
+    // another one.
+    let text = include_str!("recordings/lost-slot-of-which-another-has-the-first-half.jsonl");
+    let message = told(&judge_file(text));
+    assert!(
+        message.contains("and the memory belongs to r7 now, so"),
+        "{message}"
+    );
+    // Its slot begins before that place.
+    let message = told(&judge_changed(text, |records| {
+        records[3] = records[3].replace(r#""offset":65536"#, r#""offset":131072"#);
+        for i in [0, 1, 5] {
+            records[i] = records[i].replace(r#""offset":0"#, r#""offset":65536"#);
+        }
+        records[2] = records[2].replace(r#""bytes":65536"#, r#""bytes":131072"#);
+    }));
+    assert!(message.contains("belongs to r7 now, so"), "{message}");
+    // Nobody has the first half.
+    let message = told(&judge_changed(text, |records| drop(records.remove(2))));
+    assert!(message.contains("in another slot now, so"), "{message}");
     // The resource has got the memory again itself, as part of a larger slot.
+    let text = include_str!("recordings/lost-slot-and-the-same-id.jsonl");
     let message = told(&judge_changed(text, |records| {
         records.remove(4);
         records[4] = records[4].replace("65536", "131072");

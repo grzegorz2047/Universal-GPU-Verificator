@@ -32,22 +32,24 @@ mod plan;
 ///   lists with the same number, each finishes one list, in the order of the submissions,
 ///   and only [perhaps](BackendOp::PerhapsFinished) the others, too. A single one for
 ///   several lists is known to the code as the end of all, but the others are only certain
-///   to be [finished](BackendOp::FenceReached) if work with another number is finished on
-///   the queue later and the recording lost no records. Else another completion can be
-///   missing.
+///   to be [finished](BackendOp::FenceReached) if later work on the queue is finished before
+///   the recording ends or the number is used again, and the recording lost no records. Else
+///   another completion can be missing.
+/// * Lists count as one submission only if they follow each other on the queue. If the number
+///   is used again after its earlier work was finished, in the order of the queue, and after
+///   a completion that came when all of it was submitted, the new work has nothing to do with
+///   it. If `delay_ns` was measured, it can still name the earlier work.
 /// * If later work has the same number while the earlier work still runs, `delay_ns` tells
 ///   which work a completion is about: the submissions have to be at least 1 ms apart, and
 ///   the time may be off by a quarter of the distance. The times have to make sense
 ///   together: they name the submissions one after the other without a gap, and none more
-///   often than it has lists. If they do not, or tell nothing, the completions are counted
-///   as if all lists had been submitted together. Nothing was measured if no work took 1 µs.
+///   often than it has lists. Nothing was measured if no work took 1 µs.
+/// * If the times do not make sense, or tell nothing, each completion only finishes one more
+///   list for certain, and perhaps everything that was submitted before it.
 /// * The time can also be that from the first of several lists. So if no completion names the
-///   last submissions, the last one before it perhaps means them, too. It means them for
-///   certain if it is the only one, they follow each other on the queue, work with another
-///   number is finished later, and the recording lost no records.
-/// * If a program reads its fences newest first, work with another number is finished before
-///   the last completion of earlier work comes. So that says nothing about the end of the
-///   earlier work as long as such a completion still follows.
+///   last lists of a submission, the last one before it perhaps means them, too. It means them
+///   for certain if it is the only one, later work is finished, and the recording lost no
+///   records.
 /// * Zeroing and waits between queues are not derived. So nothing is said about reads
 ///   of old contents or about writes that do not wait for earlier work.
 /// * [`Stage::Finish`] comes at the end if the recording contains
