@@ -713,12 +713,15 @@ fn a_dead_slot_does_not_excuse_the_loss_of_a_living_pinned_one() {
 }
 
 #[test]
-fn a_use_after_a_cancelled_move_belongs_to_the_slot_that_is_left() {
-    assert_eq!(reuse(&[A, MOVED, FREE_MOVED, USED, WORK, FREE_A, B]), 1);
-    assert_eq!(
-        reuse(&[A, MOVED, FREE_MOVED, USED, WORK, DONE, FREE_A, B]),
-        0
-    );
+fn after_a_cancelled_move_it_is_open_if_the_old_slot_is_meant() {
+    // Perhaps it only stays until older work is done, and the resource gets another one.
+    let start = [A, MOVED, FREE_MOVED, USED];
+    let early = [&start[..], &[WORK, FREE_A, B]].concat();
+    assert_eq!(reuse_or_open(&early), BY_SLOT);
+    let named = [&start[..], &[IN_A, WORK, FREE_A, B]].concat();
+    assert_eq!(reuse(&named), 1);
+    let right = [&start[..], &[WORK, DONE, FREE_A, B]].concat();
+    assert_eq!(reuse(&right), 0);
 }
 
 #[test]
@@ -846,6 +849,37 @@ fn memory_that_comes_after_the_submission_is_open_unless_it_is_named() {
     // Not even the work explains this.
     let free = at(7_100, FREE_A);
     assert_eq!(rule_3(&[USED, WORK, A, DEAD, &late, &free]), Broken(1));
+}
+
+#[test]
+fn a_program_may_look_for_all_memory_at_the_submission() {
+    // The resource had a slot when the use was recorded, but the program did not tie it to
+    // the work.
+    let start = [A, USED, FREE_A, B, WORK];
+    let refused = r#"{"type":"out-of-memory","requested_bytes":65536}"#;
+    assert_eq!(reuse(&start), 1);
+    let moved = [&start[..], &[MOVED]].concat();
+    assert_eq!(reuse_or_open(&moved), BY_SLOT);
+    let dropped = [&start[..], &[refused]].concat();
+    assert_eq!(reuse_or_open(&dropped), BY_SLOT);
+    // It gets the new slot for something else.
+    let later = [&start[..], &[USED, MOVED]].concat();
+    assert_eq!(reuse(&later), 1);
+    // And with a name, it is certain again.
+    assert_eq!(reuse(&[&moved[..], &[IN_MOVED]].concat()), 0);
+    let named = [A, USED, IN_A, FREE_A, B, WORK, MOVED];
+    assert_eq!(reuse(&named), 1);
+}
+
+#[test]
+fn memory_that_comes_after_another_submission_can_have_another_reason() {
+    let used = in_list(1, USED);
+    let (work_1, other) = (in_list(1, WORK), in_list(2, NEXT));
+    let on_1 = other.replace(r#""queue":0"#, r#""queue":1"#);
+    let early = [&used, &on_1, A, &work_1, FREE_A, B];
+    assert_eq!(as_it_is(&early), BY_SLOT);
+    let early = [&used, A, &on_1, &work_1, FREE_A, B];
+    assert_eq!(as_it_is(&early), Broken(1));
 }
 
 #[test]

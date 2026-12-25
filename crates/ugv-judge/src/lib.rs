@@ -21,17 +21,20 @@
 //!   destroying a resource or a heap while a queue uses it; zeroing memory that
 //!   other work uses, or writing memory that is still being zeroed, without one
 //!   waiting for the other. A check is counted each time used memory gets a new
-//!   resource or is zeroed. Also broken by a write that does not wait for a read of
-//!   the same resource on another queue, as the reader may then see the new contents.
-//!   It is reported once for every read, and each write after a read on another queue
-//!   is a check. Recorded uses and pinned resources are part of this rule, too, see
+//!   resource or is zeroed. Also broken by a write that does not wait for a read or a
+//!   write of the same resource on another queue, as the reader may then see the new
+//!   contents, or the last writer may be the wrong one. It is reported once for every
+//!   earlier read or write, and each write after one on another queue is a check. Recorded uses and pinned resources are part of this rule, too, see
 //!   below.
 //! * **Rule 2** counts every wrong read that the fake GPU reports, also in memory
 //!   that was never reused: a queue that does not wait for an upload on another
 //!   one reads the wrong contents either way. A check is counted for each read of
 //!   reused memory.
-//! * **Rule 3** measures from the death of a resource, or from the moment a fence
-//!   covers the last work that used its slot. Time that passes while a call into
+//! * **Rule 3** measures from the death of a slot, or from the moment a fence covers the
+//!   last work that used it. [`ResourceEnded`](ugv_trace::Outcome::ResourceEnded) means
+//!   the newest slot that is not dead, and
+//!   [`ResourceRevived`](ugv_trace::Outcome::ResourceRevived) the newest one. The rule
+//!   is skipped if a recording does not say what the work uses. Time that passes while a call into
 //!   the code is open does not count, because the harness cannot run maintenance
 //!   then. Work without a later fence is never held against the code. While a
 //!   resource is pinned it may stay, whatever the code has reported, and the time
@@ -51,9 +54,10 @@
 //!
 //! Work uses a resource from the moment when the use is recorded, not only from the
 //! submission. A use begins with [`FirstUse`](ugv_trace::Input::FirstUse) or
-//! [`WholeUpload`](ugv_trace::Input::WholeUpload) and ends with the next
-//! [`Submitted`](ugv_trace::Input::Submitted) of its queue, from where the fences
-//! count, or with [`Discarded`](ugv_trace::Input::Discarded).
+//! [`WholeUpload`](ugv_trace::Input::WholeUpload) and belongs to a command list. It ends
+//! with the first [`Submitted`](ugv_trace::Input::Submitted) of that list, from where the
+//! fences count, or with [`Discarded`](ugv_trace::Input::Discarded). A list that is
+//! submitted again uses the same memory again. In between it holds nothing.
 //!
 //! In a replay, what the resource has when the code is done with the use must not be
 //! destroyed before the submission, also not in a maintenance step that comes in the
@@ -82,7 +86,22 @@
 //!
 //! In a recording, a slot may be freed early. The mistake is to give the memory to
 //! another resource, whether before the submission or after it but before the fence.
-//! [`play_back`](ugv_core::play_back) says which slot a use belongs to.
+//! [`play_back`](ugv_core::play_back) says which slot a use belongs to. A slot that is
+//! given away before the submission is one violation, no matter how often it is used.
+//!
+//! ## Open cases
+//!
+//! Some recordings do not say which list or which slot a use means. Then the judge looks
+//! at every reading that makes sense. Work that only perhaps uses a slot explains why the
+//! slot is kept, like any other work. What would be a violation with it is an open case:
+//! it is counted in [`Verdict::open`] and described in [`Verdict::open_cases`], together
+//! with what would settle it, and does not change the [`Status`]. If the same slot turns
+//! out to be a violation for another reason, the open case is dropped.
+//!
+//! A replay has open cases only for a `ResourceEnded` that comes when a new resource has
+//! the same id: as long as both have a slot that is not dead, either can be meant.
+//! Until there is a report for each, rule 3 blames nobody for them, and the dead memory
+//! is not compared with the figures.
 //!
 //! ## Pinned resources
 //!
@@ -134,15 +153,17 @@
 //!
 //! * A pin can be recorded a moment before the code hears of it, while another
 //!   thread frees the resource. So a pin that arrives when the resource is dead, or
-//!   covered or released and not used again, counts only after the code has revived
-//!   the resource or given it a slot when it had none.
+//!   covered or released and not used again, counts only once the code knows that the
+//!   resource is wanted: it has revived the resource, or given it a slot when it had
+//!   none, or submitted a list with a use that is newer than the end of the resource.
 //! * Nothing tells where a move or the shutdown begins. If a pinned resource loses
 //!   its slot, it has been moved if it gets another one before the application does
 //!   anything with this resource again. It was the shutdown if the application does
 //!   nothing at all any more, with or without the content `shutdown`. Finished
 //!   fences, refusals of memory and maintenance do not count as something that the
 //!   application does. In all other cases, the rule is broken. The violation has the
-//!   time at which the slot was freed.
+//!   time at which the slot was freed. If the recording is cut off or lost records, a
+//!   slot that is still missing at the end is an open case.
 //!
 //! # What the judge does not see
 //!
@@ -160,8 +181,6 @@
 //!   that are always zero count as not reported.
 //! * [`ZeroingIssued`](ugv_trace::Outcome::ZeroingIssued) reports are not compared
 //!   with the copies. A copy that is missing shows up as a wrong read.
-//! * Which of several dead slots of one resource a revival means. All are taken
-//!   to be alive again.
 //! * A pinned resource that is freed and gets a new, empty slot within the same
 //!   call, because that looks like a move. The same goes for one that has two slots
 //!   and loses the one that matters.
@@ -173,7 +192,9 @@
 //!   uses a resource ends its recorded use, also one from a maintenance step. If the
 //!   recorded work comes later, memory that is freed in between is not noticed.
 //! * A leak of a resource with a use that the code may have recorded but did not, as
-//!   long as nothing more is submitted or discarded on that queue.
+//!   long as nothing more is submitted or discarded in that list.
+//! * A resource that is missing when a list is submitted again in a replay, if the code
+//!   leaves it out. The fake GPU only sees what the submission names.
 //! * A resource that is destroyed while recorded work uses it and gets new memory for
 //!   a second use before the same submission. It looks like a move.
 //! * A revival after the slot is gone, as long as the code does not use the old
@@ -187,7 +208,14 @@
 //!
 //! * Rule 2, and zeroing and writes that do not wait for a read in rule 1: the
 //!   recording does not say what waits for what.
-//! * Heaps destroyed too early, because freeing may come before the fence.
+//! * Heaps destroyed too early, because freeing may come before the fence. The same goes
+//!   for a slot that was freed before the submission if its heap is destroyed before
+//!   anybody else gets the memory.
+//! * Memory that is given away between two completions with the same `submission`. The
+//!   first one counts as the end of everything that was submitted with this number until
+//!   then.
+//! * A `slot-used` that names a slot which the resource does not have, or a list without
+//!   a use of the resource. It is ignored.
 //! * The memory figures of snapshots. They are compared in a replay only.
 //! * If the recording does not say what a submission uses, everything allocated at
 //!   that time counts as used. Code that reuses memory at once because it knows
@@ -196,13 +224,8 @@
 //! * What is left at the end of a recording without an end record, or that lost
 //!   records. The content `shutdown` does not count then. Lost records can also make
 //!   correct code look wrong, so read the other violations with care.
-//! * A resource that was dead, covered or released when a use of it was recorded, and
-//!   that got another slot before the submission, although the work uses the old one.
-//!   The code may not have heard of the use when it gave the old one up.
-//! * A leak of a resource with a recorded use, if the work was thrown away and
-//!   `discarded` was not recorded.
-//! * A pinned resource that was dead already when it was pinned, or that is freed
-//!   after the last input of the application.
+//! * A pinned resource that was dead already when it was pinned and that nobody used
+//!   after that, or one that is freed after the last input of the application.
 //! * Pins, if `contains` does not list `resources`: then some `unpinned` could be
 //!   missing. Without `submissions` or `fences`, rule 1 is skipped as a whole.
 //! * A pinned resource that is freed and later gets a new slot because of a use, if

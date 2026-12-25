@@ -141,8 +141,14 @@ fn a_use_belongs_to_the_slot_at_the_time_of_the_use_or_to_the_next_one() {
         // Perhaps the work was thrown away, and then the slot freed.
         ("get-a use free-a submit", "1", "1?"),
         ("use get-a free-a submit", "1", "1?"),
-        // A move that was cancelled.
-        ("get-a get-b free-b use free-a submit", "1", "1?"),
+        // A move that was cancelled, or the first slot is kept only for older work.
+        ("get-a get-b free-b use free-a submit", "1?", "1?"),
+        (
+            "get-a get-b free-b use free-a get-b submit",
+            "1? 3?",
+            "1? 3?",
+        ),
+        ("get-a get-b free-b use alive free-a submit", "1", "1?"),
         // A move after the use. The code can change the recorded work.
         ("get-a use get-b free-a submit", "1? 2?", "1? 2?"),
         ("get-a use free-a get-b submit", "1? 2?", "1? 2?"),
@@ -276,7 +282,7 @@ fn uses_end_with_the_submission_or_when_they_are_thrown_away() {
 
 #[test]
 fn each_list_has_its_own_uses() {
-    let script = "get-a get-b use:1 free-b use:2 submit:2 submit:1";
+    let script = "get-a get-b use:1 free-b use:2 in-a:2 submit:2 submit:1";
     assert_eq!(used(script), ["1", "2"]);
     let script = "get-a use:1 use:2 discard:1 submit:2 submit:1";
     assert_eq!(used(script), ["1", ""]);

@@ -1,7 +1,7 @@
 //! Uses in a recording, as [`play_back`](ugv_core::play_back) found them, and what the
 //! recording leaves open.
 
-use super::{About, Heap, State, Work};
+use super::{About, Flying, Heap, State, Work};
 use crate::points::Points;
 use crate::{Rule, Violation};
 use std::collections::{BTreeMap, BTreeSet};
@@ -174,9 +174,23 @@ impl State {
             }
         } else {
             h.used.cover(start, end);
-            h.flying.join(start, end, &uses, Points::join);
             for slot in h.slots.overlapping_mut(start, end) {
                 slot.uses.join(&uses);
+            }
+            let flying = Flying::new(used.slot, uses);
+            h.flying.join(start, end, &flying, Flying::join);
+        }
+    }
+
+    /// Notes that the wrong reuse of these slots is a violation, and no open case.
+    pub(super) fn blame_slots(&mut self, slots: impl IntoIterator<Item = PlacementId>) {
+        if !self.config.recorded {
+            return;
+        }
+        for slot in slots {
+            self.doubts.blamed.insert(slot);
+            if let Some(Some(number)) = self.doubts.open.remove(&slot) {
+                self.findings.close(Rule::ReuseAfterFence, number);
             }
         }
     }
@@ -206,10 +220,8 @@ impl State {
         let about = About::Range(heap, start, end);
         let rule = Rule::ReuseAfterFence;
         match unclear {
-            None if self.doubts.blamed.insert(slot) => {
-                if let Some(Some(number)) = self.doubts.open.remove(&slot) {
-                    self.findings.close(rule, number);
-                }
+            None if !self.doubts.blamed.contains(&slot) => {
+                self.blame_slots([slot]);
                 self.broken(rule, about, &[work], Some(resource), message);
             }
             Some(why) if !self.doubts.reported(slot) => {
