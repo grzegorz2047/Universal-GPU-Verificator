@@ -94,6 +94,8 @@ struct Tap<W: Write + Send + 'static> {
     last_step: AtomicU64,
     /// What the code under test recorded itself.
     logged: Count,
+    /// Held while the code records an input, and while a snapshot is recorded.
+    logging: Mutex<()>,
 }
 
 #[derive(Default)]
@@ -169,6 +171,10 @@ impl<W: Write + Send + 'static> Tap<W> {
         if *input == Input::Maintenance {
             self.last_step.store(now, Ordering::SeqCst);
         }
+    }
+
+    fn logging(&self) -> MutexGuard<'_, ()> {
+        self.logging.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     fn submissions(&self, queue: QueueId) -> MutexGuard<'_, Submissions> {
@@ -320,6 +326,7 @@ pub fn run_and_record<W: Write + Send + 'static>(
         queues: (0..queues).map(|_| Mutex::default()).collect(),
         last_step: AtomicU64::new(0),
         logged: Count::default(),
+        logging: Mutex::default(),
     });
     let journal = Arc::new(Journal::new(clock.clone(), vec![tap.clone()]));
     let backend = Arc::new(FakeBackend::new(
@@ -341,8 +348,10 @@ pub fn run_and_record<W: Write + Send + 'static>(
         inputs: InputLog::new({
             let (tap, clock, backend) = (tap.clone(), clock.clone(), backend.clone());
             Arc::new(move |input| {
+                let logging = tap.logging();
                 tap.logged.add(input);
                 tap.record(clock.now(), input);
+                drop(logging);
                 if *input == Input::Maintenance {
                     backend.fix_fences(true);
                 }
@@ -411,6 +420,9 @@ struct Live<'a, W: Write + Send + 'static> {
 /// How often waiting threads look again.
 const POLL: Duration = Duration::from_micros(200);
 
+/// How often a snapshot is tried until no input comes in between.
+const SNAPSHOT_TRIES: u32 = 1000;
+
 impl<W: Write + Send + 'static> Live<'_, W> {
     fn play(&self, thread: usize, tasks: &[Task]) {
         // Even if this thread panics, the others must not wait for it forever.
@@ -468,17 +480,32 @@ impl<W: Write + Send + 'static> Live<'_, W> {
             // can be past the mark in a step that began before it.
             if self.tap.last_step.load(Ordering::SeqCst) >= snapshots * config.snapshot_ns {
                 snapshots += 1;
-                let memory = self.subject.memory();
-                self.journal
-                    .add(Observed::Outcome(Outcome::Snapshot(Snapshot {
-                        streamed_bytes: self.streamed_bytes.load(Ordering::SeqCst),
-                        heap_bytes: memory.heap_bytes,
-                        dead_bytes: memory.dead_bytes,
-                        free_bytes: memory.free_bytes,
-                    })));
+                self.snapshot();
             }
             // A step that took too long is not made up for.
             step = (step + 1).max(self.clock.now() / config.step_ns);
+        }
+    }
+
+    /// If the code recorded an input since it was asked, the answer is from before that
+    /// input, and the snapshot would come after it. Then this asks again.
+    fn snapshot(&self) {
+        for tries in 1.. {
+            let before = self.tap.logged.get();
+            let memory = self.subject.memory();
+            let logging = self.tap.logging();
+            if self.tap.logged.get() != before && tries < SNAPSHOT_TRIES {
+                continue;
+            }
+            self.journal
+                .add(Observed::Outcome(Outcome::Snapshot(Snapshot {
+                    streamed_bytes: self.streamed_bytes.load(Ordering::SeqCst),
+                    heap_bytes: memory.heap_bytes,
+                    dead_bytes: memory.dead_bytes,
+                    free_bytes: memory.free_bytes,
+                })));
+            drop(logging);
+            return;
         }
     }
 }

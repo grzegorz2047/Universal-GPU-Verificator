@@ -115,7 +115,7 @@ stay for work that is recorded and not submitted, and nothing would tell.
 
 With `uses`, a use counts from its record on, not only from the submission. If the slot is
 freed before the submission, the memory still must not go to another resource before the
-fence. A new resource with the same `id` counts as another resource. For this, the judge
+fence, and its heap must not be destroyed before the submission. A new resource with the same `id` counts as another resource. For this, the judge
 has to know two things: which work the use is part of, and which slot it means.
 
 #### Command lists
@@ -147,8 +147,10 @@ or look for memory only when the work is submitted. If yours does any of this, w
 
 * It counts for all uses of this resource in the list since the last `slot-used` for it.
 * If there are none, your program has changed the recorded work: the list uses this slot
-  now, and not the one named last.
-* It may come at any time, even after the `submitted`, but before the slot is freed.
+  now, and not the one named last. Record such a change before the `submitted`. After it,
+  it means the next submission of the list.
+* The first one for a use may come at any time, even after the `submitted`, but before the
+  slot is freed.
 
 #### What is left open
 
@@ -158,15 +160,29 @@ that is not a violation. It is an **open case**, and the report says how many th
 each rule. This happens if
 
 * a use has no `list`, and its slot is freed before the next submission on the queue: maybe
-  the work was thrown away, and something else was submitted;
+  the work was thrown away, and something else was submitted. A `slot-used` does not
+  settle this;
 * uses without `list` were `discarded`, and the next `submitted` on the queue has no `list`
   either: maybe only some of them were thrown away, or all were submitted after all;
 * records with and without `list` are mixed on one queue;
 * there is no `slot-used`, and the resource gets another slot between the use and the
-  submission, or was dead, covered or released when the use was recorded;
+  submission, or lost its newest one before the use and still has an older one;
+* there is no `slot-used`, and the resource has a slot when the use is recorded, but was
+  dead, covered or released, and no `resource-revived` follows;
+* there is no `slot-used`, the slot is freed before the submission, and right after the
+  submission the resource gets another one or memory is refused;
 * there is no `slot-used`, the resource has no slot when the use is recorded, and before it
-  gets one, memory is refused, something else is recorded about the resource, or the work
+  gets one, memory is refused, something else is recorded about the resource, or any work
   is submitted.
+
+So a program that never has two lists open and keeps its slots until the submission needs
+neither field. For all others they are worth it: in 200,000 careless programs of a test,
+92,539 recordings with both fields contained a broken rule, and every one was found. With
+`list` alone, 53,221 of 92,458 were certain and the others open; with neither, 24,825 of
+61,123. No correct program was blamed in any of the three.
+
+A use that the program left out for lack of memory looks like one without a `slot-used`,
+so it can remain an open case.
 
 Two resources on the same memory at the same time, such as temporary render targets that
 take turns, are **not supported yet**, even if the work is in order: rule 4 calls every

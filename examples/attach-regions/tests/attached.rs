@@ -378,9 +378,11 @@ enum Moment {
     AfterStep,
     /// A heap was refused, and there is memory again soon.
     AfterRefusal,
+    /// The allocator has said how much memory it has, and the snapshot is not recorded yet.
+    AfterReport,
 }
 
-/// Holds up the thread that comes to the moment, every so many times.
+/// Holds up the first thread that comes to the moment, and then one every so many times.
 #[derive(Clone)]
 struct Hold {
     moment: Moment,
@@ -465,7 +467,9 @@ impl Subject for HeldSubject {
         self.0.records_inputs()
     }
     fn memory(&self) -> MemoryReport {
-        self.0.memory()
+        let report = self.0.memory();
+        self.1.at(Moment::AfterReport);
+        report
     }
     fn finish(&self) {
         self.0.finish();
@@ -513,6 +517,7 @@ fn a_replay_repeats_a_live_run_with_threads_that_are_held_up() {
         (small, Moment::BeforeSignal, 7, us(5000)),
         (small, Moment::AfterStep, 2, us(9000)),
         (large, Moment::AfterRefusal, 1, us(400)),
+        (small, Moment::AfterReport, 2, us(50_000)),
     ];
     thread::scope(|scope| {
         for (config, moment, every, pause) in moments {
@@ -523,13 +528,16 @@ fn a_replay_repeats_a_live_run_with_threads_that_are_held_up() {
                     moment,
                     every,
                     pause,
-                    count: Arc::default(),
+                    // The first time counts.
+                    count: Arc::new(AtomicU64::new(every - 1)),
                     held: held.clone(),
                 });
                 let checker = Checker::new(&target, config, None, rules).unwrap();
                 let run = LiveRun::record(&checker, 3).unwrap();
                 let held = held.load(Ordering::SeqCst);
-                assert!(held >= 5, "{moment:?}: {held} times");
+                // There is only one snapshot.
+                let least = if moment == Moment::AfterReport { 1 } else { 5 };
+                assert!(held >= least, "{moment:?}: {held} times");
                 let checker = Checker::new(&RegionTarget, config, None, rules).unwrap();
                 let compared = run.compare(&checker, 0).unwrap();
                 assert_same(&run, &compared, &format!("held-{moment:?}"));
