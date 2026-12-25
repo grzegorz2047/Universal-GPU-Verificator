@@ -1001,9 +1001,29 @@ fn memory_that_was_given_away_counts_although_the_heap_is_gone() {
     );
     let records = [created, A, USED, FREE_A, B, FREE_B, gone, WORK];
     assert_eq!(reuse(&records), 1);
-    // A new heap with the same id has nothing to do with it.
-    let records = [created, A, USED, FREE_A, gone, created, WORK, B];
-    assert_eq!(reuse(&records), 0);
+}
+
+#[test]
+fn work_that_is_submitted_after_its_heap_is_gone_breaks_the_rule() {
+    let created = r#"{"type":"heap-created","heap":0,"bytes":65536}"#;
+    let gone = r#"{"type":"heap-destroyed","heap":0,"bytes":65536}"#;
+    let start = [created, A, USED, IN_A, FREE_A, gone];
+    let with = |records: &[&str]| reuse(&[&start[..], records].concat());
+    assert_eq!(with(&[WORK]), 1);
+    // Another heap with the same number does not help, with or without something in it.
+    assert_eq!(with(&[created, WORK, DONE, B]), 1);
+    assert_eq!(with(&[created, B, WORK]), 1);
+    // One mistake, although it is submitted twice.
+    assert_eq!(with(&[WORK, NEXT]), 1);
+    assert_eq!(with(&[THROWN_AWAY, WORK]), 0);
+    // It is not certain without a list, or if the resource gets another slot.
+    assert_eq!(without_lists(&[&start[..], &[WORK]].concat()), BY_LIST);
+    let moved = [created, A, USED, FREE_A, gone, created, MOVED, WORK];
+    assert_eq!(reuse_or_open(&moved), BY_SLOT);
+    assert_eq!(reuse(&[&moved[..], &[IN_MOVED]].concat()), 0);
+    // Submitted and finished before.
+    let right = [created, A, USED, WORK, DONE, FREE_A, gone];
+    assert_eq!(reuse(&right), 0);
 }
 
 // Which slot dies, and which one comes back

@@ -544,6 +544,7 @@ impl State {
                 offset,
                 bytes,
                 taken_by,
+                heap_gone,
                 unclear,
             } => {
                 let used = UsedSlot {
@@ -552,6 +553,7 @@ impl State {
                     resource,
                     range: (heap, offset, end_of(offset, bytes)),
                     taken_by,
+                    heap_gone,
                     unclear,
                 };
                 self.uses_slot(used, note);

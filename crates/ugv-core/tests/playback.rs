@@ -340,7 +340,15 @@ fn it_is_told_who_got_the_memory_before_the_submission() {
         Some(1)
     );
     // A heap that goes takes the memory with it, but does not hide who had it.
-    assert_eq!(taken(&format!("{start} destroy {end}")), []);
+    let gone = |script: &str| {
+        let mut ops = ops(script).into_iter();
+        ops.any(|op| matches!(op, BackendOp::UsesSlot { heap_gone, .. } if heap_gone))
+    };
+    let destroyed = format!("{start} destroy {end}");
+    assert_eq!(taken(&destroyed), [(None, None)]);
+    assert!(gone(&destroyed));
+    assert!(!gone(&format!("{start} other-gets-a destroy {end}")));
+    assert!(!gone(&format!("{start} {end} destroy")));
     assert_eq!(
         taken(&format!("{start} other-gets-a destroy {end}")),
         [(Some(2), None)]

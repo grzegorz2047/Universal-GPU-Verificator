@@ -71,6 +71,7 @@ pub(super) struct UsedSlot {
     /// The heap, the start and the end.
     pub range: (HeapId, u64, u64),
     pub taken_by: Option<ResourceId>,
+    pub heap_gone: bool,
     pub unclear: Option<Unclear>,
 }
 
@@ -155,11 +156,21 @@ impl State {
             }
             return;
         }
+        if used.heap_gone {
+            // Another heap may have the number now.
+            self.memory_is_gone(&used, "the heap destroyed");
+            return;
+        }
         if let Some(h) = self.heaps.get_mut(&heap) {
             h.region(start, end).push_use(note, access);
         }
         if let Some(other) = used.taken_by {
-            self.memory_was_given_away(&used, other);
+            let new = if other == used.resource {
+                "another "
+            } else {
+                ""
+            };
+            self.memory_is_gone(&used, &format!("{new}{other} has got the memory"));
             return;
         }
         let Some(h) = self.heaps.get_mut(&heap) else {
@@ -195,7 +206,7 @@ impl State {
         }
     }
 
-    fn memory_was_given_away(&mut self, used: &UsedSlot, other: ResourceId) {
+    fn memory_is_gone(&mut self, used: &UsedSlot, how: &str) {
         let &UsedSlot {
             work,
             slot,
@@ -205,7 +216,6 @@ impl State {
             ..
         } = used;
         let (queue, point) = work;
-        let new = if other == resource { "another " } else { "" };
         let does = if unclear.is_some() {
             "perhaps uses"
         } else {
@@ -214,7 +224,7 @@ impl State {
         let message = move || {
             format!(
                 "{queue} #{point} {does} {resource} at {start:#x}..{end:#x} of {heap}, but this \
-                 slot was freed before the submission, and {new}{other} has got the memory"
+                 slot was freed before the submission, and {how}"
             )
         };
         let about = About::Range(heap, start, end);

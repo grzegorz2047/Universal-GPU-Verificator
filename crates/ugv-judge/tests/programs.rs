@@ -1,5 +1,5 @@
 //! Recordings of random programs. Each program knows for itself whether memory was in use
-//! when somebody else got it.
+//! when somebody else got it, or was gone when work was submitted.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
@@ -44,7 +44,7 @@ struct Slot {
     place: (u64, u64),
     freed: bool,
     dead: bool,
-    /// Somebody else has got the memory.
+    /// Somebody else has got the memory, or the heap was destroyed.
     taken: bool,
 }
 
@@ -311,6 +311,9 @@ impl Program {
         }
         if self.heaps[&place.0].iter().all(Option::is_none) && self.one_in(3) {
             self.heaps.remove(&place.0);
+            for slot in &mut self.slots {
+                slot.taken |= slot.place.0 == place.0;
+            }
             self.outcome(Outcome::HeapDestroyed {
                 heap: HeapId(place.0),
                 bytes: PLACES * UNIT,

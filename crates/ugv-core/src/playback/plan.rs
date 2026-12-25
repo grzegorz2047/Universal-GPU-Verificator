@@ -690,10 +690,6 @@ impl Notes {
             let submission = &self.submissions[s];
             let at = submission.at;
             let slot = &self.slots[index(placement)];
-            // If nobody got the memory before the heap was destroyed, nobody will.
-            if slot.heap_gone < at {
-                continue;
-            }
             let taken_by = slot.taken.filter(|(when, _)| *when < at);
             let op = BackendOp::UsesSlot {
                 queue: submission.queue,
@@ -704,6 +700,7 @@ impl Notes {
                 offset: slot.offset,
                 bytes: slot.bytes,
                 taken_by: taken_by.map(|(_, by)| by),
+                heap_gone: slot.heap_gone < at,
                 unclear,
             };
             plan.add(at.max(slot.since), op);

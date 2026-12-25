@@ -188,6 +188,9 @@ pub enum BackendOp {
         /// The resource that got the memory between the release of the slot and the
         /// submission.
         taken_by: Option<ResourceId>,
+        /// The heap was destroyed between the release of the slot and the submission, and
+        /// nobody had got the memory before.
+        heap_gone: bool,
         /// Why it is not certain.
         unclear: Option<Unclear>,
     },

@@ -85,7 +85,8 @@
 //! with the same id is another one: it neither takes over nor ends a use of the old one.
 //!
 //! In a recording, a slot may be freed early. The mistake is to give the memory to
-//! another resource, whether before the submission or after it but before the fence.
+//! another resource, whether before the submission or after it but before the fence, or
+//! to destroy the heap before the submission.
 //! [`play_back`](ugv_core::play_back) says which slot a use belongs to. A slot that is
 //! given away before the submission is one violation, no matter how often it is used.
 //!
@@ -208,9 +209,8 @@
 //!
 //! * Rule 2, and zeroing and writes that do not wait for a read in rule 1: the
 //!   recording does not say what waits for what.
-//! * Heaps destroyed too early, because freeing may come before the fence. The same goes
-//!   for a slot that was freed before the submission if its heap is destroyed before
-//!   anybody else gets the memory.
+//! * Heaps destroyed after the submission but before the fence, because freeing may come
+//!   before the fence.
 //! * Memory that is given away between two completions with the same `submission`. The
 //!   first one counts as the end of everything that was submitted with this number until
 //!   then.
