@@ -108,7 +108,7 @@ fn a_wrong_name_of_a_slot_is_told() {
         told.contains("WARNING: 100 records `slot-used` are wrong"),
         "{told}"
     );
-    assert!(told.contains(" more\n"), "{told}");
+    assert!(told.contains("… and 90 more\n"), "{told}");
 
     // Nothing is said about recordings without such records.
     let fine = concat!(

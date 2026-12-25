@@ -392,6 +392,9 @@ pub fn run_and_record<W: Write + Send + 'static>(
     let (announced, logged) = (subject.records_inputs(), tap.logged.get());
     let handed = live.handed.get();
     subject.finish();
+    // Code that does not wait for everything must not leave the replay to guess how long the
+    // rest took.
+    backend.run_until(Nanos::MAX);
     if logged == if announced { handed } else { (0, 0) } {
         Ok(LiveSummary {
             duration_ns: end,

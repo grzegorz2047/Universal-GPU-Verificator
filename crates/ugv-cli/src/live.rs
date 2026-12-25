@@ -76,7 +76,7 @@ pub struct LiveComparison {
 /// The first decision that is not the same in the live run and in its replay.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct FirstDifference {
-    /// The records of the live run around it, which is marked, or the last ones before the
+    /// The records of the live run around it, which is marked, or around the beginning of the
     /// shutdown if it made no more.
     pub live: Vec<String>,
     /// The same for the replay and its decision in that place.
@@ -232,8 +232,12 @@ impl LiveRun {
         let outcomes = outcomes.map(|r| (r.seq, r.at_ns, format!("  -> {:?}", r.what)));
         let mut all: Vec<_> = inputs.chain(outcomes).collect();
         all.sort_unstable();
-        let place = live.map(|seq| all.partition_point(|r| r.0 < seq));
         let shutdown = all.partition_point(|r| r.0 < self.shutdown_seq);
+        let at_ns = shutdown.checked_sub(1).map_or(0, |last| all[last].1);
+        // The same word as in the replay.
+        let finish = format!("{:?}", Stage::Finish);
+        all.insert(shutdown, (self.shutdown_seq, at_ns, finish));
+        let place = live.map(|seq| all.partition_point(|r| r.0 < seq));
         FirstDifference {
             live: around(&all, place, shutdown, |(seq, at, what)| {
                 line(*seq, *at, what)
@@ -356,13 +360,14 @@ impl fmt::Display for FirstDifference {
 
 impl LiveComparison {
     /// Whether the replay is close enough. None if there was nothing to compare: no
-    /// snapshot, or neither memory nor decisions in the live run.
+    /// snapshot, or neither memory nor decisions in both runs.
     pub fn fine(&self) -> Option<bool> {
         let nothing = self.heap_bytes + self.dead_bytes == 0 && self.decisions == 0;
         let close = self.heap_difference.exceeded + self.dead_difference.exceeded == 0;
         let same = [self.decisions, self.replayed_decisions] == [self.same_decisions; 2];
         let same = same || !self.records_inputs;
-        (self.snapshots > 0 && !nothing).then_some(close && same)
+        let fine = close && same;
+        (self.snapshots > 0 && !(nothing && fine)).then_some(fine)
     }
 
     /// What was asked for, without measured numbers.
@@ -404,7 +409,8 @@ impl LiveComparison {
             " of {} are the same, the replay made {}",
             self.decisions, self.replayed_decisions
         );
-        text.push_str(match (self.records_inputs, self.decisions) {
+        let decisions = self.decisions.max(self.replayed_decisions);
+        text.push_str(match (self.records_inputs, decisions) {
             (true, 0) => "\n        NOTE: the code reports none, so this check means nothing\n",
             (true, _) => "\n",
             (false, _) => " (not checked)\n",
@@ -524,6 +530,18 @@ pub(crate) mod tests {
         };
         assert_eq!(more(true).fine(), Some(false));
         assert_eq!(more(false).fine(), Some(true));
+        // Also if the live run made none at all.
+        let only = LiveComparison {
+            decisions: 0,
+            same_decisions: 0,
+            replayed_decisions: 7,
+            heap_bytes: 0,
+            dead_bytes: 0,
+            ..off(true, 0, 0)
+        };
+        assert_eq!(only.fine(), Some(false));
+        assert!(only.detail().starts_with("not as it should be"));
+        assert!(!only.text().contains("the code reports none"));
         let text = more(true).text();
         assert!(text.contains("100 of 100 are the same, the replay made 101"));
     }

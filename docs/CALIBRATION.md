@@ -180,7 +180,15 @@ intervals:
 | a heap was refused | each | 0.4 ms |
 | the memory report is made, and the snapshot is not recorded yet | every second | 50 ms |
 
-@CI@
+CI does this once on each system. After the last change, the live tests of the example were
+repeated 48 times on each, eight of them at the same time in the end:
+
+| Runs in CI | Linux | Windows | All decisions the same |
+|---|---|---|---|
+| held up as above | 288 | 288 | 576 |
+| not held up | 48 | 48 | 96 |
+| cut off while work is running | 96 | 96 | 192 |
+
 A program that is not part of the repository chose at random instead: at one kind of moment,
 15 % of the threads were held up, for any time up to 7 ms. On Linux, with 24 runs of 3 s at
 once and both configurations in turn:
@@ -241,8 +249,9 @@ test that holds up a thread there and fails without the fix.
 * Code that asks how much memory is free. The answers are not recorded. No attached code does
   this either.
 * Code that reads the clock after it has recorded an input. The replay has the recorded time,
-  and the live run is already a little later. If a limit lies in between, the decision differs.
-  This follows from the design, too. The reference implementation and the cache read the
+  and the live run is already a little later. In a maintenance step it can be the other way
+  round: a replay begins the step at the time of the last fence that it saw in the live run.
+  If a limit lies in between, the decision differs. This follows from the design, too. The reference implementation and the cache read the
   clock, but neither records its inputs.
 
 All of them count as different; nothing is left out of the comparison for them.

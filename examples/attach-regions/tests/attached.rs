@@ -358,7 +358,7 @@ fn a_replay_repeats_every_decision_of_a_live_run() {
     let compared = run.compare(&checker, 0).unwrap();
     assert_eq!(compared.fine(), Some(false), "{}", compared.text());
     // The report shows both decisions and what is around them.
-    let difference = compared.difference.unwrap();
+    let difference = compared.difference.as_ref().unwrap();
     let marked = [&difference.live, &difference.replayed].map(|lines| {
         let marked: Vec<_> = lines.iter().filter(|l| l.starts_with('>')).collect();
         assert!(marked.len() == 1 && lines.len() > 10, "{lines:?}");
@@ -366,6 +366,100 @@ fn a_replay_repeats_every_decision_of_a_live_run() {
         marked[0].split_once(" ms ").unwrap().1.to_owned()
     });
     assert_ne!(marked[0], marked[1]);
+}
+
+/// How the code shuts down.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Ending {
+    Usual,
+    /// It does not wait for the GPU, although it should.
+    Hasty,
+    /// Its shutdown contains maintenance steps, which it records like all others.
+    Thorough,
+}
+
+struct EndingSubject(Box<dyn Subject>, Ending);
+
+impl Subject for EndingSubject {
+    fn input(&self, input: &Input) {
+        self.0.input(input);
+    }
+    fn maintain(&self) {
+        self.0.maintain();
+    }
+    fn records_inputs(&self) -> bool {
+        self.0.records_inputs()
+    }
+    fn memory(&self) -> MemoryReport {
+        self.0.memory()
+    }
+    fn finish(&self) {
+        if self.1 == Ending::Thorough {
+            self.0.maintain();
+        }
+        if self.1 != Ending::Hasty {
+            self.0.finish();
+            self.0.maintain();
+        }
+    }
+}
+
+struct EndingTarget(Ending);
+
+impl Target for EndingTarget {
+    fn name(&self) -> &str {
+        "ending"
+    }
+    fn configs(&self) -> Vec<String> {
+        RegionTarget.configs()
+    }
+    fn factory(&self, config: &str, bug: Option<&str>) -> Result<Box<Factory<'static>>, String> {
+        let regions = RegionTarget.factory(config, bug)?;
+        let ending = self.0;
+        Ok(Box::new(move |harness| {
+            Box::new(EndingSubject(regions(harness), ending))
+        }))
+    }
+}
+
+/// Two command lists go to the queue together, and the second one takes much longer. The
+/// recording has to say when the first one was finished, because its memory is given back then.
+#[test]
+fn lists_that_are_submitted_together_are_finished_one_by_one_in_a_live_run() {
+    let text = r#"{"ugv":1,"contains":["resources","uses","submissions","fences"]}
+{"t":0,"type":"resource-created","id":1,"desc":{"bytes":50331648}}
+{"t":0,"type":"resource-created","id":2,"desc":{"bytes":50331648}}
+{"t":0,"type":"resource-created","id":3,"desc":{"bytes":50331648}}
+{"t":10000000,"type":"first-use","id":1,"queue":0,"kind":"view","list":1}
+{"t":10000000,"type":"first-use","id":2,"queue":0,"kind":"view","list":2}
+{"t":11000000,"type":"submitted","queue":0,"submission":1,"list":1}
+{"t":12000000,"type":"submitted","queue":0,"submission":1,"list":2}
+{"t":15000000,"type":"released","id":1}
+{"t":111000000,"type":"fence-completed","queue":0,"submission":1,"delay_ns":100000000}
+{"t":300000000,"type":"first-use","id":3,"queue":0,"kind":"view","list":3}
+{"t":300000000,"type":"discarded","queue":0,"list":3}
+{"t":512000000,"type":"fence-completed","queue":0,"submission":1,"delay_ns":500000000}
+{"t":2010000000,"type":"unpinned","id":3}
+"#;
+    let script = Recording::read(text.as_bytes()).unwrap().inputs;
+    let rules = RuleSettings::parse(RULES).unwrap();
+    let checker = Checker::new(&RegionTarget, "whole-heap", None, &rules).unwrap();
+    let run = LiveRun::of_script(&checker, &script).unwrap();
+    let compared = run.compare(&checker, 0).unwrap();
+    assert_same(&run, &compared, "together");
+    // The memory of the first list was given back before the third one asked for some.
+    let order = run
+        .recording
+        .outcomes
+        .records()
+        .iter()
+        .filter_map(|r| match r.what {
+            Outcome::SlotFreed { resource, .. } => Some((resource.0, false)),
+            Outcome::SlotAllocated { resource, .. } => Some((resource.0, true)),
+            _ => None,
+        });
+    let order: Vec<_> = order.take(4).collect();
+    assert_eq!(order, [(1, true), (2, true), (1, false), (3, true)]);
 }
 
 /// Work is still running when the application ends. The code waits for it then, which
@@ -382,12 +476,18 @@ fn the_end_of_a_live_run_is_the_same_in_its_replay() {
 {"t":2004000000,"type":"first-use","id":1,"queue":0,"kind":"view","list":2}
 {"t":2005000000,"type":"submitted","queue":0,"submission":2,"list":2}
 {"t":2012000000,"type":"released","id":1}
+{"t":2035000000,"type":"resource-created","id":3,"desc":{"bytes":65536}}
 {"t":2105000000,"type":"fence-completed","queue":0,"submission":2,"delay_ns":100000000}
 "#;
     let script = Recording::read(text.as_bytes()).unwrap().inputs;
     let rules = RuleSettings::parse(RULES).unwrap();
-    for config in RegionTarget.configs() {
-        let checker = Checker::new(&RegionTarget, &config, None, &rules).unwrap();
+    let endings = [Ending::Usual, Ending::Hasty, Ending::Thorough];
+    for (config, ending) in (0..)
+        .zip(endings)
+        .map(|(i, e)| (RegionTarget.configs()[i % 2].clone(), e))
+    {
+        let target = EndingTarget(ending);
+        let checker = Checker::new(&target, &config, None, &rules).unwrap();
         let mut run = LiveRun::of_script(&checker, &script).unwrap();
         // Otherwise this test shows nothing.
         let released = |r: &Recorded<Input>| matches!(r.what, Input::Released { .. });
@@ -397,7 +497,7 @@ fn the_end_of_a_live_run_is_the_same_in_its_replay() {
         assert!(fences.next().is_some(), "work was running at the end");
 
         let compared = run.compare(&checker, 0).unwrap();
-        assert_same(&run, &compared, &format!("end-{config}"));
+        assert_same(&run, &compared, &format!("end-{ending:?}"));
         // Two heaps, slots and uses, and the end of the resource that was released.
         assert_eq!((compared.decisions, compared.replayed_decisions), (7, 7));
 
@@ -409,7 +509,10 @@ fn the_end_of_a_live_run_is_the_same_in_its_replay() {
         let compared = run.compare(&checker, 0).unwrap();
         assert_eq!((compared.same_decisions, compared.decisions), (6, 6));
         assert_eq!(compared.fine(), Some(false), "{}", compared.text());
-        let difference = compared.difference.unwrap();
+        let difference = compared.difference.as_ref().unwrap();
+        // It does not look as if the shutdown had made another decision.
+        let shutdown = |lines: &[String]| lines.iter().any(|l| l.ends_with(" ms  Finish"));
+        assert!(shutdown(&difference.live), "{}", compared.text());
         let marked = |lines: &[String]| lines.iter().filter(|l| l.starts_with('>')).count();
         assert_eq!(
             (marked(&difference.live), marked(&difference.replayed)),
