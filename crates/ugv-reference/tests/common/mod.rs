@@ -1,6 +1,7 @@
-//! What several test files use. The two examples include `watch` and `nonsense`, too.
+//! What several test files use. The two examples include `again`, `nonsense` and `watch`, too.
 #![allow(dead_code)] // not every test file uses everything
 
+pub mod again;
 pub mod nonsense;
 pub mod watch;
 

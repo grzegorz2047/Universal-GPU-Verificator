@@ -1,6 +1,8 @@
 //! The region allocator keeps the rules that apply to it.
 
 // The same as for the reference implementation.
+#[path = "../../../crates/ugv-reference/tests/common/again.rs"]
+mod again;
 #[path = "../../../crates/ugv-reference/tests/common/nonsense.rs"]
 mod nonsense;
 #[path = "../../../crates/ugv-reference/tests/common/watch.rs"]
@@ -619,5 +621,15 @@ fn nonsense_does_no_harm() {
             watch::assert_clean(&found, &format!("{config}, seed {seed}"));
             assert!(found.seen.placed > 10, "{config}, seed {seed}: {found:?}");
         }
+    }
+}
+
+/// A list that is recorded anew does not repeat what it did before, also if there is no
+/// memory for the new work.
+#[test]
+fn old_work_is_not_sent_again() {
+    for config in RegionTarget.configs() {
+        let factory = RegionTarget.factory(&config, None).unwrap();
+        again::assert_old_work_is_gone(&*factory, &config);
     }
 }

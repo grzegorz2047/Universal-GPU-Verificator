@@ -350,6 +350,16 @@ impl Books {
         }
     }
 
+    /// A command list gets something. If it was submitted, it was reset before this, and
+    /// what was in it is gone, also if nothing new comes in for lack of memory.
+    fn begin(&mut self, queue: usize, list: Option<ListId>) {
+        if let Some(list) = self.queues[queue].lists.get_mut(&list)
+            && std::mem::take(&mut list.submitted)
+        {
+            list.uses.clear();
+        }
+    }
+
     /// A command list uses a resource. Without memory for it, the use is skipped.
     pub fn record(
         &mut self,
@@ -361,6 +371,7 @@ impl Books {
         if queue >= self.queues.len() {
             return;
         }
+        self.begin(queue, list_id);
         let Some(id) = self.name(id) else {
             return;
         };
@@ -387,9 +398,6 @@ impl Books {
             }
             r.open += 1;
             let list = self.queues[queue].lists.entry(list_id).or_default();
-            if std::mem::take(&mut list.submitted) {
-                list.uses.clear();
-            }
             let placement = slot.placement;
             list.uses.push(Use {
                 id,

@@ -122,8 +122,18 @@ impl Regions {
         }
     }
 
+    /// Notes that something is recorded into a command list. If it was submitted, it was
+    /// reset before this, and what was in it is gone.
+    pub fn begin(&mut self, queue: usize, list: Option<ListId>) {
+        if let Some(entry) = self.queues[queue].lists.get_mut(&list)
+            && std::mem::take(&mut entry.submitted)
+        {
+            entry.uses.clear();
+        }
+    }
+
     /// Notes that a command list for `queue` uses a resource, which gets memory if it has
-    /// none. Does nothing if there is no memory.
+    /// none. If there is no memory, the use is left out.
     pub fn use_resource(
         &mut self,
         id: ResourceId,
@@ -131,6 +141,8 @@ impl Regions {
         (queue, list): (usize, Option<ListId>),
         kind: AccessKind,
     ) {
+        // Before anything can go wrong: the list must not be sent with its old contents.
+        self.begin(queue, list);
         if !self.homes.contains_key(&id) && self.allocate(id, bytes, align, pool).is_err() {
             return;
         }
@@ -140,10 +152,6 @@ impl Regions {
             region.pending += 1;
             let access = Access { placement, kind };
             let entry = self.queues[queue].lists.entry(list).or_default();
-            if std::mem::take(&mut entry.submitted) {
-                // It was reset, and now it is recorded anew.
-                entry.uses.clear();
-            }
             entry.uses.push((home, access));
             self.outcomes.report(Outcome::SlotUsed {
                 resource: id,
