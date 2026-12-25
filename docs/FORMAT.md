@@ -157,6 +157,9 @@ mostly while earlier work with it still runs, only measured times can tell what 
 * If they do not, or nothing was measured, each `fence-completed` finishes only one more list
   for certain, in the order of submission. Memory that is reused before the rest is certain,
   and dead memory that stays too long, are open cases.
+  One thing cannot be noticed then: a number that is used again between two
+  `fence-completed` of one submission, after later work was finished. The first of them looks
+  like the end of all lists, and a correct program can be **blamed**.
 
 #### Command lists
 
