@@ -54,6 +54,8 @@ impl Slot {
 /// A use of a resource by a command list.
 struct Use {
     resource: ResourceId,
+    /// How many others had the id of the resource before.
+    creation: u64,
     kind: AccessKind,
     batch: usize,
     begin: usize,
@@ -99,6 +101,8 @@ struct Notes {
     /// Slots that exist, by place and by the id of the resource, the newest last.
     placed: BTreeMap<(HeapId, u64), PlacementId>,
     slots_of: BTreeMap<ResourceId, Vec<PlacementId>>,
+    /// The newest slot of each resource, even if it was freed.
+    latest: BTreeMap<ResourceId, PlacementId>,
     /// Resources whose creation was seen, with the number of others that had the id.
     created: BTreeMap<ResourceId, u64>,
     /// Resources that the code reported as dead.
@@ -111,13 +115,13 @@ struct Notes {
     lists: BTreeMap<List, usize>,
     /// Uses for which it matters what else happens to their resource.
     open: BTreeMap<ResourceId, Vec<usize>>,
-    /// Those that have no slot, until memory is refused.
+    /// Those whose resource has no slot, until memory is refused or work is submitted.
     without_slot: Vec<usize>,
     /// Uses that perhaps belong to the next submission of the queue.
     perhaps: BTreeMap<QueueId, Vec<usize>>,
     /// Uses for which nothing has named a slot, and the slot that was named last.
     unnamed: BTreeMap<(List, ResourceId), Vec<usize>>,
-    last_named: BTreeMap<(List, ResourceId), PlacementId>,
+    last_named: BTreeMap<(List, ResourceId, u64), PlacementId>,
     points: BTreeMap<QueueId, u64>,
     submissions: Vec<Submission>,
 }
@@ -194,7 +198,10 @@ impl Notes {
             Input::WholeUpload { id, queue, list } => {
                 self.uses(at, (queue, list), id, AccessKind::WriteAll);
             }
-            Input::Submitted { queue, list, .. } => self.submitted(at, (queue, list)),
+            Input::Submitted { queue, list, .. } => {
+                self.not_the_answer(at, false);
+                self.submitted(at, (queue, list));
+            }
             Input::Discarded { queue, list } => self.discarded(at, (queue, list)),
             Input::ResourceCreated { id, .. } => {
                 self.something_about(at, id);
@@ -226,25 +233,36 @@ impl Notes {
             Input::RangeAssigned { id, .. } | Input::Pinned { id } | Input::Unpinned { id } => {
                 self.something_about(at, id);
             }
-            Input::OutOfMemory { .. } => {
-                for i in std::mem::take(&mut self.without_slot) {
-                    if self.uses[i].slots.is_empty() {
-                        self.uses[i].doubt_since(at);
-                    }
-                }
-            }
+            Input::OutOfMemory { .. } => self.not_the_answer(at, true),
             _ => {}
+        }
+    }
+
+    /// If a resource has not got a slot for its uses by now, a slot that comes later can
+    /// have another reason: memory was refused, or other work is being submitted.
+    fn not_the_answer(&mut self, at: usize, refused: bool) {
+        for i in std::mem::take(&mut self.without_slot) {
+            let open = &mut self.uses[i];
+            if open.slots.is_empty() || refused && open.waiting {
+                open.doubt_since(at);
+            }
         }
     }
 
     /// The code had time to give the resource memory, and did not. So it may have left
     /// out the uses that were recorded before this.
     fn something_about(&mut self, at: usize, id: ResourceId) {
-        for &i in self.open.get(&id).into_iter().flatten() {
-            if self.uses[i].slots.is_empty() {
-                self.uses[i].doubt_since(at);
+        let Some(open) = self.open.get_mut(&id) else {
+            return;
+        };
+        open.retain(|&i| {
+            let open = &mut self.uses[i];
+            if open.slots.is_empty() {
+                open.doubt_since(at);
             }
-        }
+            // What was submitted with a slot does not get another one any more.
+            open.slots.is_empty() || open.end == NEVER
+        });
     }
 
     /// Something shows that the resource is not given up any more.
@@ -274,11 +292,15 @@ impl Notes {
         });
         self.lists.insert(list, batch);
         let slot = self.newest(resource);
-        // Then the code may not have heard of the use when it frees this slot.
-        let given_up = self.ended.contains(&resource) || self.gone.contains_key(&resource);
+        // Then the code may not have heard of the use when it frees this slot, or may keep
+        // the slot only for older work.
+        let given_up = self.ended.contains(&resource)
+            || self.gone.contains_key(&resource)
+            || slot != self.latest.get(&resource).copied();
         let i = self.uses.len();
         self.uses.push(Use {
             resource,
+            creation: self.created.get(&resource).copied().unwrap_or(0),
             kind,
             batch,
             begin: at,
@@ -373,6 +395,8 @@ impl Notes {
         let queue = self.batches[batch].list.0;
         let certain = submitted && !next;
         for i in self.batches[batch].uses.clone() {
+            let last = self.uses[i].slots.last();
+            let without = last.is_some_and(|slot| self.slots[index(*slot)].freed != NEVER);
             let open = &mut self.uses[i];
             open.end = at;
             if next {
@@ -382,6 +406,11 @@ impl Notes {
             if open.waiting {
                 // The code may look for memory only now.
                 open.doubt_since(at);
+            } else if submitted && without {
+                // The same, but then the slot that it had until now is not the one. There
+                // is no sign of that until the resource gets the next one or none.
+                open.waiting = true;
+                self.without_slot.push(i);
             } else if let Some(others) = self.open.get_mut(&open.resource) {
                 others.retain(|other| *other != i);
             }
@@ -418,6 +447,7 @@ impl Notes {
                 let slot = PlacementId(self.slots.len() as u64);
                 self.placed.insert((heap, offset), slot);
                 self.slots_of.entry(resource).or_default().push(slot);
+                self.latest.insert(resource, slot);
                 self.another_slot(resource, slot, first);
             }
             Outcome::SlotFreed { heap, offset, .. } => {
@@ -472,6 +502,9 @@ impl Notes {
                 let submitted = open.end != NEVER;
                 if std::mem::take(&mut open.waiting) {
                     wanted = true;
+                    if !open.slots.is_empty() {
+                        open.doubt_since(at);
+                    }
                 } else if submitted {
                     return false;
                 } else {
@@ -493,18 +526,22 @@ impl Notes {
         let Some(&slot) = self.placed.get(&place) else {
             return;
         };
-        if self.slots[index(slot)].resource != resource {
+        let of_slot = &self.slots[index(slot)];
+        if of_slot.resource != resource {
             return;
         }
+        let creation = of_slot.creation;
         let current = self.lists.get(&list).copied();
         let uses = &self.uses;
         let unnamed = self.unnamed.entry((list, resource)).or_default();
-        let newest = unnamed.last().map(|i| uses[*i].batch);
+        let last = unnamed.iter().rfind(|i| uses[**i].creation == creation);
+        let newest = last.map(|i| uses[*i].batch);
         let mut meant = Vec::new();
         unnamed.retain(|i| {
             let open = &uses[*i];
             // Work without a list that was submitted already must fit otherwise.
-            let mine = Some(open.batch) == newest
+            let mine = open.creation == creation
+                && Some(open.batch) == newest
                 && (newest == current || open.waiting || open.slots.contains(&slot));
             if mine {
                 meant.push(*i);
@@ -513,17 +550,18 @@ impl Notes {
         });
         if meant.is_empty() {
             // The program has changed the recorded work.
-            let last = self.last_named.get(&(list, resource)).copied();
+            let last = self.last_named.get(&(list, resource, creation)).copied();
             let recorded = current.map(|batch| &self.batches[batch].uses);
             meant.extend(recorded.into_iter().flatten().filter(|i| {
                 let open = &uses[**i];
-                open.resource == resource && open.named.last().map(|(_, s)| *s) == last
+                (open.resource, open.creation) == (resource, creation)
+                    && open.named.last().map(|(_, s)| *s) == last
             }));
         }
         for i in meant {
             self.uses[i].named.push((at, slot));
         }
-        self.last_named.insert((list, resource), slot);
+        self.last_named.insert((list, resource, creation), slot);
     }
 
     /// Where lists are mixed, a use can also be part of the submissions between its
@@ -652,10 +690,6 @@ impl Notes {
             let submission = &self.submissions[s];
             let at = submission.at;
             let slot = &self.slots[index(placement)];
-            // If nobody got the memory before the heap was destroyed, nobody will.
-            if slot.heap_gone < at {
-                continue;
-            }
             let taken_by = slot.taken.filter(|(when, _)| *when < at);
             let op = BackendOp::UsesSlot {
                 queue: submission.queue,
@@ -666,6 +700,7 @@ impl Notes {
                 offset: slot.offset,
                 bytes: slot.bytes,
                 taken_by: taken_by.map(|(_, by)| by),
+                heap_gone: slot.heap_gone < at,
                 unclear,
             };
             plan.add(at.max(slot.since), op);

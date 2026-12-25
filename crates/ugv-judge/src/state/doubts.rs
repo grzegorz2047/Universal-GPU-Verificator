@@ -1,7 +1,7 @@
 //! Uses in a recording, as [`play_back`](ugv_core::play_back) found them, and what the
 //! recording leaves open.
 
-use super::{About, Heap, State, Work};
+use super::{About, Flying, Heap, State, Work};
 use crate::points::Points;
 use crate::{Rule, Violation};
 use std::collections::{BTreeMap, BTreeSet};
@@ -71,6 +71,7 @@ pub(super) struct UsedSlot {
     /// The heap, the start and the end.
     pub range: (HeapId, u64, u64),
     pub taken_by: Option<ResourceId>,
+    pub heap_gone: bool,
     pub unclear: Option<Unclear>,
 }
 
@@ -155,11 +156,21 @@ impl State {
             }
             return;
         }
+        if used.heap_gone {
+            // Another heap may have the number now.
+            self.memory_is_gone(&used, "the heap destroyed");
+            return;
+        }
         if let Some(h) = self.heaps.get_mut(&heap) {
             h.region(start, end).push_use(note, access);
         }
         if let Some(other) = used.taken_by {
-            self.memory_was_given_away(&used, other);
+            let new = if other == used.resource {
+                "another "
+            } else {
+                ""
+            };
+            self.memory_is_gone(&used, &format!("{new}{other} has got the memory"));
             return;
         }
         let Some(h) = self.heaps.get_mut(&heap) else {
@@ -174,14 +185,28 @@ impl State {
             }
         } else {
             h.used.cover(start, end);
-            h.flying.join(start, end, &uses, Points::join);
             for slot in h.slots.overlapping_mut(start, end) {
                 slot.uses.join(&uses);
+            }
+            let flying = Flying::new(used.slot, uses);
+            h.flying.join(start, end, &flying, Flying::join);
+        }
+    }
+
+    /// Notes that the wrong reuse of these slots is a violation, and no open case.
+    pub(super) fn blame_slots(&mut self, slots: impl IntoIterator<Item = PlacementId>) {
+        if !self.config.recorded {
+            return;
+        }
+        for slot in slots {
+            self.doubts.blamed.insert(slot);
+            if let Some(Some(number)) = self.doubts.open.remove(&slot) {
+                self.findings.close(Rule::ReuseAfterFence, number);
             }
         }
     }
 
-    fn memory_was_given_away(&mut self, used: &UsedSlot, other: ResourceId) {
+    fn memory_is_gone(&mut self, used: &UsedSlot, how: &str) {
         let &UsedSlot {
             work,
             slot,
@@ -191,7 +216,6 @@ impl State {
             ..
         } = used;
         let (queue, point) = work;
-        let new = if other == resource { "another " } else { "" };
         let does = if unclear.is_some() {
             "perhaps uses"
         } else {
@@ -200,16 +224,14 @@ impl State {
         let message = move || {
             format!(
                 "{queue} #{point} {does} {resource} at {start:#x}..{end:#x} of {heap}, but this \
-                 slot was freed before the submission, and {new}{other} has got the memory"
+                 slot was freed before the submission, and {how}"
             )
         };
         let about = About::Range(heap, start, end);
         let rule = Rule::ReuseAfterFence;
         match unclear {
-            None if self.doubts.blamed.insert(slot) => {
-                if let Some(Some(number)) = self.doubts.open.remove(&slot) {
-                    self.findings.close(rule, number);
-                }
+            None if !self.doubts.blamed.contains(&slot) => {
+                self.blame_slots([slot]);
                 self.broken(rule, about, &[work], Some(resource), message);
             }
             Some(why) if !self.doubts.reported(slot) => {

@@ -100,6 +100,33 @@ struct Region {
     trail: Trail,
 }
 
+/// Work that may still use memory that was freed.
+#[derive(Clone)]
+struct Flying {
+    uses: Points,
+    /// The same for each slot or placement that was freed.
+    freed: Vec<(PlacementId, Points)>,
+}
+
+impl Flying {
+    fn new(id: PlacementId, uses: Points) -> Self {
+        Self {
+            uses: uses.clone(),
+            freed: vec![(id, uses)],
+        }
+    }
+
+    fn join(&mut self, other: &Self) {
+        self.uses.join(&other.uses);
+        for (id, uses) in &other.freed {
+            match self.freed.iter_mut().find(|(other, _)| other == id) {
+                Some((_, mine)) => mine.join(uses),
+                None => self.freed.push((*id, uses.clone())),
+            }
+        }
+    }
+}
+
 #[derive(Default)]
 struct Heap {
     /// Nobody said that it was created, it was only used.
@@ -113,7 +140,7 @@ struct Heap {
     /// Memory that has been used by a resource which is gone.
     used: RangeMap<()>,
     /// Resources that are gone while work still used them, if that is allowed.
-    flying: RangeMap<Points>,
+    flying: RangeMap<Flying>,
     /// The same if it is not certain that the work used them.
     doubts: RangeMap<Doubt>,
     /// The last zeroing copy of each range, while any may still run.
@@ -517,6 +544,7 @@ impl State {
                 offset,
                 bytes,
                 taken_by,
+                heap_gone,
                 unclear,
             } => {
                 let used = UsedSlot {
@@ -525,6 +553,7 @@ impl State {
                     resource,
                     range: (heap, offset, end_of(offset, bytes)),
                     taken_by,
+                    heap_gone,
                     unclear,
                 };
                 self.uses_slot(used, note);
@@ -602,9 +631,11 @@ impl State {
         h.region(start, end).push(note);
         let mut reused = h.used.overlapping(start, end).next().is_some();
         let mut running = Points::default();
-        for (_, _, uses) in h.flying.cut(start, end) {
+        let mut freed = Vec::new();
+        for (_, _, flying) in h.flying.cut(start, end) {
             reused = true;
-            running.join(&uses);
+            running.join(&flying.uses);
+            freed.extend(flying.freed);
         }
         let doubts = h.take_doubts(start, end);
         let below = h.placed.evict(start, end);
@@ -653,6 +684,10 @@ impl State {
              assumed)"
         };
         if !running.is_empty() {
+            let freed = freed.into_iter();
+            let freed = freed.filter(|(_, uses)| !uses.beyond(&self.known).is_empty());
+            let freed: Vec<_> = freed.map(|(id, _)| id).collect();
+            self.blame_slots(freed);
             self.broken(
                 Rule::ReuseAfterFence,
                 About::Range(heap, start, end),
@@ -723,7 +758,8 @@ impl State {
             return;
         }
         if self.config.may_free_in_flight {
-            h.flying.join(start, end, &p.uses, Points::join);
+            let flying = Flying::new(id, p.uses);
+            h.flying.join(start, end, &flying, Flying::join);
             return;
         }
         self.broken(
@@ -850,8 +886,8 @@ impl State {
                 judge(&p.uses, p.resource);
             }
         }
-        for (_, _, uses) in h.flying.overlapping(start, end) {
-            judge(uses, None);
+        for (_, _, flying) in h.flying.overlapping(start, end) {
+            judge(&flying.uses, None);
         }
         if places.is_empty() {
             places.push((start, end));

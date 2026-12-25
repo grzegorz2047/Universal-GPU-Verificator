@@ -50,8 +50,13 @@ mod plan;
 ///   revived it since. Then all these slots are possible. A resource that the application
 ///   covered or released is wanted again after the submission of a use that came later;
 /// * no slot is named, and the resource had none when the use was recorded, and before it
-///   got one, memory was refused, something else was recorded about the resource, or the
+///   got one, memory was refused, something else was recorded about the resource, or any
 ///   work was submitted;
+/// * no slot is named, and when the use was recorded, the resource had already lost a
+///   newer slot than the one that it still had;
+/// * no slot is named, the slot was freed before the submission, and right after the
+///   submission, the resource gets another one or memory is refused. Then the program
+///   perhaps looks for memory only when it submits;
 /// * the use has no list, and its slot is freed before the submission.
 ///
 /// [`Recorded`](BackendOp::Recorded) and [`RecordedOver`](BackendOp::RecordedOver) tell
