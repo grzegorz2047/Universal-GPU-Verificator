@@ -5,7 +5,7 @@ use std::fmt::Write as _;
 use std::io::{self, Write as _};
 use std::path::Path;
 use ugv_core::{BackendOp, Event, Observed, ReplaySummary};
-use ugv_judge::{Status, Verdict};
+use ugv_judge::{Status, Verdict, Violation};
 use ugv_trace::{Input, Memory, Recording, Snapshot};
 
 /// What no result of this tool can tell. Every report ends with it.
@@ -85,6 +85,10 @@ pub(crate) struct RuleReport {
     pub times: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub why: Option<&'static str>,
+    /// Cases in which the recording does not say enough to tell whether the rule is
+    /// broken, if there are any.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub open_cases: Option<u64>,
 }
 
 #[derive(Serialize)]
@@ -101,6 +105,21 @@ pub(crate) struct ViolationReport {
 pub(crate) struct VerdictReport {
     pub rules: Vec<RuleReport>,
     pub violations: Vec<ViolationReport>,
+    /// The first open cases of each rule. Nobody is blamed for them.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub open_cases: Vec<ViolationReport>,
+}
+
+/// What a finding looks like in a report.
+fn finding(v: &Violation) -> ViolationReport {
+    ViolationReport {
+        rule: v.rule.name(),
+        seq: v.seq,
+        at_ns: v.at_ns,
+        resource: v.resource.map(|r| r.0),
+        message: v.message.clone(),
+        recent: v.recent.iter().map(describe).collect(),
+    }
 }
 
 impl VerdictReport {
@@ -111,6 +130,7 @@ impl VerdictReport {
                 Status::Broken { times } => ("broken", None, Some(times), None),
                 Status::Skipped { why } => ("SKIPPED", None, None, Some(why)),
             };
+            let open = verdict.open.iter().find(|(r, _)| r == rule);
             RuleReport {
                 number: rule.number(),
                 name: rule.name(),
@@ -118,19 +138,13 @@ impl VerdictReport {
                 checks,
                 times,
                 why,
+                open_cases: open.map(|(_, times)| *times),
             }
-        });
-        let violations = verdict.violations.iter().map(|v| ViolationReport {
-            rule: v.rule.name(),
-            seq: v.seq,
-            at_ns: v.at_ns,
-            resource: v.resource.map(|r| r.0),
-            message: v.message.clone(),
-            recent: v.recent.iter().map(describe).collect(),
         });
         Self {
             rules: rules.collect(),
-            violations: violations.collect(),
+            violations: verdict.violations.iter().map(finding).collect(),
+            open_cases: verdict.open_cases.iter().map(finding).collect(),
         }
     }
 
@@ -142,21 +156,28 @@ impl VerdictReport {
                 (_, Some(n), _) => format!("{n} times"),
                 (.., why) => why.unwrap_or_default().to_owned(),
             };
+            let open = match r.open_cases {
+                None => String::new(),
+                Some(1) => "; 1 case is open".to_owned(),
+                Some(n) => format!("; {n} cases are open"),
+            };
             let _ = writeln!(
                 text,
-                "  {:<2}{:<18} {:<8} {detail}",
+                "  {:<2}{:<18} {:<8} {detail}{open}",
                 r.number.map_or(String::new(), |n| n.to_string()),
                 r.name,
                 r.status
             );
         }
-        for v in &self.violations {
+        let broken = self.violations.iter().map(|v| ("broken", v));
+        let open = self.open_cases.iter().map(|v| ("open", v));
+        for (what, v) in broken.chain(open) {
             let resource = v
                 .resource
                 .map_or(String::new(), |r| format!(", resource r{r}"));
             let _ = writeln!(
                 text,
-                "\n{} broken at sequence {}, {:.6} s{resource}\n  {}",
+                "\n{} {what} at sequence {}, {:.6} s{resource}\n  {}",
                 v.rule,
                 v.seq,
                 v.at_ns as f64 / 1e9,

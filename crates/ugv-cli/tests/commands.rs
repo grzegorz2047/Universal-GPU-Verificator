@@ -102,6 +102,54 @@ fn a_recording_without_code_is_judged_with_what_it_has() {
     assert!(text(&output).ends_with(LAST_LIMIT));
 }
 
+/// Two command lists are open, and one is thrown away, which nothing in the recording says.
+/// Nobody is blamed, but the report does not keep it for itself either.
+#[test]
+fn cases_that_a_recording_leaves_open_are_counted() {
+    let path = dir("open-cases").join("open.jsonl");
+    let recording = |[one, two]: [&str; 2]| {
+        format!(
+            r#"{{"ugv":1,"contains":["resources","uses","submissions","fences","allocations"]}}
+{{"type":"resource-created","id":1,"desc":{{"bytes":65536}}}}
+{{"type":"resource-created","id":2,"desc":{{"bytes":65536}}}}
+{{"type":"slot-allocated","resource":1,"heap":1,"offset":0,"bytes":65536}}
+{{"type":"slot-allocated","resource":2,"heap":1,"offset":65536,"bytes":65536}}
+{{"type":"first-use","id":1,"queue":0,"kind":"view"{one}}}
+{{"type":"first-use","id":2,"queue":0,"kind":"view"{two}}}
+{{"type":"slot-freed","resource":1,"heap":1,"offset":0,"bytes":65536}}
+{{"type":"resource-created","id":3,"desc":{{"bytes":65536}}}}
+{{"type":"slot-allocated","resource":3,"heap":1,"offset":0,"bytes":65536}}
+{{"type":"submitted","queue":0,"submission":1{two}}}
+{{"type":"fence-completed","queue":0,"submission":1,"delay_ns":0}}
+{{"type":"end"}}
+"#
+        )
+    };
+    let file = path.to_str().unwrap();
+    std::fs::write(&path, recording(["", ""])).unwrap();
+    let output = ugv(&["judge", file, "--json", "-"]);
+    assert_eq!(output.status.code(), Some(0));
+    let open = result(&output);
+    let first = &open["verdict"]["rules"][0];
+    assert_eq!(first["open_cases"], 1);
+    let cases = open["verdict"]["open_cases"].as_array().unwrap();
+    assert_eq!(cases.len(), 1);
+    assert_eq!(cases[0]["rule"], "reuse-after-fence");
+    let output = ugv(&["judge", file]);
+    assert!(
+        text(&output).contains("1 case is open"),
+        "{}",
+        text(&output)
+    );
+
+    // With the numbers of the lists, everything is clear.
+    let lists = [",\"list\":1", ",\"list\":2"];
+    std::fs::write(&path, recording(lists)).unwrap();
+    let clear = result(&ugv(&["judge", file, "--json", "-"]));
+    assert_eq!(clear["verdict"]["rules"][0]["open_cases"], Value::Null);
+    assert_eq!(clear["verdict"]["open_cases"], Value::Null);
+}
+
 #[test]
 fn settings_switch_rules_off_and_change_limits() {
     let path = dir("rules").join("rules.json");

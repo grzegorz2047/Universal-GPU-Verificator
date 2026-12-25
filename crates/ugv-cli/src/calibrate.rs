@@ -362,10 +362,7 @@ fn check_clean(
                 workload: run.map_or(WORK, |(scenario, _)| scenario.name()),
                 faults: run.map_or(Profile::None, |(_, p)| p).name(),
                 error: error.map(|e| e.to_string()),
-                verdict: VerdictReport::new(verdict.as_ref().unwrap_or(&Verdict {
-                    rules: Vec::new(),
-                    violations: Vec::new(),
-                })),
+                verdict: VerdictReport::new(&verdict.clone().unwrap_or_default()),
             });
         }
         for (rule, status) in verdict.iter().flat_map(|v| &v.rules) {
