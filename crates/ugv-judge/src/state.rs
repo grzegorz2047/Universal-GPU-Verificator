@@ -236,7 +236,8 @@ impl State {
                     }
                 }
             }
-            Observed::End(_) | Observed::Outcome(Outcome::StepDone { .. }) => {}
+            Observed::End(_) | Observed::Input(_) | Observed::Outcome(Outcome::StepDone { .. }) => {
+            }
             Observed::Op(op) => {
                 let note = trail::shorten(event);
                 self.latest.push(&note);

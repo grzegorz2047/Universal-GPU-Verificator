@@ -358,7 +358,10 @@ impl Feed {
             }
             _ => {}
         }
-        staged(&self.journal, Stage::Input, || subject.input(&r.what));
+        staged(&self.journal, Stage::Input, || {
+            self.journal.add(Observed::Input(r.what));
+            subject.input(&r.what);
+        });
         true
     }
 

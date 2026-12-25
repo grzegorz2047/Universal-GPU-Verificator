@@ -1,7 +1,7 @@
 use crate::{Access, BackendError, Call, Clock, Nanos, PlacementId};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
-use ugv_trace::{HeapId, Outcome, PoolId, QueueId};
+use ugv_trace::{HeapId, Input, Outcome, PoolId, QueueId};
 
 /// A position on every queue, by queue number. Position `n` means the `n`-th piece
 /// of work that was given to the queue, counting submissions and zeroing copies
@@ -181,6 +181,9 @@ pub enum Observed {
     Begin(Stage),
     /// The call returned.
     End(Stage),
+    /// What the application did. It comes right after [`Begin`](Self::Begin), before
+    /// the code under test learns of it.
+    Input(Input),
     /// The backend did something.
     Op(BackendOp),
     /// The code under test reported something.

@@ -45,7 +45,10 @@ pub fn play_back(recording: &Recording, observers: &[Arc<dyn Observer>]) -> u64 
         journal.set_seq(r.seq);
         journal.add(Observed::Begin(Stage::Input));
         match &r.what {
-            Record::Input(input) => player.input(input),
+            Record::Input(input) => {
+                journal.add(Observed::Input(*input));
+                player.input(input);
+            }
             Record::Outcome(outcome) => player.outcome(outcome),
             Record::Other(_) => {}
         }
