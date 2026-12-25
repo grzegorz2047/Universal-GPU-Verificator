@@ -1,10 +1,112 @@
 # Universal-GPU-Verificator (`ugv`)
 
-A test harness that replays recorded or generated GPU memory workloads against
-allocator and resource-lifetime code, and reports broken rules in seconds,
-before anyone starts a slow run on real hardware.
+`ugv` tests code that manages GPU memory: allocators, texture caches, anything that
+decides when memory can be reused. It replays a workload against that code on a fake
+GPU and tells you in seconds which rule was broken, where, and what happened just
+before. No graphics card, driver or game is needed.
 
-Work in progress.
+It does not contain an allocator to use. The allocator in here exists to calibrate
+the test.
 
-Licensed under either of [Apache License 2.0](LICENSE-APACHE) or
-[MIT license](LICENSE-MIT) at your option.
+## The rules
+
+| | Name | Rule |
+|---|---|---|
+| 1 | `reuse-after-fence` | A freed slot is not reused before every queue that used it has passed its fence. |
+| 2 | `clean-before-read` | No queue reads a reused slot before its zeroing or a full overwrite is complete and visible to that queue. |
+| 3 | `reclaim-in-time` | A resource that stays dead is reclaimed within a set time (2 s). |
+| 4 | `books-balance` | Units, heaps and handles add up at every step, and nothing is left at the end. |
+| 5 | `bounded-work` | Work per maintenance step does not grow with the number of waiting resources. It is counted, not timed. |
+
+A rule that had nothing to check is `SKIPPED`, with the reason. That is not a pass.
+
+## Try it
+
+```bash
+cargo run --release -p ugv-cli -- calibrate
+```
+
+This takes about a minute. It checks that `ugv` finds the mistakes built into the
+reference allocator, stays silent about the correct one, and gives the same results as
+a run in real time.
+
+```bash
+cargo run --release -p ugv-cli -- replay --bug reuse-without-zeroing
+```
+
+```bash
+cargo run --release -p ugv-cli -- compare --html compare.html
+```
+
+`ugv help` lists everything. The commands:
+
+| Command | What it does |
+|---|---|
+| `judge FILE` | applies the rules to the decisions in a recording; runs no code |
+| `replay [FILE]` | replays a workload against the code and applies all rules |
+| `compare [FILE]` | replays in two configurations and plots heap and dead memory against streamed data |
+| `calibrate` | checks the harness and the attached code over many seeds |
+| `synth OUT` | writes a generated workload |
+| `convert IN OUT` | turns a recording into text or binary |
+
+The exit status is 0 if nothing was found, 1 if a rule was broken, 2 if the command
+could not run.
+
+## Test your own code
+
+**In any language, without linking anything:** write a recording and run `ugv judge`.
+The text form is one JSON object per line, and allocations, frees, submissions and
+fences are enough for rules 1 and 4. [`docs/FORMAT.md`](docs/FORMAT.md) has it all;
+[`examples/c-writer`](examples/c-writer/pool.c) is a complete program in C.
+
+**With all rules and injected faults:** let your code talk to the two traits `Backend`
+and `Clock`, and write a small adapter. [`ARCHITECTURE.md`](ARCHITECTURE.md) goes
+through it step by step. Two examples do it:
+
+| Example | Code under test |
+|---|---|
+| [`attach-gpu-alloc`](examples/attach-gpu-alloc) | a texture cache on the published allocator [`gpu-alloc`](https://crates.io/crates/gpu-alloc) |
+| [`attach-regions`](examples/attach-regions) | an allocator without free lists that recycles whole heaps, with a rule of its own and a settings file |
+
+### Settings for the rules
+
+`--rules FILE` switches rules off or changes their limits. What the file does not
+mention stays as it is:
+
+```json
+{
+  "rules": {
+    "reclaim-in-time": { "within_ms": 5000 },
+    "bounded-work": { "enabled": false }
+  }
+}
+```
+
+## Limits
+
+Every report ends with this list:
+
+* no real driver was involved
+* driver memory overhead and page tables are not counted
+* no shaders ran and no picture was checked
+* nothing here says how fast real hardware is
+* the application's reaction to different memory behaviour is not simulated
+
+What the judge is known to miss is listed at the top of
+[`crates/ugv-judge/src/lib.rs`](crates/ugv-judge/src/lib.rs), and how it did with
+mistakes it was not written for in [`docs/CALIBRATION.md`](docs/CALIBRATION.md).
+
+Resources that are mapped page by page can be recorded but are not judged yet.
+
+## Reports
+
+`--json FILE` writes a report with two parts. `result` is the same in every byte for
+the same input, on Linux and Windows; CI compares them. `timing` holds everything that
+was measured in real time and never decides anything except in the check of the live
+run.
+
+## Licence
+
+MIT or Apache-2.0, at your option. All test data comes from the generator in this
+repository. Please keep it that way: no recordings, code or names from games,
+consoles, emulators or vendor SDKs.

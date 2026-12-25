@@ -1,0 +1,15 @@
+[package]
+name = "ugv-judge"
+description = "The rules that the ugv test harness checks"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+ugv-trace.workspace = true
+ugv-core.workspace = true
+
+[lints]
+workspace = true

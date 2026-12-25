@@ -1,0 +1,19 @@
+[package]
+name = "ugv-core"
+description = "Clock and backend traits, replay and fake GPU of the ugv test harness"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[features]
+default = ["sync-points"]
+# Without this feature, `SyncPoints::hit` compiles to nothing.
+sync-points = []
+
+[dependencies]
+ugv-trace.workspace = true
+
+[lints]
+workspace = true

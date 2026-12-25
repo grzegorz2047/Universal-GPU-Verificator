@@ -1,0 +1,486 @@
+use crate::{
+    Event, Factory, FakeBackend, FaultPlan, Harness, Journal, MemoryRefusal, Nanos, Observed,
+    Observer, OutcomeSink, Stage, Subject, Switch, SyncHook, SyncPoints, VirtualClock,
+};
+use std::any::Any;
+use std::collections::BTreeMap;
+use std::fmt;
+use std::hash::{Hash, Hasher};
+use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
+use std::thread;
+use std::time::Duration;
+use ugv_trace::{Content, Input, InputTrace, Outcome, QueueId, Snapshot, SubmissionId};
+
+const MS: Nanos = 1_000_000;
+
+/// The longest recording that is accepted: one day.
+const MAX_LENGTH: Nanos = 24 * 60 * 60 * 1000 * MS;
+
+/// Numbers of queues above this are taken for damage.
+const MAX_QUEUES: u32 = 1024;
+
+/// How to replay a recording.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReplayConfig {
+    /// Time between maintenance steps. Not used while the recording says itself
+    /// when maintenance ran.
+    pub step_ns: Nanos,
+    /// Time between memory snapshots.
+    pub snapshot_ns: Nanos,
+    /// How long maintenance goes on after the last input, before shutdown.
+    pub settle_ns: Nanos,
+    /// How long work takes if the recording does not say it.
+    pub latency_ns: Nanos,
+    /// What goes wrong, in addition to what the recording contains.
+    pub faults: FaultPlan,
+}
+
+impl Default for ReplayConfig {
+    fn default() -> Self {
+        Self {
+            step_ns: 10 * MS,
+            snapshot_ns: 2000 * MS,
+            settle_ns: 3000 * MS,
+            latency_ns: 4 * MS,
+            faults: FaultPlan::default(),
+        }
+    }
+}
+
+/// What a replay did. The same input gives the same summary on every platform.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReplaySummary {
+    /// The memory snapshots with their times.
+    pub snapshots: Vec<(Nanos, Snapshot)>,
+    /// Number of inputs.
+    pub inputs: u64,
+    /// Number of maintenance steps, without those of forced thread switches.
+    pub steps: u64,
+    /// Number of events seen by observers.
+    pub events: u64,
+    /// A checksum of all events. Differs if anything at all went differently.
+    pub digest: u64,
+    /// Virtual time from start to end.
+    pub duration_ns: Nanos,
+}
+
+/// Why a replay did not reach its end.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ReplayError {
+    /// The recording claims to be longer than one day.
+    TooLong,
+    /// The recording uses a queue with an absurdly high number.
+    TooManyQueues,
+    /// The recording lacks something without which there is nothing to replay. It
+    /// can still be judged as it is.
+    Missing(Content),
+    /// The code under test panicked.
+    Panicked {
+        /// The sequence number of the input that was handed over last.
+        seq: u64,
+        /// The message of the panic.
+        message: String,
+    },
+}
+
+impl fmt::Display for ReplayError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::TooLong => write!(f, "the recording is longer than one day"),
+            Self::TooManyQueues => write!(f, "the recording has more than {MAX_QUEUES} queues"),
+            Self::Missing(content) => write!(
+                f,
+                "the recording contains no {}, so there is nothing to replay; \
+                 it can only be judged as it is",
+                content.name()
+            ),
+            Self::Panicked { seq, message } => {
+                write!(
+                    f,
+                    "the code under test panicked at sequence {seq}: {message}"
+                )
+            }
+        }
+    }
+}
+
+impl std::error::Error for ReplayError {}
+
+/// How long each submission took in the recording.
+pub(crate) fn delays(inputs: &InputTrace) -> BTreeMap<(QueueId, SubmissionId), Nanos> {
+    let delay = |input: &Input| match *input {
+        Input::FenceCompleted {
+            queue,
+            submission,
+            delay_ns,
+        } => Some(((queue, submission), delay_ns.min(MAX_LENGTH))),
+        _ => None,
+    };
+    let records = inputs.records().iter();
+    records.filter_map(|r| delay(&r.what)).collect()
+}
+
+/// When the system refused memory in the recording. A record marks one moment;
+/// records of a pool that are less than 40 ms apart mark one period. It extends
+/// 1 ms to both sides, and requests as large as the smallest refused one fail.
+pub(crate) fn refusals(inputs: &InputTrace) -> Vec<MemoryRefusal> {
+    let mut periods: Vec<MemoryRefusal> = Vec::new();
+    for r in inputs.records() {
+        let Input::OutOfMemory {
+            pool,
+            requested_bytes,
+        } = r.what
+        else {
+            continue;
+        };
+        let (from, until) = (r.at_ns.saturating_sub(MS), r.at_ns + MS);
+        let mut last = periods.iter_mut().rev();
+        match last.find(|p| p.pool == Some(pool)) {
+            Some(last) if r.at_ns < last.until + 40 * MS => {
+                last.until = last.until.max(until);
+                last.at_least = last.at_least.min(requested_bytes);
+            }
+            _ => periods.push(MemoryRefusal {
+                pool: Some(pool),
+                from,
+                until,
+                at_least: requested_bytes,
+            }),
+        }
+    }
+    periods
+}
+
+/// Replays `inputs` against the code that `factory` builds.
+///
+/// Time is virtual and moves with the recording. The observers see everything
+/// that happens, in an order that is the same every time.
+pub fn replay(
+    inputs: &InputTrace,
+    config: &ReplayConfig,
+    factory: &Factory<'_>,
+    observers: &[Arc<dyn Observer>],
+) -> Result<ReplaySummary, ReplayError> {
+    if inputs.records().iter().any(|r| r.at_ns > MAX_LENGTH) {
+        return Err(ReplayError::TooLong);
+    }
+    let queues = inputs.queues();
+    if queues > MAX_QUEUES {
+        return Err(ReplayError::TooManyQueues);
+    }
+    let has = |f: fn(&Input) -> bool| inputs.records().iter().any(|r| f(&r.what));
+    for (content, found) in [
+        (
+            Content::Resources,
+            has(|i| matches!(i, Input::ResourceCreated { .. })),
+        ),
+        (
+            Content::Uses,
+            has(|i| matches!(i, Input::FirstUse { .. } | Input::WholeUpload { .. })),
+        ),
+        (
+            Content::Submissions,
+            has(|i| matches!(i, Input::Submitted { .. })),
+        ),
+    ] {
+        if !found {
+            return Err(ReplayError::Missing(content));
+        }
+    }
+    let clock = Arc::new(VirtualClock::new());
+    let digest = Arc::new(Digest::default());
+    let mut all: Vec<Arc<dyn Observer>> = observers.to_vec();
+    all.push(digest.clone());
+    let journal = Arc::new(Journal::new(clock.clone(), all));
+    let backend = Arc::new(FakeBackend::new(
+        clock.clone(),
+        journal.clone(),
+        inputs.settings().clone(),
+        queues,
+        config.latency_ns,
+        config.faults.clone(),
+    ));
+    backend.refuse_memory(refusals(inputs));
+
+    let seq = AtomicU64::new(0);
+    let run = AssertUnwindSafe(|| {
+        let switcher = Arc::new(Switcher {
+            journal: journal.clone(),
+            switches: config.faults.switches.clone(),
+            hits: Mutex::default(),
+            subject: OnceLock::new(),
+            busy: AtomicBool::new(false),
+            helper: Mutex::default(),
+        });
+        let points = if config.faults.switches.is_empty() {
+            SyncPoints::none()
+        } else {
+            SyncPoints::new(switcher.clone())
+        };
+        let subject: Arc<dyn Subject> = Arc::from(factory(Harness {
+            settings: inputs.settings().clone(),
+            queues,
+            clock: clock.clone(),
+            backend: backend.clone(),
+            outcomes: journal.clone(),
+            points,
+        }));
+        let _ = switcher.subject.set(Arc::downgrade(&subject));
+        let mut driver = Driver {
+            config,
+            clock: &clock,
+            backend: &backend,
+            journal: &journal,
+            subject: &*subject,
+            steps: 0,
+            next_step: config.step_ns.max(1),
+            streamed_bytes: 0,
+            snapshots: Vec::new(),
+        };
+        let delays = delays(inputs);
+        let recorded_steps = has(|i| matches!(i, Input::Maintenance));
+        if recorded_steps {
+            driver.next_step = Nanos::MAX;
+        }
+        for r in inputs.records() {
+            driver.run_until(r.at_ns);
+            seq.store(r.seq, Ordering::Relaxed);
+            journal.set_seq(r.seq);
+            driver.input(&r.what, &delays);
+        }
+        let end = inputs.records().last().map_or(0, |r| r.at_ns);
+        if recorded_steps {
+            driver.next_step = end + config.step_ns.max(1);
+        }
+        driver.run_until(end + config.settle_ns);
+        staged(&journal, Stage::Finish, || subject.finish());
+        (driver.steps, driver.snapshots)
+    });
+    let (steps, snapshots) = catch_unwind(run).map_err(|panic| ReplayError::Panicked {
+        seq: seq.load(Ordering::Relaxed),
+        message: panic_message(&*panic),
+    })?;
+    Ok(ReplaySummary {
+        snapshots,
+        inputs: inputs.records().len() as u64,
+        steps,
+        events: journal.len(),
+        digest: digest.0.lock().unwrap_or_else(PoisonError::into_inner).0,
+        duration_ns: crate::Clock::now(&*clock),
+    })
+}
+
+fn staged(journal: &Journal, stage: Stage, run: impl FnOnce()) {
+    journal.add(Observed::Begin(stage));
+    run();
+    journal.add(Observed::End(stage));
+}
+
+fn panic_message(panic: &(dyn Any + Send)) -> String {
+    let text = panic.downcast_ref::<&str>().map(|s| (*s).to_owned());
+    text.or_else(|| panic.downcast_ref::<String>().cloned())
+        .unwrap_or_else(|| "(no message)".to_owned())
+}
+
+struct Driver<'a> {
+    config: &'a ReplayConfig,
+    clock: &'a VirtualClock,
+    backend: &'a FakeBackend,
+    journal: &'a Journal,
+    subject: &'a dyn Subject,
+    steps: u64,
+    /// When the next step is due that the recording does not contain.
+    next_step: Nanos,
+    streamed_bytes: u64,
+    snapshots: Vec<(Nanos, Snapshot)>,
+}
+
+impl Driver<'_> {
+    /// Moves time to `to`, with all maintenance steps on the way.
+    fn run_until(&mut self, to: Nanos) {
+        while self.next_step <= to {
+            self.move_clock(self.next_step);
+            self.step(self.next_step);
+            self.next_step += self.config.step_ns.max(1);
+        }
+        self.move_clock(to);
+    }
+
+    /// A maintenance step, and a snapshot if one is due.
+    fn step(&mut self, now: Nanos) {
+        staged(self.journal, Stage::Maintain, || self.subject.maintain());
+        self.steps += 1;
+        let taken = self.snapshots.len() as u64;
+        if now >= (taken + 1) * self.config.snapshot_ns.max(1) {
+            self.snapshot(now);
+        }
+    }
+
+    fn move_clock(&self, to: Nanos) {
+        // The GPU first, so that its events carry their own times.
+        self.backend.run_until(to);
+        self.clock.advance_to(to);
+    }
+
+    fn snapshot(&mut self, at: Nanos) {
+        let memory = self.subject.memory();
+        let snapshot = Snapshot {
+            streamed_bytes: self.streamed_bytes,
+            heap_bytes: memory.heap_bytes,
+            dead_bytes: memory.dead_bytes,
+            free_bytes: memory.free_bytes,
+        };
+        self.snapshots.push((at, snapshot));
+        self.journal.report(Outcome::Snapshot(snapshot));
+    }
+
+    fn input(&mut self, input: &Input, delays: &BTreeMap<(QueueId, SubmissionId), Nanos>) {
+        match *input {
+            Input::FenceCompleted { .. } | Input::OutOfMemory { .. } => return,
+            Input::Maintenance => return self.step(crate::Clock::now(self.clock)),
+            Input::ResourceCreated { desc, .. } => {
+                self.streamed_bytes = self.streamed_bytes.saturating_add(desc.bytes);
+            }
+            Input::Submitted { queue, submission } => {
+                if let Some(&delay) = delays.get(&(queue, submission)) {
+                    self.backend.set_latency(queue, delay);
+                }
+            }
+            _ => {}
+        }
+        staged(self.journal, Stage::Input, || self.subject.input(input));
+    }
+}
+
+/// Runs a maintenance step on another thread at chosen points.
+struct Switcher {
+    journal: Arc<Journal>,
+    switches: Vec<Switch>,
+    hits: Mutex<BTreeMap<&'static str, u64>>,
+    subject: OnceLock<Weak<dyn Subject>>,
+    /// Set during a switch. Points that the other thread reaches do nothing.
+    busy: AtomicBool,
+    /// The other thread, once it is needed. It ends with the switcher.
+    helper: Mutex<Option<Helper>>,
+}
+
+struct Helper {
+    steps: Sender<Arc<dyn Subject>>,
+    results: Receiver<thread::Result<()>>,
+}
+
+impl Helper {
+    fn start(journal: Arc<Journal>) -> Self {
+        let (steps, requests) = channel::<Arc<dyn Subject>>();
+        let (done, results) = channel();
+        thread::spawn(move || {
+            for subject in requests {
+                let step = AssertUnwindSafe(|| {
+                    staged(&journal, Stage::Maintain, || subject.maintain());
+                });
+                let result = catch_unwind(step);
+                drop(subject);
+                if done.send(result).is_err() {
+                    break;
+                }
+            }
+        });
+        Self { steps, results }
+    }
+}
+
+impl Switcher {
+    /// Counts the hit and decides whether to switch.
+    fn wanted(&self, name: &'static str) -> bool {
+        let mut hits = self.hits.lock().unwrap_or_else(PoisonError::into_inner);
+        *hits.entry(name).or_default() += 1;
+        let here = hits[name];
+        let all: u64 = hits.values().sum();
+        self.switches.iter().any(|s| {
+            let count = match s.point {
+                Some(point) if point == name => here,
+                Some(_) => return false,
+                None => all,
+            };
+            count > s.first && (count - s.first - 1).is_multiple_of(s.every.max(1))
+        })
+    }
+}
+
+impl SyncHook for Switcher {
+    fn reached(&self, name: &'static str) {
+        if self.busy.load(Ordering::SeqCst) || !self.wanted(name) {
+            return;
+        }
+        let Some(subject) = self.subject.get().and_then(Weak::upgrade) else {
+            return;
+        };
+        self.busy.store(true, Ordering::SeqCst);
+        let mut helper = self.helper.lock().unwrap_or_else(PoisonError::into_inner);
+        let helper = helper.get_or_insert_with(|| Helper::start(self.journal.clone()));
+        let _ = helper.steps.send(subject);
+        // The limit only turns a deadlock into a message. It cannot change the
+        // result of a run that completes.
+        let result = helper.results.recv_timeout(Duration::from_secs(20));
+        self.busy.store(false, Ordering::SeqCst);
+        match result {
+            Ok(Ok(())) => {}
+            Ok(Err(panic)) => resume_unwind(panic),
+            Err(RecvTimeoutError::Timeout | RecvTimeoutError::Disconnected) => panic!(
+                "a maintenance step started at the point `{name}` did not return within 20 s; \
+                 a lock that maintenance needs is probably held at that point"
+            ),
+        }
+    }
+}
+
+/// FNV-1a over everything that happened.
+struct Fnv(u64);
+
+#[derive(Default)]
+struct Digest(Mutex<Fnv>);
+
+impl Default for Fnv {
+    fn default() -> Self {
+        Self(0xcbf2_9ce4_8422_2325)
+    }
+}
+
+impl Hasher for Fnv {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.write_u64(u64::from(b));
+        }
+    }
+
+    // Whole words at a time, and independent of the platform's pointer size.
+    fn write_u64(&mut self, word: u64) {
+        self.0 = (self.0 ^ word).wrapping_mul(0x100_0000_01b3);
+        self.0 ^= self.0 >> 29;
+    }
+
+    fn write_u32(&mut self, word: u32) {
+        self.write_u64(u64::from(word));
+    }
+
+    fn write_usize(&mut self, word: usize) {
+        self.write_u64(word as u64);
+    }
+
+    fn write_isize(&mut self, word: isize) {
+        self.write_u64(word as u64);
+    }
+}
+
+impl Observer for Digest {
+    fn observe(&self, event: &Event) {
+        event.hash(&mut *self.0.lock().unwrap_or_else(PoisonError::into_inner));
+    }
+}

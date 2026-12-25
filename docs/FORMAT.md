@@ -1,0 +1,287 @@
+# The recording format, version 1
+
+This is all you need to write recordings from any language. There are two forms
+with the same contents:
+
+* **Text**: one JSON object per line, usually `*.jsonl`. The easiest to write.
+* **Binary**: records of 64 bytes, usually `*.ugv`. For recording at full speed.
+
+`ugv convert IN OUT` turns one into the other without loss, and every command reads
+both. The files in [`format-examples`](format-examples) exist in both forms:
+
+| File | Contents |
+|---|---|
+| `minimal` | 6 records: the least that is worth judging |
+| `every-record` | every record type and every setting once; values are arbitrary and make no sense together |
+
+If you write the binary form, convert both `.jsonl` files with your own writer and
+compare with the `.ugv` files. (The JSON of the settings may differ in the order of
+its keys and in spaces.) A test in this repository keeps the files up to date.
+
+## A first recording
+
+```json
+{"ugv":1,"contains":["allocations","submissions","fences","shutdown"]}
+{"t":0,"type":"slot-allocated","resource":1,"heap":0,"offset":0,"bytes":65536}
+{"t":1000,"type":"submitted","queue":0,"submission":1}
+{"t":2000,"type":"slot-freed","resource":1,"heap":0,"offset":0,"bytes":65536}
+{"t":900000,"type":"fence-completed","queue":0,"submission":1,"delay_ns":899000}
+{"t":950000,"type":"slot-allocated","resource":2,"heap":0,"offset":0,"bytes":65536}
+{"t":960000,"type":"slot-freed","resource":2,"heap":0,"offset":0,"bytes":65536}
+{"type":"end","records":6,"dropped":0}
+```
+
+`ugv judge` checks here that memory was not reused before the fence (rule 1) and
+that slots do not overlap, are freed once and are all gone at the end (rule 4). The
+other rules are `SKIPPED`, because the recording does not have what they need.
+
+## The parts of a recording
+
+1. **Settings**: a JSON object about the system and the recording.
+2. **Records**, each with a sequence number and a time.
+3. **The end**: how many records there are, and how many were dropped.
+
+Numbers are unsigned 64-bit integers unless said otherwise. JSON writers have to
+write them as integers, never as `1e9` or `1.0`. Times are nanoseconds since the
+recording began. Never write absolute addresses: a range is an offset from a base
+of your choice.
+
+### Rules for writers
+
+* The order of the sequence numbers is the order in which things happened. No number
+  occurs twice; gaps are fine.
+* Times do not go back when records are read in sequence order. If they do,
+  the earlier time counts as the time of the record before.
+* Record `fence-completed` when your program learns of it and **before** anything it
+  does because of it. The best place is where the fence is read.
+* Record a decision (`slot-allocated`, `slot-freed`, …) right after it took effect.
+* Records from several threads need one common counter for the sequence number. If your
+  code has a lock, record inputs while holding it. Otherwise two threads can be recorded
+  in one order and get the lock in the other. That is harmless for most code, but a
+  replay of an allocator that depends on who comes first can drift away.
+* If you cannot keep up, drop records and count them. Reports on such recordings
+  begin with a warning.
+
+### Settings
+
+All keys but `ugv` are optional.
+
+| Key | Meaning | Default |
+|---|---|---|
+| `ugv` | version of the format, `1` | |
+| `producer` | the program that wrote the recording | none |
+| `unit_bytes` | smallest amount of memory that is managed, a power of two | 4096 |
+| `alignment` | least alignment of anything in a heap, a power of two | 4096 |
+| `heap_bytes` | usual size of a shared heap | 16 MiB |
+| `pools` | list of memory pools: `name`, `bytes`, `access` | one with 4 GiB |
+| `queues` | list of queue names; queues are numbered from 0 | none |
+| `contains` | what the recording contains, see below | what is in it |
+| `kinds` | names for your kinds of resource, by number: `{"3":"example.light-map"}` | none |
+| `records` | numbers for your record types: `{"example.frame":40000}` | none |
+
+`access` is `device-only` (the default), `cpu-visible` (belongs to the GPU, but the
+CPU reaches it) or `shared` (one memory for both). Pools are numbered from 0 in the
+order of the list.
+
+### `contains`
+
+This list tells the judge what it can rely on. If `heaps` is listed and a slot lies
+in an unknown heap, that is a violation; if `heaps` is not listed, nobody checks.
+**List only what you record completely.**
+
+| Name | You record | Used by |
+|---|---|---|
+| `allocations` | every `slot-allocated`, `slot-freed` | rules 1, 3, 4 |
+| `submissions` | every `submitted` | rules 1, 3 |
+| `fences` | every `fence-completed` | rules 1, 3 |
+| `uses` | every `first-use`, `whole-upload` | makes rules 1 and 3 exact |
+| `heaps` | every `heap-created`, `heap-destroyed` | rule 4 |
+| `lifetimes` | every `resource-ended`, `resource-revived` | rule 3 |
+| `shutdown` | a run to its end, where everything is freed; what is left was leaked | rule 4 |
+| `resources` | what the application does with resources: `resource-created` to `released` | replay |
+| `zeroing`, `steps`, `snapshots` | the records of that name | comparisons, your own rules |
+
+Without `uses`, a submission is taken to use everything that is allocated at that
+moment. That is right for most code, and wrong for code that knows better and reuses
+memory which no submission ever touched.
+
+If the key is missing, the recording is taken to contain whatever is found in it,
+except `shutdown`, and the report says so.
+
+## Record types
+
+*Inputs* are what the application and the GPU did; `ugv replay` reads only these.
+*Outcomes* are what the code under test decided. The type decides which it is.
+
+`resource`, `id`, `by`, `heap` and `submission` are names that you give: any 64-bit
+number. Do not use an address of your program for them. `queue` and `pool` count
+from 0 and have 32 bits.
+
+A **slot** is the piece of a heap that belongs to one resource. A slot is dead when
+its resource is not wanted any more but the memory cannot be reused yet.
+
+### Inputs
+
+| No. | Type | Fields | Meaning |
+|---|---|---|---|
+| 1 | `resource-created` | `id`, `desc` | A resource exists. It needs no memory before its first use. |
+| 2 | `range-assigned` | `id`, `start`, `bytes` | It stands for this range of the application's memory. |
+| 3 | `covered` | `id`, `by` | `by` took over the range of `id`, which is out of use for now. |
+| 4 | `uncovered` | `id`, `by` | The range belongs to `id` again. |
+| 5 | `first-use` | `id`, `queue`, `kind` | First use by the next submission on the queue. |
+| 6 | `whole-upload` | `id`, `queue` | The next submission on the queue overwrites all of it. |
+| 7 | `pinned` | `id` | Something outside the code under test keeps it alive. |
+| 8 | `unpinned` | `id` | That is over. |
+| 9 | `released` | `id` | The application gave it up for good. |
+| 10 | `submitted` | `queue`, `submission` | Everything recorded for the queue so far was submitted. |
+| 11 | `fence-completed` | `queue`, `submission`, `delay_ns` | The GPU finished it, this long after the submission. |
+| 12 | `out-of-memory` | `pool` (0), `requested_bytes` | The system refused to provide memory. Record every refusal: in a replay, those less than 40 ms apart make one period in which requests of this size or more fail. |
+| 13 | `maintenance` | | The code under test gets time for its regular work now, for example once per frame. Without any of these, a replay does it every 10 ms. |
+
+`kind` in `first-use`: `upload` (writes a part, the rest keeps its contents), `view`
+(reads), `barrier` (neither reads nor writes), `copy` (reads as the source of a
+copy).
+
+`desc` describes the resource. Only `bytes` is required:
+
+| Field | Meaning | Default |
+|---|---|---|
+| `bytes` | size in memory | |
+| `alignment` | alignment it needs, a power of two | 1 |
+| `kind` | `"texture"`, `"buffer"` or `{"other":N}`, 32 bits | `"texture"` |
+| `memory` | `"placed"` in a heap with others, `"dedicated"` heap of its own, `"page-mapped"` | `"placed"` |
+| `pool` | the pool its memory comes from | 0 |
+| `width`, `height`, `depth` | in texels, 32 bits; `depth` also for array layers | 0 |
+| `mips` | mip levels, 8 bits | 0 |
+| `format` | any number, 32 bits, never interpreted | 0 |
+
+Page-mapped resources can be described, but version 1 of `ugv` does not judge them.
+
+### Outcomes
+
+| No. | Type | Fields | Meaning |
+|---|---|---|---|
+| 257 | `slot-allocated` | `resource`, `heap`, `offset`, `bytes` | The resource got a slot. `bytes` includes padding at the end and is not 0. |
+| 258 | `slot-freed` | `resource`, `heap`, `offset`, `bytes` | The slot was given back, with the same numbers. It may still be in use by the GPU. |
+| 259 | `heap-created` | `heap`, `pool` (0), `bytes` | |
+| 260 | `heap-destroyed` | `heap`, `bytes` | |
+| 261 | `resource-ended` | `resource` | It is dead but still has its slot. |
+| 262 | `resource-revived` | `resource` | It is wanted again and keeps its slot. |
+| 263 | `zeroing-issued` | `queue`, `heap`, `offset`, `bytes` | The queue copies zeros over a range. |
+| 264 | `step-done` | `examined` | A maintenance step ended after looking at this many bookkeeping entries. |
+| 265 | `snapshot` | `streamed_bytes`, `heap_bytes`, `dead_bytes`, `free_bytes` | Memory in total: all resources created so far, all heaps, all dead slots, and what belongs to no slot. |
+
+A number in brackets is the default in the text form.
+
+### Your own record types
+
+Choose a name with a dot, such as `example.frame`. `ugv` keeps such records in every
+conversion and otherwise skips them; rules of your own can look at them.
+
+* With a number from 32768 to 65535 under `records` in the settings, they have a
+  field `small` (32 bits) and up to five numbers in `data`. Both forms can hold them:
+  `{"type":"example.frame","small":6,"data":[1,2,3,4,5]}`
+* Without a number they may have any fields, but only the text form can hold them.
+
+Settings of your own work the same way: any key with a dot is kept.
+
+## The text form
+
+UTF-8, one JSON object per line. Empty lines are skipped, and `\r\n` is fine.
+
+* The first line is the settings. The key `ugv` makes it a recording.
+* Each further line is a record: `seq`, `t` (the time), `type` and the fields of the
+  type. `seq` may be missing and is then the one before plus 1, from 0. `t` may be
+  missing and is then the one before.
+* The last line is `{"type":"end","records":N,"dropped":D}` with the number of
+  records and of dropped records. If it is missing, for example because the program
+  crashed, the recording can still be used, and reports say that it may be cut off.
+* In a type that is defined here, an unknown field is an error, so that a typing
+  mistake is not overlooked. An unknown type without a dot is kept and skipped, and
+  reports mention it.
+* A record that has no name, such as one of a later version read from the binary
+  form, has the type `"#"` and its number: `{"type":"#700","small":0,"data":[…]}`.
+
+## The binary form
+
+Everything is little-endian, in blocks of 64 bytes. Words have 8 bytes.
+
+**Header**, one block:
+
+| Bytes | Contents |
+|---|---|
+| 0–7 | the ASCII letters `UGVTRACE` |
+| 8–11 | version, 1 |
+| 12–15 | size of a block, 64 |
+| 16–23 | length of the settings in bytes |
+| 24–63 | 0 |
+
+**Settings**: the JSON text, UTF-8, filled up with zero bytes to whole blocks.
+
+**Records**, one block each:
+
+| Word | Contents |
+|---|---|
+| 0 | sequence number |
+| 1 | time |
+| 2 | bits 0–15: number of the type; bits 16–31: 0; bits 32–63: *small* |
+| 3–7 | *a*, *b*, *c*, *d*, *e* |
+
+Records may be in any order in the file. Fields that are not listed are 0.
+
+| Type | small | a | b | c | d | e |
+|---|---|---|---|---|---|---|
+| 1 `resource-created` | see below | `id` | `bytes` | `width`, `height` | `depth`, `format` | number of an `other` kind, `pool` |
+| 2 `range-assigned` | | `id` | `start` | `bytes` | | |
+| 3 `covered`, 4 `uncovered` | | `id` | `by` | | | |
+| 5 `first-use` | `queue` | `id` | 0 `upload`, 1 `view`, 2 `barrier`, 3 `copy` | | | |
+| 6 `whole-upload` | `queue` | `id` | | | | |
+| 7 `pinned`, 8 `unpinned`, 9 `released` | | `id` | | | | |
+| 10 `submitted` | `queue` | `submission` | | | | |
+| 11 `fence-completed` | `queue` | `submission` | `delay_ns` | | | |
+| 12 `out-of-memory` | `pool` | `requested_bytes` | | | | |
+| 13 `maintenance` | | | | | | |
+| 257 `slot-allocated`, 258 `slot-freed` | | `resource` | `heap` | `offset` | `bytes` | |
+| 259 `heap-created` | `pool` | `heap` | `bytes` | | | |
+| 260 `heap-destroyed` | | `heap` | `bytes` | | | |
+| 261 `resource-ended`, 262 `resource-revived` | | `resource` | | | | |
+| 263 `zeroing-issued` | `queue` | `heap` | `offset` | `bytes` | | |
+| 264 `step-done` | | `examined` | | | | |
+| 265 `snapshot` | | `streamed_bytes` | `heap_bytes` | `dead_bytes` | `free_bytes` | |
+
+Two names in one word: the first is the low half, the second the high half.
+
+*small* of `resource-created`: bits 0–7 hold the exponent of the alignment (16 for
+64 KiB), bits 8–15 the kind (0 texture, 1 buffer, 2 other), bits 16–23 `mips`, bits
+24–31 the memory (0 placed, 1 dedicated, 2 page-mapped).
+
+**Footer**, one block:
+
+| Bytes | Contents |
+|---|---|
+| 0–7 | the ASCII letters `UGVTRFTR` |
+| 8–15 | number of records |
+| 16–23 | number of dropped records |
+| 24–31 | checksum |
+| 32–63 | 0 |
+
+The checksum is FNV-1a with 64 bits over the header, the settings with their zero
+bytes, all records, and bytes 8–23 of the footer. Start with
+`0xcbf29ce484222325`; for each byte, XOR it into the low bits, then multiply by
+`0x100000001b3`, dropping the overflow.
+
+A file without a footer, with a wrong checksum or with an impossible value is
+rejected with a message.
+
+## What may change
+
+As long as the version is 1:
+
+* New record types, settings and names in `contains` may appear. A reader keeps the
+  ones it does not know, skips them and says so. It never fails because of them.
+* The types, numbers, fields and meanings defined here stay as they are. No field is
+  added to an existing type; whatever needs more becomes a new type.
+* Names with a dot and numbers from 32768 are yours. `ugv` never defines any.
+* New defaults may only appear together with new settings.
+
+Anything else gets a new version number. A reader refuses versions it does not know.

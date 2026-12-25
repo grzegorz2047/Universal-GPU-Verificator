@@ -1,0 +1,269 @@
+use crate::{Access, BackendError, Call, Clock, Nanos, PlacementId};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+use ugv_trace::{HeapId, Outcome, PoolId, QueueId};
+
+/// A position on every queue, by queue number. Position `n` means the `n`-th piece
+/// of work that was given to the queue, counting submissions and zeroing copies
+/// from 1.
+pub type QueuePoints = Vec<u64>;
+
+/// Receives what the code under test decides.
+pub trait OutcomeSink: Send + Sync {
+    /// Reports a decision right after it took effect.
+    fn report(&self, outcome: Outcome);
+}
+
+/// Why a read returned the wrong contents.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum StaleCause {
+    /// The memory still holds what an earlier placement wrote.
+    OldContents {
+        /// The placement that wrote it.
+        written_by: PlacementId,
+    },
+    /// The memory was written, but the reading queue does not wait for that.
+    NotVisible {
+        /// The queue that writes.
+        queue: QueueId,
+        /// The position of the write on that queue.
+        point: u64,
+    },
+}
+
+/// Something that happened at the backend.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum BackendOp {
+    /// A heap was created.
+    HeapCreated {
+        /// The heap.
+        heap: HeapId,
+        /// The pool its memory comes from.
+        pool: PoolId,
+        /// Its size.
+        bytes: u64,
+    },
+    /// A heap was destroyed.
+    HeapDestroyed {
+        /// The heap.
+        heap: HeapId,
+        /// Its size.
+        bytes: u64,
+    },
+    /// A resource was placed.
+    Placed {
+        /// Its handle.
+        placement: PlacementId,
+        /// The heap.
+        heap: HeapId,
+        /// Start in the heap.
+        offset: u64,
+        /// Size.
+        bytes: u64,
+    },
+    /// A placed resource was destroyed.
+    Unplaced {
+        /// Its handle.
+        placement: PlacementId,
+    },
+    /// Work was given to a queue.
+    Submitted {
+        /// The queue.
+        queue: QueueId,
+        /// The position of the work on that queue.
+        point: u64,
+        /// What the work uses.
+        accesses: Vec<Access>,
+        /// All work that is certain to be finished before this starts.
+        after: QueuePoints,
+    },
+    /// A zeroing copy was given to a queue.
+    ZerosCopied {
+        /// The queue.
+        queue: QueueId,
+        /// The position of the copy on that queue.
+        point: u64,
+        /// The heap that is written.
+        heap: HeapId,
+        /// Start of the range.
+        offset: u64,
+        /// Size of the range.
+        bytes: u64,
+        /// All work that is certain to be finished before this starts.
+        after: QueuePoints,
+    },
+    /// A read in the submission just reported returned the wrong contents.
+    StaleRead {
+        /// The queue that reads.
+        queue: QueueId,
+        /// The position of the reading work.
+        point: u64,
+        /// What was read.
+        placement: PlacementId,
+        /// The heap that holds it.
+        heap: HeapId,
+        /// The first wrong byte in the heap.
+        offset: u64,
+        /// What is wrong.
+        cause: StaleCause,
+    },
+    /// A queue was told to signal its fence.
+    Signaled {
+        /// The queue.
+        queue: QueueId,
+        /// The value.
+        value: u64,
+        /// The last work before the signal.
+        point: u64,
+    },
+    /// A queue was told to wait for another one.
+    QueueWaited {
+        /// The queue that waits.
+        queue: QueueId,
+        /// The queue it waits for.
+        on: QueueId,
+        /// The value it waits for.
+        value: u64,
+    },
+    /// On the GPU, a fence reached a value. The code does not know yet.
+    FenceReached {
+        /// The queue.
+        queue: QueueId,
+        /// The value.
+        value: u64,
+        /// The last work that is finished now.
+        point: u64,
+        /// When that was. The event itself can come later.
+        at_ns: Nanos,
+    },
+    /// The code learned, from `completed` or `wait`, that a fence reached a value.
+    /// Reported only when this is news.
+    FenceObserved {
+        /// The queue.
+        queue: QueueId,
+        /// The value.
+        value: u64,
+        /// All work the code can now know to be finished, on every queue.
+        finished: QueuePoints,
+    },
+    /// A call returned an error and had no effect.
+    Failed {
+        /// The call.
+        call: Call,
+        /// The error.
+        error: BackendError,
+        /// More about it, if there is more to say.
+        why: &'static str,
+        /// The pool that was asked for, if any.
+        pool: Option<PoolId>,
+        /// The size that was asked for, or 0 if the call has none.
+        bytes: u64,
+    },
+}
+
+/// What the harness is doing with the code under test.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Stage {
+    /// Handing over an input.
+    Input,
+    /// Running a maintenance step.
+    Maintain,
+    /// Shutting down.
+    Finish,
+}
+
+/// What an [`Observer`] can see.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum Observed {
+    /// The code under test was called. Calls can nest when a thread switch is
+    /// forced: a maintenance step then runs inside another call.
+    Begin(Stage),
+    /// The call returned.
+    End(Stage),
+    /// The backend did something.
+    Op(BackendOp),
+    /// The code under test reported something.
+    Outcome(Outcome),
+}
+
+/// One observation.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct Event {
+    /// Position in the sequence of all observations, from 0.
+    pub index: u64,
+    /// When it happened.
+    pub at_ns: Nanos,
+    /// The sequence number of the input that was handed over last.
+    pub seq: u64,
+    /// What happened.
+    pub what: Observed,
+}
+
+/// Watches a run. Called in order, one event at a time. An observer must not call
+/// back into the backend, the journal or the code under test.
+pub trait Observer: Send + Sync {
+    /// Something happened.
+    fn observe(&self, event: &Event);
+}
+
+/// Puts everything that happens in a run into one order.
+pub struct Journal {
+    clock: Arc<dyn Clock>,
+    observers: Vec<Arc<dyn Observer>>,
+    seq: AtomicU64,
+    /// Index and time of the next event.
+    next: Mutex<(u64, Nanos)>,
+}
+
+impl Journal {
+    /// A journal that tells `observers` about everything.
+    pub fn new(clock: Arc<dyn Clock>, observers: Vec<Arc<dyn Observer>>) -> Self {
+        Self {
+            clock,
+            observers,
+            seq: AtomicU64::new(0),
+            next: Mutex::new((0, 0)),
+        }
+    }
+
+    /// Events from now on belong to the input with this sequence number.
+    pub fn set_seq(&self, seq: u64) {
+        self.seq.store(seq, Ordering::SeqCst);
+    }
+
+    /// Adds an event.
+    pub fn add(&self, what: Observed) {
+        self.add_at(self.clock.now(), what);
+    }
+
+    pub(crate) fn add_at(&self, at_ns: Nanos, what: Observed) {
+        let mut next = self.next.lock().unwrap_or_else(PoisonError::into_inner);
+        next.1 = next.1.max(at_ns);
+        let event = Event {
+            index: next.0,
+            at_ns: next.1,
+            seq: self.seq.load(Ordering::SeqCst),
+            what,
+        };
+        next.0 += 1;
+        for observer in &self.observers {
+            observer.observe(&event);
+        }
+    }
+
+    /// Number of events so far.
+    pub fn len(&self) -> u64 {
+        self.next.lock().unwrap_or_else(PoisonError::into_inner).0
+    }
+
+    /// True if nothing has happened yet.
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
+impl OutcomeSink for Journal {
+    fn report(&self, outcome: Outcome) {
+        self.add(Observed::Outcome(outcome));
+    }
+}

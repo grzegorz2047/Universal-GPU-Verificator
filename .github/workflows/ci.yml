@@ -1,0 +1,79 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v5
+      - name: Install Rust
+        run: |
+          rustup toolchain install stable --profile minimal --component rustfmt,clippy
+          rustup default stable
+      - name: Format
+        run: cargo fmt --all --check
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: Tests
+        run: cargo test --workspace --locked
+      - name: Tests without the named points for thread switches
+        run: cargo test -p ugv-core --no-default-features --locked
+      - name: Build
+        run: cargo build --release --workspace --locked
+      - name: Calibrate the harness with the reference implementation
+        run: ./target/release/ugv calibrate --json calibrate.json
+      - name: Check the two attached examples
+        # The live run is skipped here, see docs/CALIBRATION.md.
+        run: |
+          ./target/release/attach-gpu-alloc calibrate --clean-seeds 20 --live-seconds 0
+          ./target/release/attach-regions calibrate --clean-seeds 20 --live-seconds 0 --rules examples/attach-regions/rules.json
+      - name: Judge recordings of a program in C
+        run: |
+          gcc -std=c99 -Wall -Wextra -Werror -o pool examples/c-writer/pool.c
+          ./pool good.jsonl
+          ./target/release/ugv judge good.jsonl
+          ./pool bad.jsonl early-reuse
+          if ./target/release/ugv judge bad.jsonl > bad.txt; then echo "the mistake was not found"; exit 1; fi
+          grep "reuse-after-fence *broken" bad.txt
+      - name: Compare two configurations
+        run: ./target/release/ugv compare --a first-fit --b first-fit,grace-ms=1 --json compare.json --html compare.html
+      - uses: actions/upload-artifact@v4
+        with:
+          name: reports-${{ matrix.os }}
+          path: |
+            calibrate.json
+            compare.json
+            compare.html
+
+  same-results:
+    name: Same results on Linux and Windows
+    needs: check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+      - name: Compare the results byte by byte
+        run: |
+          for report in calibrate compare; do
+            for os in ubuntu-latest windows-latest; do
+              jq .result "reports-$os/$report.json" > "$report-$os.json"
+            done
+            cmp "$report-ubuntu-latest.json" "$report-windows-latest.json"
+            sha256sum "$report"-*.json
+          done

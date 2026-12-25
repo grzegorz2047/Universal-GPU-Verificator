@@ -1,0 +1,345 @@
+//! Runs a workload with real threads in real time and records it.
+//!
+//! This is the counterpart of [`replay`](crate::replay): what it records can be
+//! replayed, and the two runs compared. The GPU is still the fake one. Nothing
+//! else in this crate reads the wall clock.
+#![allow(clippy::disallowed_methods)] // see above
+
+use crate::replay::{delays, refusals};
+use crate::{
+    BackendError, BackendOp, Call, Clock, Event, Factory, FakeBackend, FaultPlan, Harness, Journal,
+    Nanos, Observed, Observer, Subject, SyncPoints,
+};
+use std::collections::{BTreeMap, VecDeque};
+use std::io::Write;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::thread;
+use std::time::{Duration, Instant};
+use ugv_trace::{
+    Content, Input, InputTrace, Outcome, QueueId, Recorder, ResourceId, Settings, Snapshot,
+    SubmissionId,
+};
+
+/// The time since this clock was made.
+#[derive(Debug)]
+pub struct SystemClock(Instant);
+
+impl SystemClock {
+    /// A clock that shows 0 now.
+    #[allow(clippy::new_without_default)] // a default that depends on the time surprises
+    pub fn new() -> Self {
+        Self(Instant::now())
+    }
+}
+
+impl Clock for SystemClock {
+    fn now(&self) -> Nanos {
+        self.0.elapsed().as_nanos() as Nanos
+    }
+
+    fn sleep_until(&self, deadline: Nanos) {
+        let left = deadline.saturating_sub(self.now());
+        if left > 0 {
+            thread::sleep(Duration::from_nanos(left));
+        }
+    }
+}
+
+/// Settings of a live run.
+#[derive(Clone, Copy, Debug)]
+pub struct LiveConfig {
+    /// Time between maintenance steps.
+    pub step_ns: Nanos,
+    /// Time between memory snapshots.
+    pub snapshot_ns: Nanos,
+}
+
+impl Default for LiveConfig {
+    fn default() -> Self {
+        Self {
+            step_ns: 10_000_000,
+            snapshot_ns: 2_000_000_000,
+        }
+    }
+}
+
+/// The settings for a recording of a live run of `script`.
+pub fn settings(script: &InputTrace) -> Settings {
+    Settings {
+        producer: concat!("ugv live run ", env!("CARGO_PKG_VERSION")).to_owned(),
+        contains: Some(Content::ALL.map(|c| c.name().to_owned()).into()),
+        ..Settings::clone(script.settings())
+    }
+}
+
+/// Copies what the run produces into the recording. It works inside the journal,
+/// so the end of a submission is recorded before the code can learn of it.
+struct Tap<W: Write + Send + 'static> {
+    recorder: Arc<Recorder<W>>,
+    /// The application's submissions of each queue.
+    queues: Vec<Mutex<Submissions>>,
+}
+
+#[derive(Default)]
+struct Submissions {
+    /// Being handed to the code under test.
+    current: Option<(SubmissionId, Nanos)>,
+    /// Not finished: position, name and time of submission.
+    running: VecDeque<(u64, SubmissionId, Nanos)>,
+}
+
+impl<W: Write + Send + 'static> Tap<W> {
+    fn submissions(&self, queue: QueueId) -> MutexGuard<'_, Submissions> {
+        let queue = &self.queues[queue.0 as usize];
+        queue.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+impl<W: Write + Send + 'static> Observer for Tap<W> {
+    fn observe(&self, event: &Event) {
+        match event.what {
+            Observed::Outcome(outcome) => self.recorder.outcome(event.at_ns, &outcome),
+            Observed::Op(BackendOp::Failed {
+                call: Call::CreateHeap,
+                error: BackendError::OutOfMemory,
+                pool: Some(pool),
+                bytes: requested_bytes,
+                ..
+            }) => {
+                let refused = Input::OutOfMemory {
+                    pool,
+                    requested_bytes,
+                };
+                self.recorder.input(event.at_ns, &refused);
+            }
+            Observed::Op(BackendOp::Submitted { queue, point, .. }) => {
+                let mut list = self.submissions(queue);
+                if let Some((submission, since)) = list.current.take() {
+                    list.running.push_back((point, submission, since));
+                }
+            }
+            Observed::Op(BackendOp::FenceReached {
+                queue,
+                point,
+                at_ns,
+                ..
+            }) => {
+                let mut list = self.submissions(queue);
+                while list.running.front().is_some_and(|(p, ..)| *p <= point) {
+                    if let Some((_, submission, since)) = list.running.pop_front() {
+                        let completed = Input::FenceCompleted {
+                            queue,
+                            submission,
+                            delay_ns: at_ns.saturating_sub(since),
+                        };
+                        self.recorder.input(at_ns, &completed);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// An input of the script, and how far the other threads must have come first.
+struct Task {
+    at_ns: Nanos,
+    input: Input,
+    /// Thread and position in the script.
+    after: Vec<(usize, u64)>,
+    position: u64,
+}
+
+/// Splits the script: thread 0 for the application, one thread for each further
+/// queue. What happens to one resource keeps its order across threads.
+fn split(script: &InputTrace, queues: u32) -> Vec<Vec<Task>> {
+    let mut threads: Vec<Vec<Task>> = (0..queues.max(1)).map(|_| Vec::new()).collect();
+    // For each resource, where its last use happens. A use counts as done when
+    // the submission that contains it is.
+    let mut last: BTreeMap<ResourceId, (usize, u64)> = BTreeMap::new();
+    let mut open: BTreeMap<QueueId, Vec<ResourceId>> = BTreeMap::new();
+    for (position, r) in (0u64..).zip(script.records()) {
+        let (queue, ids) = match r.what {
+            Input::ResourceCreated { id, .. }
+            | Input::RangeAssigned { id, .. }
+            | Input::Pinned { id }
+            | Input::Unpinned { id }
+            | Input::Released { id } => (None, vec![id]),
+            Input::Covered { id, by } | Input::Uncovered { id, by } => (None, vec![id, by]),
+            Input::FirstUse { id, queue, .. } | Input::WholeUpload { id, queue } => {
+                open.entry(queue).or_default().push(id);
+                (Some(queue), vec![id])
+            }
+            Input::Submitted { queue, .. } => (Some(queue), Vec::new()),
+            // Fences, memory and maintenance are up to the live run.
+            _ => continue,
+        };
+        let thread = queue.map_or(0, |q| q.0 as usize);
+        let after = ids.iter().filter_map(|id| last.get(id).copied());
+        let after = after.filter(|(t, _)| *t != thread).collect();
+        for id in ids {
+            last.insert(id, (thread, position));
+        }
+        if let Input::Submitted { queue, .. } = r.what {
+            for id in open.remove(&queue).unwrap_or_default() {
+                last.insert(id, (thread, position));
+            }
+        }
+        threads[thread].push(Task {
+            at_ns: r.at_ns,
+            input: r.what,
+            after,
+            position,
+        });
+    }
+    threads
+}
+
+/// Plays `script` in real time against the code that `factory` builds, and
+/// records what really happens: one thread for the application, one for every
+/// further queue, one for maintenance and the recorder's own. Returns the measured
+/// duration. The caller makes the recorder with [`settings`] and finishes it.
+///
+/// # Panics
+///
+/// If the code under test panics.
+pub fn run_and_record<W: Write + Send + 'static>(
+    script: &InputTrace,
+    config: LiveConfig,
+    factory: &Factory<'_>,
+    recorder: &Arc<Recorder<W>>,
+) -> Nanos {
+    let clock = Arc::new(SystemClock::new());
+    let queues = script.queues();
+    let tap = Arc::new(Tap {
+        recorder: recorder.clone(),
+        queues: (0..queues).map(|_| Mutex::default()).collect(),
+    });
+    let journal = Arc::new(Journal::new(clock.clone(), vec![tap.clone()]));
+    let backend = Arc::new(FakeBackend::new(
+        clock.clone(),
+        journal.clone(),
+        script.settings().clone(),
+        queues,
+        4_000_000,
+        FaultPlan::default(),
+    ));
+    backend.refuse_memory(refusals(script));
+    let subject = factory(Harness {
+        settings: script.settings().clone(),
+        queues,
+        clock: clock.clone(),
+        backend: backend.clone(),
+        outcomes: journal.clone(),
+        points: SyncPoints::none(),
+    });
+    let threads = split(script, queues);
+    let live = Live {
+        clock: &clock,
+        backend: &backend,
+        journal: &journal,
+        subject: &*subject,
+        tap: &tap,
+        delays: delays(script),
+        progress: threads.iter().map(|_| AtomicU64::new(0)).collect(),
+        streamed_bytes: AtomicU64::new(0),
+        stop: AtomicBool::new(false),
+    };
+    thread::scope(|scope| {
+        let live = &live;
+        let workers = threads.iter().enumerate();
+        let workers: Vec<_> = workers
+            .map(|(index, tasks)| scope.spawn(move || live.play(index, tasks)))
+            .collect();
+        scope.spawn(|| live.maintain(&config));
+        let results: Vec<_> = workers.into_iter().map(|w| w.join()).collect();
+        live.stop.store(true, Ordering::SeqCst);
+        for result in results {
+            result.unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+        }
+    });
+    let end = clock.now();
+    subject.finish();
+    end
+}
+
+struct Live<'a, W: Write + Send + 'static> {
+    clock: &'a SystemClock,
+    backend: &'a FakeBackend,
+    journal: &'a Journal,
+    subject: &'a dyn Subject,
+    tap: &'a Tap<W>,
+    delays: BTreeMap<(QueueId, SubmissionId), Nanos>,
+    /// How far each thread has come in the script.
+    progress: Vec<AtomicU64>,
+    streamed_bytes: AtomicU64,
+    stop: AtomicBool,
+}
+
+/// How often waiting threads look again.
+const POLL: Duration = Duration::from_micros(200);
+
+impl<W: Write + Send + 'static> Live<'_, W> {
+    fn play(&self, thread: usize, tasks: &[Task]) {
+        // Even if this thread panics, the others must not wait for it forever.
+        struct Release<'a>(&'a AtomicU64);
+        impl Drop for Release<'_> {
+            fn drop(&mut self) {
+                self.0.store(u64::MAX, Ordering::SeqCst);
+            }
+        }
+        let _release = Release(&self.progress[thread]);
+        for task in tasks {
+            self.clock.sleep_until(task.at_ns);
+            for &(other, position) in &task.after {
+                while self.progress[other].load(Ordering::SeqCst) <= position {
+                    thread::sleep(POLL);
+                }
+            }
+            self.input(&task.input);
+            self.progress[thread].store(task.position + 1, Ordering::SeqCst);
+        }
+    }
+
+    fn input(&self, input: &Input) {
+        let now = self.clock.now();
+        self.tap.recorder.input(now, input);
+        if let Input::ResourceCreated { desc, .. } = input {
+            self.streamed_bytes.fetch_add(desc.bytes, Ordering::SeqCst);
+        }
+        let Input::Submitted { queue, submission } = *input else {
+            return self.subject.input(input);
+        };
+        if let Some(&delay) = self.delays.get(&(queue, submission)) {
+            self.backend.set_latency(queue, delay);
+        }
+        self.tap.submissions(queue).current = Some((submission, now));
+        self.subject.input(input);
+    }
+
+    fn maintain(&self, config: &LiveConfig) {
+        let mut step = 1;
+        let mut snapshots = 1;
+        while !self.stop.load(Ordering::SeqCst) {
+            self.clock.sleep_until(step * config.step_ns);
+            let begin = self.clock.now();
+            self.tap.recorder.input(begin, &Input::Maintenance);
+            self.subject.maintain();
+            let now = self.clock.now();
+            if now >= snapshots * config.snapshot_ns {
+                snapshots += 1;
+                let memory = self.subject.memory();
+                self.journal
+                    .add(Observed::Outcome(Outcome::Snapshot(Snapshot {
+                        streamed_bytes: self.streamed_bytes.load(Ordering::SeqCst),
+                        heap_bytes: memory.heap_bytes,
+                        dead_bytes: memory.dead_bytes,
+                        free_bytes: memory.free_bytes,
+                    })));
+            }
+            // A step that took too long is not made up for.
+            step = (step + 1).max(now / config.step_ns);
+        }
+    }
+}

@@ -1,0 +1,6 @@
+{
+  "rules": {
+    "reclaim-in-time": { "enabled": false },
+    "regions.recycle-empty": { "within_ms": 500 }
+  }
+}

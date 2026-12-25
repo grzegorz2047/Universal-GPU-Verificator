@@ -2,3 +2,4 @@
 *.png
 *.bmp
 target/
+!docs/format-examples/*.ugv

@@ -1,0 +1,319 @@
+//! Both forms of a recording: everything survives a round trip, nothing damaged
+//! is read, and the examples of `docs/FORMAT.md` stay valid.
+
+use std::collections::BTreeSet;
+use std::path::PathBuf;
+use ugv_trace::synth::{Layout, Streaming, streaming};
+use ugv_trace::*;
+
+/// A recording with every type of record.
+fn sample() -> Recording {
+    let id = ResourceId(7);
+    let by = ResourceId(8);
+    let (queue, heap, pool) = (QueueId(1), HeapId(3), PoolId(1));
+    let submission = SubmissionId(5);
+    let desc = ResourceDesc {
+        bytes: 5_000_000,
+        alignment: 65_536,
+        kind: Kind::Other(3),
+        memory: Memory::Dedicated,
+        pool,
+        width: 640,
+        height: 480,
+        depth: 6,
+        mips: 9,
+        format: 4_000_000_000,
+    };
+    let start = Offset::from_base(0x1000, 0x5000).unwrap();
+    let kinds = [
+        UseKind::Upload,
+        UseKind::View,
+        UseKind::Barrier,
+        UseKind::Copy,
+    ];
+    let bytes = 5_000_000;
+    let mut inputs = vec![
+        Input::ResourceCreated { id, desc },
+        Input::RangeAssigned { id, start, bytes },
+        Input::Covered { id, by },
+        Input::Uncovered { id, by },
+        Input::WholeUpload { id, queue },
+        Input::Pinned { id },
+        Input::Unpinned { id },
+        Input::Released { id },
+        Input::Submitted { queue, submission },
+        Input::FenceCompleted {
+            queue,
+            submission,
+            delay_ns: 99,
+        },
+        Input::OutOfMemory {
+            pool,
+            requested_bytes: 1 << 40,
+        },
+        Input::Maintenance,
+    ];
+    inputs.extend(kinds.map(|kind| Input::FirstUse { id, queue, kind }));
+    let (resource, offset, bytes) = (id, 65_536, 131_072);
+    let outcomes = vec![
+        Outcome::HeapCreated {
+            heap,
+            pool,
+            bytes: 1 << 24,
+        },
+        Outcome::SlotAllocated {
+            resource,
+            heap,
+            offset,
+            bytes,
+        },
+        Outcome::ZeroingIssued {
+            queue,
+            heap,
+            offset,
+            bytes,
+        },
+        Outcome::ResourceEnded { resource },
+        Outcome::ResourceRevived { resource },
+        Outcome::SlotFreed {
+            resource,
+            heap,
+            offset,
+            bytes,
+        },
+        Outcome::HeapDestroyed {
+            heap,
+            bytes: 1 << 24,
+        },
+        Outcome::StepDone { examined: 12 },
+        Outcome::Snapshot(Snapshot {
+            streamed_bytes: 1,
+            heap_bytes: 2,
+            dead_bytes: 3,
+            // Too large for a floating-point number.
+            free_bytes: u64::MAX,
+        }),
+    ];
+    let raw = |kind| OtherRecord::Raw {
+        kind,
+        small: 6,
+        data: [1, 2, 3, 4, u64::MAX],
+    };
+    let records = (inputs.into_iter().map(Record::Input))
+        .chain(outcomes.into_iter().map(Record::Outcome))
+        // One of the project's own, one from a later version.
+        .chain([raw(40_000), raw(700)].map(Record::Other));
+    let records = (0u64..).zip(records).map(|(i, what)| Recorded {
+        seq: 2 * i,
+        at_ns: 1000 * i,
+        what,
+    });
+    let settings = Settings {
+        producer: "example".into(),
+        unit_bytes: 65_536,
+        alignment: 65_536,
+        heap_bytes: 1 << 24,
+        pools: vec![
+            Pool {
+                name: "device".into(),
+                bytes: 8 << 30,
+                access: PoolAccess::DeviceOnly,
+            },
+            Pool {
+                name: "upload".into(),
+                bytes: 1 << 30,
+                access: PoolAccess::CpuVisible,
+            },
+        ],
+        queues: vec!["main".into(), "copy".into()],
+        contains: Some(Content::ALL.map(|c| c.name().to_owned()).into()),
+        kinds: [(3, "example.light-map".to_owned())].into(),
+        records: [("example.frame".to_owned(), 40_000)].into(),
+        other: [("example.build".to_owned(), 17.into())]
+            .into_iter()
+            .collect(),
+        ..Settings::default()
+    };
+    Recording::new(settings, records.collect(), 3, true).unwrap()
+}
+
+fn binary(recording: &Recording) -> Vec<u8> {
+    recording.write_binary(Vec::new()).unwrap()
+}
+
+fn text(recording: &Recording) -> String {
+    String::from_utf8(recording.write_text(Vec::new()).unwrap()).unwrap()
+}
+
+fn read(bytes: impl AsRef<[u8]>) -> Result<Recording, String> {
+    Recording::read(bytes.as_ref()).map_err(|e| e.to_string())
+}
+
+#[test]
+fn both_forms_hold_everything() {
+    let synth = Recording::of_inputs(streaming(Streaming::quick(1)));
+    let mut without_end = synth.clone();
+    without_end.complete = false;
+    for recording in [sample(), synth, without_end] {
+        assert_eq!(read(text(&recording)).unwrap(), recording);
+        let mut complete = recording;
+        complete.complete = true;
+        let from_text = read(text(&complete)).unwrap();
+        assert_eq!(read(binary(&from_text)).unwrap(), complete);
+        assert_eq!(binary(&from_text), binary(&complete));
+    }
+}
+
+#[test]
+fn the_examples_of_the_specification_are_current() {
+    let folder = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../docs/format-examples");
+    let minimal = read(std::fs::read(folder.join("minimal.jsonl")).unwrap()).unwrap();
+    for (name, recording) in [("every-record", sample()), ("minimal", minimal)] {
+        let (ugv, jsonl) = (
+            folder.join(format!("{name}.ugv")),
+            folder.join(format!("{name}.jsonl")),
+        );
+        if std::env::var_os("UGV_WRITE_EXAMPLES").is_some() {
+            std::fs::write(&ugv, binary(&recording)).unwrap();
+            if name == "every-record" {
+                std::fs::write(&jsonl, text(&recording)).unwrap();
+            }
+        }
+        assert_eq!(std::fs::read(&ugv).unwrap(), binary(&recording), "{name}");
+        assert_eq!(
+            read(std::fs::read(&jsonl).unwrap()).unwrap(),
+            recording,
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn every_flipped_byte_of_a_binary_file_is_noticed() {
+    let good = binary(&sample());
+    for at in 0..good.len() {
+        let mut bad = good.clone();
+        bad[at] ^= 0x41;
+        // The unused end of the footer is the only place that may differ.
+        let unused = good.len() - 32;
+        assert!(
+            read(bad).is_err() || at >= unused,
+            "byte {at} was not checked"
+        );
+    }
+}
+
+#[test]
+fn every_shortened_binary_file_is_noticed() {
+    let good = binary(&sample());
+    for length in 0..good.len() {
+        assert!(read(&good[..length]).is_err(), "length {length}");
+    }
+}
+
+#[test]
+fn errors_say_what_is_wrong() {
+    let message = |b: &[u8]| read(b).unwrap_err();
+    let good = binary(&sample());
+    assert_eq!(message(b"PNG"), "this is not a ugv recording");
+    assert_eq!(message(b"{\"a\":1}"), "this is not a ugv recording");
+    let newer = "recording has format version 2, but only version 1 is supported";
+    let mut bytes = good.clone();
+    bytes[8] = 2;
+    assert_eq!(message(&bytes), newer);
+    assert_eq!(message(b"{\"ugv\":2}"), newer);
+    assert_eq!(
+        message(&good[..good.len() - 64]),
+        "recording is cut off: the footer is missing"
+    );
+    let line = |second: &str| message(format!("{{\"ugv\":1}}\n{second}\n").as_bytes());
+    assert_eq!(
+        line(r#"{"type":"released"}"#),
+        "line 2: released: missing field `id`"
+    );
+    assert!(line(r#"{"type":"released","id":1,"it":2}"#).contains("unknown field `it`"));
+    assert_eq!(line(r#"{"id":1}"#), "line 2: a record needs a `type`");
+    assert_eq!(
+        line(r#"{"type":"pinned","id":1,"t":-1}"#),
+        "line 2: bad `t`"
+    );
+    assert!(line("{").starts_with("line 2: "));
+    let pool = r#"{"type":"heap-created","heap":1,"pool":1,"bytes":8}"#;
+    assert_eq!(
+        line(pool),
+        "recording is damaged: a record names a pool that the settings do not have"
+    );
+    let odd = r#"{"type":"resource-created","id":1,"desc":{"bytes":8,"alignment":3}}"#;
+    assert_eq!(line(odd), "line 2: bad alignment");
+    assert_eq!(
+        message(b"{\"ugv\":1,\"unit_bytes\":5000}"),
+        "recording is damaged: `unit_bytes` is not a power of two"
+    );
+}
+
+#[test]
+fn a_small_start_is_enough() {
+    let recording = read("{\"ugv\":1}\n{\"type\":\"released\",\"id\":1}\n").unwrap();
+    assert_eq!(recording.contents(), [Content::Resources].into());
+    let notes = recording.notes().join("\n");
+    assert!(notes.contains("no end record"), "{notes}");
+    assert!(notes.contains("do not say what"), "{notes}");
+}
+
+#[test]
+fn what_is_not_known_is_kept() {
+    let file = concat!(
+        r#"{"ugv":1,"unit_byte":1,"mine.x":[1],"records":{"mine.a":32768},"contains":["resources"]}"#,
+        "\n",
+        r#"{"seq":0,"t":0,"type":"mine.a","small":2,"data":[7]}"#,
+        "\n",
+        r##"{"seq":1,"t":0,"type":"#600"}"##,
+        "\n",
+        r#"{"seq":2,"t":5,"type":"mine.b","deep":{"list":[1,2.5,null]}}"#,
+        "\n",
+        r#"{"type":"end","records":3}"#,
+        "\n"
+    );
+    let recording = read(file).unwrap();
+    assert_eq!(recording.others.len(), 3);
+    assert_eq!(read(text(&recording)).unwrap(), recording);
+    let notes = recording.notes().join("\n");
+    assert!(notes.contains("`unit_byte` is not known"), "{notes}");
+    assert!(!notes.contains("mine.x"), "{notes}");
+    assert!(notes.contains("2 records of project-defined"), "{notes}");
+    assert!(notes.contains("1 records of unknown"), "{notes}");
+    // Free fields exist in the text form only.
+    let error = recording.write_binary(Vec::new()).unwrap_err().to_string();
+    assert!(error.contains("`mine.b`"), "{error}");
+}
+
+#[test]
+fn an_address_below_its_base_is_refused() {
+    assert_eq!(Offset::from_base(100, 99), None);
+    assert_eq!(Offset::from_base(100, 130), Some(Offset::new(30)));
+}
+
+#[test]
+fn the_generator_repeats_itself() {
+    let settings = Streaming::quick(3);
+    assert_eq!(streaming(settings), streaming(settings));
+    assert_ne!(streaming(settings), streaming(Streaming::quick(6)));
+}
+
+#[test]
+fn the_generator_covers_every_kind_of_input_in_every_layout() {
+    for seed in 0..3 {
+        let settings = Streaming::quick(seed);
+        assert_eq!(settings.layout, Layout::ALL[seed as usize]);
+        let trace = streaming(settings);
+        let mut seen = BTreeSet::new();
+        for r in trace.records() {
+            let name = format!("{:?}", r.what);
+            seen.insert(name.split([' ', '{']).next().unwrap().to_owned());
+        }
+        assert_eq!(seen.len(), 12, "{seen:?}");
+        assert_eq!(trace.queues(), settings.layout.queues);
+        let times: Vec<u64> = trace.records().iter().map(|r| r.at_ns).collect();
+        assert!(times.is_sorted());
+    }
+}

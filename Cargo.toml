@@ -1,0 +1,28 @@
+[workspace]
+resolver = "3"
+members = ["crates/*", "examples/attach-gpu-alloc", "examples/attach-regions"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/grzegorz2047/Universal-GPU-Verificator"
+
+[workspace.dependencies]
+ugv-trace = { path = "crates/ugv-trace", version = "0.1.0" }
+ugv-core = { path = "crates/ugv-core", version = "0.1.0" }
+ugv-judge = { path = "crates/ugv-judge", version = "0.1.0" }
+ugv-reference = { path = "crates/ugv-reference", version = "0.1.0" }
+ugv-cli = { path = "crates/ugv-cli", version = "0.1.0" }
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+disallowed_methods = "warn"
+
+[profile.dev]
+opt-level = 1

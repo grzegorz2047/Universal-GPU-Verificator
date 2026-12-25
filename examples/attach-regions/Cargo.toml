@@ -1,0 +1,19 @@
+[package]
+name = "attach-regions"
+description = "Example: testing an allocator without free lists, with a rule of its own, with ugv"
+publish = false
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+ugv-trace.workspace = true
+ugv-core.workspace = true
+ugv-cli.workspace = true
+ugv-judge.workspace = true
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+disallowed_methods = "warn"
