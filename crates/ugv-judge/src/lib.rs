@@ -101,7 +101,8 @@
 //! out to be a violation for another reason, the open case is dropped.
 //!
 //! * A `slot-used` that says nothing is counted in [`Verdict::ignored_names`]. The uses that
-//!   it was perhaps meant for can mean every slot of the resource.
+//!   it was perhaps meant for can mean every slot of the resource. Another name for work
+//!   without a list that was submitted already is only counted.
 //! * A `slot-used` for a slot that the resource has lost is counted in
 //!   [`Verdict::lost_slots_named`]. Either the record is wrong, or the work uses memory that
 //!   was given up. If another resource had the memory before the work was finished, that is an
@@ -254,13 +255,16 @@
 //!   `submission`, if the recording ends or is cut off before the second one. For rule 1, a
 //!   single completion counts as the end of everything that was submitted with this number
 //!   until then.
+//! * That a `fence-completed` is missing, if work with another number is finished later on the
+//!   queue. The only completion with a number is then taken for the end of all its lists, so
+//!   rule 3 can blame correct code for dead memory of the later ones.
 //! * Dead memory that stays until its own of as many completions as lists with the same
 //!   `submission`, although the first one meant all lists.
 //! * A `slot-used` that names the wrong slot, if the resource has that one, too. The same
 //!   goes for a wrong list or queue in which the resource is used as well. Without lists, that
 //!   is every queue on which it was ever used.
 //! * A use of memory that the resource has lost, if it has another slot or gets one later, and
-//!   no `slot-used` names the lost one.
+//!   no `slot-used` names the lost one. If it lost several, only the last one is looked at.
 //! * More work that uses a slot after its release, once one such case was reported for the
 //!   slot. Each slot is reported once.
 //! * Which of several `slot-used` is wrong if one of them is. If two for the same resource

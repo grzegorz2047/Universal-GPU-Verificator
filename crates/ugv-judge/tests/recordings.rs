@@ -1,7 +1,7 @@
 //! Recordings in text form, judged as they are.
 
 use std::sync::Arc;
-use ugv_core::{Misnamed, Observer, play_back};
+use ugv_core::{MemoryNow, Misnamed, Observer, play_back};
 use ugv_judge::{Judge, JudgeConfig, Rule, Status, Verdict};
 use ugv_trace::Recording;
 
@@ -2294,12 +2294,15 @@ fn work_that_names_memory_of_another_resource_is_open() {
     // It is counted apart from names that fit nowhere, with the release and the new owner.
     assert_eq!((verdict.ignored_names, verdict.lost_slots_named), (0, 1));
     let name = verdict.first_lost_slots_named[0];
-    let lost = |now: Option<u64>| Misnamed::Lost {
+    let lost = |now| Misnamed::Lost {
         freed_seq: 7,
         freed_at_ns: 5_000_000,
-        now_of: now.map(ugv_trace::ResourceId),
+        now,
     };
-    assert_eq!((name.seq, name.why), (14, lost(Some(2))));
+    assert_eq!(
+        (name.seq, name.why),
+        (14, lost(MemoryNow::Of(ugv_trace::ResourceId(2))))
+    );
     assert_eq!(
         name.to_string(),
         "`slot-used` says that list 3 for q0 uses r1 at 0x0 of h0, but r1 lost that slot at \
@@ -2327,7 +2330,10 @@ fn work_that_names_memory_of_another_resource_is_open() {
     // Nobody else has the memory, or only once the work is finished.
     let verdict = judge_changed(text, |records| drop(records.drain(8..13)));
     assert_eq!(only_open(&verdict), []);
-    assert_eq!(verdict.first_lost_slots_named[0].why, lost(None));
+    assert_eq!(
+        verdict.first_lost_slots_named[0].why,
+        lost(MemoryNow::Nobodys)
+    );
     // Somebody gets it while the work runs.
     let verdict = judge_changed(text, |records| {
         let slot = records[9].clone();
@@ -2500,4 +2506,129 @@ fn short_times_tell_which_work_a_completion_is_about() {
     for delay in [0, 1] {
         assert_eq!(only_open(&judged(frames(delay, false))), RULE_1_OPEN);
     }
+}
+
+#[test]
+fn fences_that_are_read_newest_first_end_nothing_too_early() {
+    for text in [
+        include_str!("recordings/later-work-read-first-and-dead.jsonl"),
+        include_str!("recordings/later-work-read-first-one-for-each-list.jsonl"),
+    ] {
+        let verdict = judge_file(text);
+        assert_eq!(only_open(&verdict), []);
+        assert!(passed(&verdict).contains(&Rule::ReclaimInTime));
+    }
+    let text = include_str!("recordings/later-work-read-first-and-reused.jsonl");
+    let verdict = judge_file(text);
+    assert_eq!(broken(&verdict), [(Rule::ReuseAfterFence, 1)]);
+    assert_eq!((verdict.violations[0].seq, &verdict.open[..]), (6, &[][..]));
+}
+
+#[test]
+fn a_late_name_without_a_list_is_not_about_work_that_was_thrown_away() {
+    let text = include_str!("recordings/name-after-discarded-work.jsonl");
+    let verdict = judge_file(text);
+    assert_eq!(only_open(&verdict), []);
+    assert_eq!(verdict.ignored_names, 0);
+    // Several were thrown away.
+    let verdict = judge_changed(text, |records| {
+        let more: Vec<String> = records[4..6].to_vec();
+        records.splice(6..6, more);
+    });
+    assert_eq!(only_open(&verdict), []);
+    // The slot that the name means is reused too early.
+    let verdict = judge_file(include_str!(
+        "recordings/name-after-discarded-work-reused.jsonl"
+    ));
+    assert_eq!(broken(&verdict), [(Rule::ReuseAfterFence, 1)]);
+    assert_eq!((verdict.violations[0].seq, &verdict.open[..]), (8, &[][..]));
+}
+
+#[test]
+fn work_without_memory_perhaps_uses_the_slot_that_was_freed_last() {
+    // The older of two slots is freed last, and somebody else gets it.
+    let text = include_str!("recordings/older-of-two-slots-freed-last.jsonl");
+    let verdict = judge_file(text);
+    assert_eq!(only_open(&verdict), RULE_1_OPEN);
+    assert!(verdict.open_cases[0].message.contains("0x0..0x10000"));
+    // The other one is freed last.
+    let verdict = judge_changed(text, |records| records.swap(2, 3));
+    assert_eq!(only_open(&verdict), []);
+}
+
+#[test]
+fn another_name_after_the_submission_without_a_list_is_counted_and_changes_nothing() {
+    let second = include_str!("recordings/second-name-after-the-submission.jsonl");
+    let no_first = include_str!("recordings/name-of-a-slot-after-the-work-ended.jsonl");
+    for text in [second, no_first] {
+        let verdict = judge_file(text);
+        assert_eq!(only_open(&verdict), []);
+        assert_eq!((verdict.ignored_names, verdict.lost_slots_named), (1, 0));
+        let name = verdict.first_ignored_names[0];
+        assert_eq!((name.seq, name.why), (5, Misnamed::TooLate));
+    }
+    // Work that was thrown away in between does not hide that.
+    let verdict = judge_changed(second, |records| {
+        let away = r#"{"t":5000,"type":"discarded","queue":0}"#;
+        records.splice(5..5, [records[1].clone(), away.to_owned()]);
+    });
+    assert_eq!((only_open(&verdict), verdict.ignored_names), (vec![], 1));
+    assert_eq!(verdict.first_ignored_names[0].why, Misnamed::TooLate);
+    // The first slot is still certain, also for other work that uses the resource.
+    let verdict = judge_changed(second, |records| {
+        records.splice(6..8, [FREE_A.to_owned(), B.to_owned()]);
+    });
+    assert_eq!(broken(&verdict), [(Rule::ReuseAfterFence, 1)]);
+    assert_eq!((verdict.ignored_names, &verdict.open[..]), (1, &[][..]));
+    let verdict = judge_changed(second, |records| {
+        let on_1 = |record: &String| record.replace(r#""queue": 0"#, r#""queue": 1"#);
+        let other: Vec<String> = records[1..4].iter().map(on_1).collect();
+        records.splice(4..4, other);
+        // The work with the two names is finished.
+        let done = records.remove(11);
+        records.splice(9..11, [done, FREE_A.to_owned(), B.to_owned()]);
+    });
+    assert_eq!(broken(&verdict), [(Rule::ReuseAfterFence, 1)]);
+    assert!(verdict.violations[0].message.contains("q1 #1"));
+    assert_eq!((verdict.ignored_names, &verdict.open[..]), (1, &[][..]));
+    // The same name again is fine.
+    let verdict = judge_changed(second, |records| {
+        records[5] = records[2].clone();
+    });
+    assert_eq!((only_open(&verdict), verdict.ignored_names), (vec![], 0));
+}
+
+#[test]
+fn a_lost_slot_is_described_by_what_became_of_it() {
+    let told = |verdict: &Verdict| {
+        assert_eq!((verdict.ignored_names, verdict.lost_slots_named), (0, 1));
+        verdict.first_lost_slots_named[0].to_string()
+    };
+    // The heap was destroyed, and another one has its number and an owner in that place.
+    let text = include_str!("recordings/lost-slot-and-the-same-heap-number.jsonl");
+    let message = told(&judge_file(text));
+    assert!(
+        message.contains("and the heap was destroyed after that, so"),
+        "{message}"
+    );
+    assert!(!message.contains("r2"), "{message}");
+    // The new owner is another resource with the same id.
+    let text = include_str!("recordings/lost-slot-and-the-same-id.jsonl");
+    let message = told(&judge_file(text));
+    assert!(
+        message.contains("and the memory belongs to another r1 now, so"),
+        "{message}"
+    );
+    // The resource has got the memory again itself, as part of a larger slot.
+    let message = told(&judge_changed(text, |records| {
+        records.remove(4);
+        records[4] = records[4].replace("65536", "131072");
+        records[1] = records[1].replace(r#""offset": 0"#, r#""offset": 65536"#);
+        records[2] = records[2].replace(r#""offset": 0"#, r#""offset": 65536"#);
+        records[5] = records[5].replace(r#""offset": 0"#, r#""offset": 65536"#);
+    }));
+    assert!(
+        message.contains("and has the memory in another slot now, so"),
+        "{message}"
+    );
 }

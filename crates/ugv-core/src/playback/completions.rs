@@ -13,6 +13,9 @@
 //! to that one, and nothing ever names the others. So they are perhaps finished, too, and if
 //! there is only one completion for lists that follow each other on the queue, and none can
 //! be missing, it is the end of all.
+//!
+//! A program that reads its fences newest first records the end of later work before the last
+//! completion of earlier work. So a number stays open while such a completion still follows.
 
 use crate::Nanos;
 use std::collections::{BTreeMap, BTreeSet};
@@ -58,6 +61,8 @@ struct Completion {
 struct Number {
     submissions: Vec<Submission>,
     completions: Vec<Completion>,
+    /// A completion that is still to come, by its record.
+    awaits: usize,
 }
 
 /// Submissions that the time does not tell apart, by their positions.
@@ -173,16 +178,98 @@ impl Number {
     }
 
     /// Takes out what is before `point`, if there are completions and all are about that.
-    fn split(&mut self, point: u64) -> Option<Self> {
+    /// `at` is the record that tells that this is over, and `all` is everything that the
+    /// recording has with this number.
+    fn split(&mut self, at: usize, point: u64, all: Option<&All>) -> Option<Self> {
         let before = self.completions.last()?.before;
-        if self.submissions[before - 1].point >= point {
+        if self.submissions[before - 1].point >= point || at < self.awaits {
+            return None;
+        }
+        if let Some(next) = all.and_then(|all| all.next_about(at, self, before)) {
+            self.awaits = next;
             return None;
         }
         let later = self.submissions.split_off(before);
         Some(Self {
             submissions: std::mem::replace(&mut self.submissions, later),
             completions: std::mem::take(&mut self.completions),
+            awaits: 0,
         })
+    }
+}
+
+/// All submissions and completions with a number, by their records.
+#[derive(Default)]
+struct All {
+    submissions: Vec<(usize, Nanos)>,
+    /// Each with the time when its work was submitted, if it was measured.
+    completions: Vec<(usize, Option<Nanos>)>,
+}
+
+impl All {
+    /// The next completion after a record, if it is about one of the first `before` submissions
+    /// of the number.
+    fn next_about(&self, at: usize, number: &Number, before: usize) -> Option<usize> {
+        let from = self
+            .completions
+            .partition_point(|(record, _)| *record <= at);
+        let following = &self.completions[from..];
+        let &(next, since) = following.first()?;
+        let seen = self.submissions.partition_point(|(record, _)| *record < at);
+        let again = self.submissions.get(seen).map(|(record, _)| *record);
+        let count = following.partition_point(|(record, _)| again.is_none_or(|end| *record < end));
+        if count > number.submissions.len() - before {
+            // More than the others have lists.
+            return Some(next);
+        }
+        let end = self
+            .submissions
+            .partition_point(|(record, _)| *record < next);
+        // Only the time tells.
+        let known = number.submissions.iter().map(|s| s.at_ns);
+        let later = self.submissions[seen..end].iter().map(|(_, at_ns)| *at_ns);
+        let submissions = known.chain(later);
+        let submissions = submissions.map(|at_ns| Submission { point: 0, at_ns });
+        let together = Number {
+            submissions: submissions.collect(),
+            ..Number::default()
+        };
+        let completion = Completion {
+            record: next,
+            since: since?,
+            took: 0,
+            before: together.submissions.len(),
+        };
+        let groups = together.groups();
+        let told = Number::told(&completion, &groups)?;
+        // If they are too close, it does not.
+        (groups[told].lists.end <= before).then_some(next)
+    }
+
+    fn of(records: &[Recorded<Record>]) -> BTreeMap<(QueueId, SubmissionId), Self> {
+        let mut numbers: BTreeMap<_, Self> = BTreeMap::new();
+        for (at, record) in records.iter().enumerate() {
+            match record.what {
+                Record::Input(Input::Submitted {
+                    queue, submission, ..
+                }) => {
+                    let all = numbers.entry((queue, submission)).or_default();
+                    all.submissions.push((at, record.at_ns));
+                }
+                Record::Input(Input::FenceCompleted {
+                    queue,
+                    submission,
+                    delay_ns,
+                }) => {
+                    let since = record.at_ns.saturating_sub(delay_ns);
+                    let since = (delay_ns >= MEASURED).then_some(since);
+                    let all = numbers.entry((queue, submission)).or_default();
+                    all.completions.push((at, since));
+                }
+                _ => {}
+            }
+        }
+        numbers
     }
 }
 
@@ -190,6 +277,7 @@ impl Number {
 /// records, any completion can be missing.
 pub(super) fn reaches(records: &[Recorded<Record>], lost: bool) -> BTreeMap<usize, Reach> {
     let mut reaches = BTreeMap::new();
+    let all = All::of(records);
     // The number of submissions on each queue.
     let mut queues: BTreeMap<QueueId, u64> = BTreeMap::new();
     let mut numbers: BTreeMap<(QueueId, SubmissionId), Number> = BTreeMap::new();
@@ -237,7 +325,9 @@ pub(super) fn reaches(records: &[Recorded<Record>], lost: bool) -> BTreeMap<usiz
                 let others: Vec<_> = begun.range(of_queue).copied().collect();
                 for other in others.into_iter().filter(|other| *other != key) {
                     let number = numbers.get_mut(&other);
-                    let Some(over) = number.and_then(|number| number.split(point)) else {
+                    let Some(over) =
+                        number.and_then(|number| number.split(at, point, all.get(&other)))
+                    else {
                         continue;
                     };
                     over.close(!lost, &mut reaches);

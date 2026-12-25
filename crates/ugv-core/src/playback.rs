@@ -45,6 +45,9 @@ mod plan;
 ///   last submissions, the last one before it perhaps means them, too. It means them for
 ///   certain if it is the only one, they follow each other on the queue, work with another
 ///   number is finished later, and the recording lost no records.
+/// * If a program reads its fences newest first, work with another number is finished before
+///   the last completion of earlier work comes. So that says nothing about the end of the
+///   earlier work as long as such a completion still follows.
 /// * Zeroing and waits between queues are not derived. So nothing is said about reads
 ///   of old contents or about writes that do not wait for earlier work.
 /// * [`Stage::Finish`] comes at the end if the recording contains
@@ -92,12 +95,15 @@ mod plan;
 /// * such a record names a slot that the resource has lost
 ///   ([`Misnamed::Lost`](crate::Misnamed::Lost)). Then the use can mean this one, too;
 /// * the resource had lost all its slots when the use was recorded, nothing names a slot, and
-///   it gets none. If the use was not left out, it means the last slot that the resource had;
+///   it gets none. If the use was not left out, it means the slot that the resource lost last;
 /// * the first name for a use comes after the submission, and the slot was allocated after
 ///   it, although the resource had one before or something else was submitted or recorded
 ///   about it in between. It names the slot for the next submission of the list for certain.
-///   Without a list, a name is about the last work on the queue that uses the resource, and
-///   there is no next submission.
+///   Without a list, a name is about the last work on the queue that uses the resource and was
+///   not thrown away, and there is no next submission. So if that work was submitted and has
+///   another slot by name, or was finished before this one was allocated, the record is
+///   ignored, too ([`Misnamed::TooLate`](crate::Misnamed::TooLate)), and says nothing about
+///   any other use.
 ///
 /// [`Recorded`](BackendOp::Recorded) and [`RecordedOver`](BackendOp::RecordedOver) tell
 /// which slots have to stay for work that is not submitted yet, in the same way. They are
@@ -119,9 +125,10 @@ pub fn play_back(
     let contents = recording.contents();
     let whole = recording.complete && recording.inputs.dropped() == 0;
     let records = recording.records();
+    let reaches = completions::reaches(&records, recording.inputs.dropped() > 0);
     let plan = contents
         .contains(&Content::Uses)
-        .then(|| Plan::new(&records, !whole));
+        .then(|| Plan::new(&records, &reaches, !whole));
     let mut player = Player {
         journal: &journal,
         now: 0,
@@ -130,7 +137,7 @@ pub fn play_back(
         slots: BTreeMap::new(),
         points: vec![0; queues],
         finished: vec![(0, 0); queues],
-        reaches: completions::reaches(&records, recording.inputs.dropped() > 0),
+        reaches,
     };
     for (at, r) in records.iter().enumerate() {
         clock.sleep_until(r.at_ns);

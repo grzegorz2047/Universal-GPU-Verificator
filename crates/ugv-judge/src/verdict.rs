@@ -3,7 +3,7 @@
 use crate::state::ms;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
-use ugv_core::{Event, Misnamed, Nanos};
+use ugv_core::{Event, MemoryNow, Misnamed, Nanos};
 use ugv_trace::{Content, Contents, HeapId, ListId, QueueId, Recording, ResourceId};
 
 /// A rule that code under test must keep.
@@ -188,19 +188,29 @@ impl fmt::Display for IgnoredName {
             Misnamed::NoSlot => write!(f, "no slot begins there"),
             Misnamed::SlotOf(owner) => write!(f, "that slot belongs to {owner}"),
             Misnamed::NoUse => write!(f, "no use of {resource} is recorded there before"),
+            Misnamed::TooLate => write!(
+                f,
+                "the last work there that uses {resource} was submitted before, and it has \
+                 another slot or was finished before this one was allocated"
+            ),
             Misnamed::Lost {
                 freed_seq,
                 freed_at_ns,
-                now_of,
+                now,
             } => {
                 let at = ms(freed_at_ns);
                 write!(
                     f,
                     "{resource} lost that slot at sequence {freed_seq} ({at}), and "
                 )?;
-                match now_of {
-                    Some(now) => write!(f, "the memory belongs to {now} now")?,
-                    None => write!(f, "nobody has the memory now")?,
+                match now {
+                    MemoryNow::Of(now) if now == *resource => {
+                        write!(f, "the memory belongs to another {now} now")?;
+                    }
+                    MemoryNow::Of(now) => write!(f, "the memory belongs to {now} now")?,
+                    MemoryNow::InAnotherSlot => write!(f, "has the memory in another slot now")?,
+                    MemoryNow::Nobodys => write!(f, "nobody has the memory now")?,
+                    MemoryNow::HeapDestroyed => write!(f, "the heap was destroyed after that")?,
                 }
                 write!(
                     f,

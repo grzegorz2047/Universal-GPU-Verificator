@@ -4,6 +4,7 @@
 //! the slot is freed before the submission, and whether anything is submitted after
 //! something was thrown away. So this happens before the observers see anything.
 
+use super::completions::Reach;
 use crate::{Access, AccessKind, BackendOp, Nanos, PlacementId, Unclear};
 use std::collections::{BTreeMap, BTreeSet};
 use ugv_trace::{
@@ -88,7 +89,7 @@ struct Use {
     /// why, if that is not because of a record that fits nowhere.
     lost_slots: Vec<PlacementId>,
     lost_why: Option<Unclear>,
-    /// The last slot of the resource, if it had none any more when the use was recorded.
+    /// The slot that the resource lost last, if it had none any more when the use was recorded.
     had: Option<PlacementId>,
     /// One of `slots` that is older than the newest one, which was dead.
     older: Option<PlacementId>,
@@ -116,8 +117,11 @@ struct Batch {
     list: List,
     uses: Vec<usize>,
     submitted: bool,
-    /// The number of the first submission.
+    /// The number of the first submission, and its position on the queue.
     number: Option<SubmissionId>,
+    point: u64,
+    /// Without a list: for each resource that it uses, the last batch before that did.
+    before: BTreeMap<(ResourceId, u64), usize>,
 }
 
 struct Submission {
@@ -145,8 +149,11 @@ struct Notes {
     slots_of: BTreeMap<ResourceId, Vec<PlacementId>>,
     /// The newest slot of each resource, even if it was freed.
     latest: BTreeMap<ResourceId, PlacementId>,
-    /// The last slot that a resource has lost in each place.
+    /// The last slot that a resource has lost in each place, and the last one of all.
     lost: BTreeMap<(ResourceId, u64, HeapId, u64), PlacementId>,
+    lost_last: BTreeMap<(ResourceId, u64), PlacementId>,
+    /// The last record at which each heap was destroyed.
+    heaps_gone: BTreeMap<HeapId, usize>,
     /// Resources whose creation was seen, with the number of others that had the id.
     created: BTreeMap<ResourceId, u64>,
     /// Resources that the code reported as dead.
@@ -180,13 +187,19 @@ struct Notes {
     misnamed: BTreeMap<(List, ResourceId), Option<PlacementId>>,
     names_ignored: Vec<(usize, BackendOp)>,
     points: BTreeMap<QueueId, u64>,
+    /// How far each queue was finished for certain, and since which record.
+    finished: BTreeMap<QueueId, Vec<(u64, usize)>>,
     submissions: Vec<Submission>,
     /// The sequence number and the time of the current record.
     now: (u64, Nanos),
 }
 
 impl Plan {
-    pub fn new(records: &[Recorded<Record>], unfinished: bool) -> Self {
+    pub fn new(
+        records: &[Recorded<Record>],
+        reaches: &BTreeMap<usize, Reach>,
+        unfinished: bool,
+    ) -> Self {
         let mut notes = Notes {
             unfinished,
             ..Notes::default()
@@ -194,6 +207,11 @@ impl Plan {
         notes.look_ahead(records);
         for (at, record) in records.iter().enumerate() {
             notes.now = (record.seq, record.at_ns.max(notes.now.1));
+            if let (Record::Input(Input::FenceCompleted { queue, .. }), Some(reach)) =
+                (&record.what, reaches.get(&at))
+            {
+                notes.finished(at, *queue, reach.certain);
+            }
             match &record.what {
                 Record::Input(input) => notes.input(at, input),
                 Record::Outcome(outcome) => notes.outcome(at, outcome),
@@ -431,6 +449,8 @@ impl Notes {
                 uses: Vec::new(),
                 submitted: false,
                 number: None,
+                point: 0,
+                before: BTreeMap::new(),
             });
             self.batches.len() - 1
         });
@@ -443,8 +463,7 @@ impl Notes {
             || slot != self.latest.get(&resource).copied();
         let older = slot.and_then(|slot| self.alive_before(slot));
         let creation = self.created.get(&resource).copied().unwrap_or(0);
-        let had = self.latest.get(&resource).copied();
-        let had = had.filter(|had| self.slots[index(*had)].creation == creation);
+        let had = self.lost_last.get(&(resource, creation)).copied();
         let i = self.uses.len();
         self.uses.push(Use {
             resource,
@@ -474,7 +493,11 @@ impl Notes {
         self.batches[batch].uses.push(i);
         if list.1.is_none() {
             let entry = (list.0, resource, creation);
-            self.without_list.insert(entry, batch);
+            let before = self.without_list.insert(entry, batch);
+            if let Some(before) = before.filter(|before| *before != batch) {
+                let batch = &mut self.batches[batch].before;
+                batch.insert((resource, creation), before);
+            }
         }
         let uses = &self.uses;
         let open = self.open.entry(resource).or_default();
@@ -523,6 +546,7 @@ impl Notes {
             let again = std::mem::replace(&mut self.batches[batch].submitted, true);
             if !again {
                 self.batches[batch].number = Some(submission);
+                self.batches[batch].point = point;
                 self.end(at, batch, mixed);
             }
             if number.is_none() {
@@ -551,7 +575,16 @@ impl Notes {
             // It is over, also if the resource gets a slot later.
             self.uses[i].waiting = false;
         }
+        self.forget_unnamed(list, batch);
         self.end(at, batch, number.is_none() || mixed);
+    }
+
+    /// Notes how far a queue is after a record.
+    fn finished(&mut self, at: usize, queue: QueueId, point: u64) {
+        let finished = self.finished.entry(queue).or_default();
+        if finished.last().is_none_or(|(last, _)| *last < point) {
+            finished.push((point, at));
+        }
     }
 
     /// The first submission of a batch, or its end without one. If something is not
@@ -634,10 +667,14 @@ impl Notes {
                     freed.freed_by = self.now;
                     let owner = (freed.resource, freed.creation);
                     self.lost.insert((owner.0, owner.1, heap, offset), slot);
+                    self.lost_last.insert(owner, slot);
                     if let Some(slots) = self.slots_of.get_mut(&freed.resource) {
                         slots.retain(|other| *other != slot);
                     }
                 }
+            }
+            Outcome::HeapDestroyed { heap, .. } => {
+                self.heaps_gone.insert(heap, at);
             }
             Outcome::ResourceEnded { resource } => {
                 self.something_about(at, resource);

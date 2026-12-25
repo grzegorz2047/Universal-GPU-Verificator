@@ -310,6 +310,17 @@ fn a_completion_that_is_not_the_only_one_finishes_one_list_for_certain() {
         assert_eq!(reach(script), expected, "{script}");
     }
     // If records are missing, the second one can be among them.
+    // The fences are read newest first, so the last completion of the earlier work follows.
+    for (script, expected) in [
+        ("SSFsfF", "1 2? 3"),
+        ("SSSFsfFF", "1 3? 4"),
+        // The last list was submitted after the first completion.
+        ("SSFSsfFF", "1 2? 4"),
+        // Other work has the number, and nothing tells which one this is about.
+        ("SSFsfSF", "2 3 4"),
+    ] {
+        assert_eq!(reach(script), expected, "{script}");
+    }
     let lost = r#"{"type":"end","dropped":1}"#;
     assert_eq!(reach_with("SSFsf", lost), "1 (2) 2? 3");
 }
@@ -436,6 +447,10 @@ fn a_time_from_the_first_list_does_not_matter_if_there_is_only_one_completion() 
     // It can come, or is lost.
     assert_eq!(reach("S S F0", END), "1 2?");
     assert_eq!(reach("S S F0 s f4", lost), "1 2? 3");
+    // The fences are read newest first, so the completion of the second list follows.
+    assert_eq!(reach("S S F0 s f4 F2", END), "1 3");
+    // It does not if that one is about work that has the number again.
+    assert_eq!(reach("S S F0 s S f4 F6", END), "2 3 4");
     // The number was used again, and one completion is missing.
     assert_eq!(reach("S s S F0 f2 s f6", END), "1 3? 2 4");
 }
