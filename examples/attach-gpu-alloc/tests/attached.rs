@@ -3,7 +3,7 @@
 use attach_gpu_alloc::adapter::CacheTarget;
 use ugv_cli::{Checker, RuleSettings, Target};
 use ugv_core::{FaultPlan, Profile, ReplayConfig};
-use ugv_judge::Status;
+use ugv_judge::{Rule, Status};
 use ugv_trace::Recording;
 use ugv_trace::synth::Scenario;
 
@@ -79,19 +79,35 @@ fn pinned_resources_keep_their_memory() {
 /// texture left there, so the next use has to clear it.
 #[test]
 fn an_upload_that_was_thrown_away_leaves_no_old_contents() {
-    let text = r#"{"ugv": 1, "contains": ["resources", "uses", "submissions", "fences"]}
-{"t": 0, "type": "resource-created", "id": 1, "desc": {"bytes": 65536}}
-{"t": 0, "type": "whole-upload", "id": 1, "queue": 0}
-{"t": 0, "type": "submitted", "queue": 0, "submission": 1}
-{"t": 5000000, "type": "fence-completed", "queue": 0, "submission": 1, "delay_ns": 5000000}
-{"t": 6000000, "type": "released", "id": 1}
-{"t": 50000000, "type": "resource-created", "id": 2, "desc": {"bytes": 65536}}
-{"t": 50000000, "type": "whole-upload", "id": 2, "queue": 0}
-{"t": 50000000, "type": "discarded", "queue": 0}
-{"t": 60000000, "type": "first-use", "id": 2, "queue": 0, "kind": "view"}
-{"t": 60000000, "type": "submitted", "queue": 0, "submission": 2}
-{"t": 65000000, "type": "fence-completed", "queue": 0, "submission": 2, "delay_ns": 5000000}
-"#;
+    let mut text = r#"{"ugv":1,"contains":["resources","uses","submissions","fences"]}"#.to_owned();
+    let mut add = |ms: u64, record: String| {
+        text += &format!("\n{{\"t\":{},{record}}}", ms * 1_000_000);
+    };
+    let create = |id| format!(r#""type":"resource-created","id":{id},"desc":{{"bytes":65536}}"#);
+    let upload = |id| format!(r#""type":"whole-upload","id":{id},"queue":0"#);
+    let submit = |n| format!(r#""type":"submitted","queue":0,"submission":{n}"#);
+    for id in 0..40 {
+        add(0, create(id));
+        add(0, upload(id));
+    }
+    add(0, submit(1));
+    // Some stay, so that the heap does.
+    for id in (0..40).filter(|id| id % 4 > 0) {
+        add(20, format!(r#""type":"released","id":{id}"#));
+    }
+    for id in 40..80 {
+        add(100, create(id));
+        add(100, upload(id));
+    }
+    add(100, r#""type":"discarded","queue":0"#.to_owned());
+    for id in 40..80 {
+        add(
+            110,
+            format!(r#""type":"first-use","id":{id},"queue":0,"kind":"view""#),
+        );
+    }
+    add(110, submit(2));
+    text += "\n";
     let recording = Recording::read(text.as_bytes()).unwrap();
     let rules = RuleSettings::default();
     for config in CacheTarget.configs() {
