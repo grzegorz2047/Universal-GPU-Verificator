@@ -6,7 +6,8 @@ use crate::{
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use ugv_trace::{
-    Content, HeapId, Input, Outcome, QueueId, Record, Recording, ResourceId, SubmissionId, UseKind,
+    Content, HeapId, Input, ListId, Outcome, QueueId, Record, Recording, ResourceId, SubmissionId,
+    UseKind,
 };
 
 /// Shows a recording to observers as if they had watched the code that made it.
@@ -57,7 +58,7 @@ pub fn play_back(
         created: BTreeSet::new(),
         ended: BTreeSet::new(),
         gone: BTreeMap::new(),
-        pending: vec![Vec::new(); queues],
+        pending: BTreeMap::new(),
         uses_of: BTreeMap::new(),
         points: vec![0; queues],
         finished: vec![0; queues],
@@ -96,6 +97,9 @@ struct Use {
     moves_on: bool,
 }
 
+/// A command list of a queue, or everything without a list.
+type List = (QueueId, Option<ListId>);
+
 struct Player<'a> {
     journal: &'a Journal,
     now: Nanos,
@@ -111,10 +115,10 @@ struct Player<'a> {
     ended: BTreeSet<ResourceId>,
     /// Resources that the application covered or, if true, released.
     gone: BTreeMap<ResourceId, bool>,
-    /// Uses recorded for the next submission of each queue.
-    pending: Vec<Vec<Use>>,
-    /// The same by resource: the queue and the position in its list.
-    uses_of: BTreeMap<ResourceId, Vec<(usize, usize)>>,
+    /// Uses recorded for the next submission of each list.
+    pending: BTreeMap<List, Vec<Use>>,
+    /// The same by resource: the list and the position in it.
+    uses_of: BTreeMap<ResourceId, Vec<(List, usize)>>,
     points: Vec<u64>,
     finished: Vec<u64>,
     submissions: BTreeMap<(QueueId, SubmissionId), u64>,
@@ -128,21 +132,28 @@ impl Player<'_> {
     fn input(&mut self, input: &Input) {
         match *input {
             Input::FirstUse {
-                id, queue, kind, ..
+                id,
+                queue,
+                kind,
+                list,
             } => {
                 let kind = match kind {
                     UseKind::Upload => AccessKind::WritePart,
                     UseKind::View | UseKind::Copy => AccessKind::Read,
                     UseKind::Barrier => AccessKind::Touch,
                 };
-                self.uses(queue, id, kind);
+                self.uses((queue, list), id, kind);
             }
-            Input::WholeUpload { id, queue, .. } => self.uses(queue, id, AccessKind::WriteAll),
+            Input::WholeUpload { id, queue, list } => {
+                self.uses((queue, list), id, AccessKind::WriteAll);
+            }
             Input::Submitted {
-                queue, submission, ..
-            } => self.submitted(queue, submission),
-            Input::Discarded { queue, .. } => {
-                self.take_uses(queue.0 as usize);
+                queue,
+                submission,
+                list,
+            } => self.submitted((queue, list), submission),
+            Input::Discarded { queue, list } => {
+                self.take_uses((queue, list));
             }
             Input::ResourceCreated { id, .. } => {
                 // If this is another resource, the slots and uses of the old one are
@@ -169,16 +180,13 @@ impl Player<'_> {
         }
     }
 
-    fn uses(&mut self, queue: QueueId, resource: ResourceId, kind: AccessKind) {
-        let index = queue.0 as usize;
-        let Some(pending) = self.pending.get_mut(index) else {
-            return;
-        };
+    fn uses(&mut self, list: List, resource: ResourceId, kind: AccessKind) {
+        let pending = self.pending.entry(list).or_default();
         let slots = self.by_resource.get(&resource);
         let placement = slots.and_then(|slots| slots.last().copied());
         let given_up = self.ended.contains(&resource) || self.gone.contains_key(&resource);
         let places = self.uses_of.entry(resource).or_default();
-        places.push((index, pending.len()));
+        places.push((list, pending.len()));
         pending.push(Use {
             resource,
             kind,
@@ -187,13 +195,12 @@ impl Player<'_> {
         });
     }
 
-    /// Ends the open uses of a queue and returns them.
-    fn take_uses(&mut self, queue: usize) -> Vec<Use> {
-        let uses = self.pending.get_mut(queue);
-        let uses = uses.map(std::mem::take).unwrap_or_default();
+    /// Ends the open uses of a list and returns them.
+    fn take_uses(&mut self, list: List) -> Vec<Use> {
+        let uses = self.pending.remove(&list).unwrap_or_default();
         for resource in uses.iter().map(|u| u.resource) {
             if let Some(places) = self.uses_of.get_mut(&resource) {
-                places.retain(|(q, _)| *q != queue);
+                places.retain(|(other, _)| *other != list);
                 if places.is_empty() {
                     self.uses_of.remove(&resource);
                 }
@@ -204,8 +211,8 @@ impl Player<'_> {
 
     /// Runs `change` for every open use of a resource.
     fn change_uses(&mut self, resource: ResourceId, mut change: impl FnMut(&mut Use)) {
-        for &(queue, position) in self.uses_of.get(&resource).into_iter().flatten() {
-            let uses = self.pending.get_mut(queue);
+        for &(list, position) in self.uses_of.get(&resource).into_iter().flatten() {
+            let uses = self.pending.get_mut(&list);
             if let Some(open) = uses.and_then(|uses| uses.get_mut(position)) {
                 change(open);
             }
@@ -218,7 +225,8 @@ impl Player<'_> {
         self.gone.remove(&resource);
     }
 
-    fn submitted(&mut self, queue: QueueId, submission: SubmissionId) {
+    fn submitted(&mut self, list: List, submission: SubmissionId) {
+        let (queue, _) = list;
         let index = queue.0 as usize;
         let Some(point) = self.points.get_mut(index) else {
             return;
@@ -228,7 +236,7 @@ impl Player<'_> {
         *point += 1;
         let point = *point;
         self.submissions.insert((queue, submission), point);
-        let uses = self.take_uses(index);
+        let uses = self.take_uses(list);
         let known = uses.iter().filter_map(|u| {
             let (placement, kind) = (u.placement?, u.kind);
             Some(Access { placement, kind })
