@@ -55,16 +55,35 @@ pub enum Bug {
     RebuildAndSortEveryStep,
     /// A reused slot is not zeroed.
     ReuseWithoutZeroing,
+    /// A slot remembers only the queue that used it last. Work on other queues that
+    /// still uses it is forgotten.
+    LastQueueOnly,
+    /// When a resource cannot be placed, its room in the heap is not given back.
+    LeakAfterFailedPlacement,
+    /// A slot counts as overwritten as soon as an upload is recorded, although the
+    /// submission can still fail or another queue can come first.
+    UploadTrustedTooEarly,
 }
 
 impl Bug {
     /// All bugs.
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 8] = [
         Self::LostRevivedCandidate,
         Self::EarlyReturnAfterSignalFailure,
         Self::FencePublishedBeforeSignal,
         Self::RebuildAndSortEveryStep,
         Self::ReuseWithoutZeroing,
+        Self::LastQueueOnly,
+        Self::LeakAfterFailedPlacement,
+        Self::UploadTrustedTooEarly,
+    ];
+
+    /// Those that were added after the judge was finished, by somebody who had not
+    /// seen it.
+    pub const BLIND: [Self; 3] = [
+        Self::LastQueueOnly,
+        Self::LeakAfterFailedPlacement,
+        Self::UploadTrustedTooEarly,
     ];
 
     /// The name used on the command line and in reports.
@@ -75,6 +94,9 @@ impl Bug {
             Self::FencePublishedBeforeSignal => "fence-published-before-signal",
             Self::RebuildAndSortEveryStep => "rebuild-and-sort-every-step",
             Self::ReuseWithoutZeroing => "reuse-without-zeroing",
+            Self::LastQueueOnly => "last-queue-only",
+            Self::LeakAfterFailedPlacement => "leak-after-failed-placement",
+            Self::UploadTrustedTooEarly => "upload-trusted-too-early",
         }
     }
 }

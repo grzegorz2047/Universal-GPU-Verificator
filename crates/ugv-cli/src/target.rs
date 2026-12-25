@@ -90,7 +90,8 @@ impl Target for ReferenceTarget {
         // The usual grace period is longer than any work of the generator, so memory
         // is never reused too early, even if the code forgets to wait.
         const NO_GRACE: &[&str] = &["first-fit,grace-ms=1", "fullest-heap,grace-ms=1"];
-        // The rule for each bug was fixed before the judge was finished.
+        // The rule for each bug was fixed before the judge was finished, or, for the
+        // blind ones, before the judge had seen them.
         let expected = |bug| match bug {
             Bug::LostRevivedCandidate => (Rule::ReclaimInTime, Profile::None, ALL),
             Bug::EarlyReturnAfterSignalFailure => {
@@ -101,6 +102,9 @@ impl Target for ReferenceTarget {
             }
             Bug::RebuildAndSortEveryStep => (Rule::BoundedWork, Profile::None, ALL),
             Bug::ReuseWithoutZeroing => (Rule::CleanBeforeRead, Profile::None, ALL),
+            Bug::LastQueueOnly => (Rule::ReuseAfterFence, Profile::LateFence, NO_GRACE),
+            Bug::LeakAfterFailedPlacement => (Rule::BooksBalance, Profile::FlakyCalls, ALL),
+            Bug::UploadTrustedTooEarly => (Rule::CleanBeforeRead, Profile::FlakyCalls, ALL),
         };
         let known = |bug: Bug| {
             let (rule, profile, configs) = expected(bug);
@@ -109,7 +113,7 @@ impl Target for ReferenceTarget {
                 rule,
                 profile,
                 configs,
-                blind: false,
+                blind: Bug::BLIND.contains(&bug),
             }
         };
         Bug::ALL.into_iter().map(known).collect()
