@@ -171,7 +171,8 @@ take turns, are **not supported yet**, even if the work is in order: rule 4 call
 overlap of slots a mistake.
 
 A recording does not say which queue waits for which. So a write that does not wait for
-a read on another queue is found only in a replay, and so are reads of old contents.
+a read or a write on another queue is found only in a replay, and so are reads of old
+contents.
 
 Rule 1 also says that a pinned resource keeps its memory. This is checked if the
 recording has `pinned` records and contains `resources`, besides what rule 1 needs
@@ -197,8 +198,9 @@ except `shutdown`, and the report says so.
 *Outcomes* are what the code under test decided. The type decides which it is.
 
 `resource`, `id`, `by`, `heap` and `submission` are names that you give: any 64-bit
-number, and any but 0 for `list`. Do not use an address of your program for them. `queue` and `pool` count
-from 0 and have 32 bits. A recording whose inputs name a queue above 1023 is refused.
+number, and any but 0 for `list`. Do not use an address of your program for them. `queue`
+and `pool` count from 0 and have 32 bits. A recording whose inputs name a queue above
+1023 is refused.
 
 A **slot** is the piece of a heap that belongs to one resource. A slot is dead when
 its resource is not wanted any more but the memory cannot be reused yet.
@@ -256,7 +258,6 @@ Page-mapped resources can be described, but version 1 of `ugv` does not judge th
 | 263 | `zeroing-issued` | `queue`, `heap`, `offset`, `bytes` | The queue copies zeros over a range. |
 | 264 | `step-done` | `examined` | A maintenance step ended after looking at this many bookkeeping entries. |
 | 265 | `snapshot` | `streamed_bytes`, `heap_bytes`, `dead_bytes`, `free_bytes` | Memory in total: all resources created so far, all heaps, all dead slots, and what belongs to no slot. |
-
 | 266 | `slot-used` | `resource`, `queue`, `list`?, `heap`, `offset` | The command list uses this slot of the resource, see [Which slot](#which-slot). |
 
 A number in brackets is the default in the text form.
