@@ -154,6 +154,11 @@ fn main() -> ExitCode {
 Now `calibrate`, `replay` and `compare` work with your code. Begin with
 `replay`, then run `calibrate`, which adds faults, 200 seeds and a run in real time.
 
+The run in real time is compared with its replay. It can fail although your code is
+right, if your allocator depends on which of two threads comes first, or if it has next
+to no dead memory. Both examples show this now and then; see
+[`docs/CALIBRATION.md`](docs/CALIBRATION.md). `--live-seconds 0` skips it.
+
 ### 6. Mark the dangerous moments (optional)
 
 Threads that switch at an unlucky moment are hard to provoke. Call
