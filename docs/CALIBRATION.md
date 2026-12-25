@@ -91,27 +91,29 @@ same submission, which looks like a move.
 A recording is judged without running any code, so what it says about command lists and
 slots matters. The author of the judge wrote random programs that know themselves what they
 did wrong. They have up to three open lists for a queue, submit lists again, throw some
-away, move resources, have several slots for one resource, and get memory late or not at all.
-Half of them last longer than 2 s, so that rule 3 has something to check. Some use the `id` of
-a resource or a submission number again, write one `fence-completed` for each list, round
-`delay_ns`, measure it from the first of several lists or not at all, name a wrong slot, list
-or queue, or use memory that a resource has lost. A test runs 2,000 of them, and 200,000 correct
-and 200,000 careless ones were run once for each recording:
+away, move resources, have several slots for one resource, and get memory late or not at
+all. Half of them last longer than 2 s, so that rule 3 has something to check. Some use the
+`id` of a resource or a submission number again, learn of the newest completion first, write
+one `fence-completed` for each list, round `delay_ns`, measure it from the first of several
+lists or not at all, name a wrong slot, list or queue, or use memory that a resource has
+lost. A test runs 2,000 of them, and 200,000 correct and 200,000 careless ones were run once
+for each recording:
 
 | Recorded | Rule | Correct programs blamed | With open cases | Careless programs that broke the rule | Named with certainty | Open cases only |
 |---|---|---|---|---|---|---|
-| `list` and `slot-used` | 1 | 0 | 18,539 | 66,894 | 55,603 | 11,291 |
-| | 3 | 0 | 3,031 | 11,238 | 9,419 | 1,819 |
-| `list` | 1 | 0 | 82,771 | 59,632 | 28,805 | 30,827 |
-| | 3 | 0 | 17,256 | 11,260 | 7,566 | 3,694 |
-| `slot-used` | 1 | 0 | 61,848 | 45,527 | 21,871 | 23,656 |
-| | 3 | 0 | 2,618 | 15,239 | 10,712 | 4,527 |
-| neither | 1 | 0 | 105,109 | 36,170 | 14,017 | 22,153 |
-| | 3 | 0 | 12,875 | 15,233 | 9,104 | 6,129 |
+| `list` and `slot-used` | 1 | 0 | 18,685 | 66,371 | 55,241 | 11,130 |
+| | 3 | 0 | 3,026 | 11,367 | 9,544 | 1,823 |
+| `list` | 1 | 0 | 82,797 | 59,316 | 28,557 | 30,759 |
+| | 3 | 0 | 17,190 | 11,356 | 7,672 | 3,684 |
+| `slot-used` | 1 | 0 | 61,992 | 45,284 | 21,542 | 23,742 |
+| | 3 | 0 | 2,670 | 15,326 | 10,755 | 4,571 |
+| neither | 1 | 0 | 105,175 | 36,148 | 13,893 | 22,255 |
+| | 3 | 0 | 12,830 | 15,288 | 9,154 | 6,134 |
 
-With both fields, the open cases come from programs that name wrong slots or slots that they have
-lost, leave uses out, do not measure how long work took, write one `fence-completed` for each
-list of a submission, use an `id` again, or choose slots late. No mistake was passed over without a word.
+With both fields, the open cases come from programs that name wrong slots or slots that they
+have lost, leave uses out, do not measure how long work took, write one `fence-completed`
+for each list of a submission, use an `id` again, or choose slots late. No mistake was
+passed over without a word.
 
 A list that is submitted again and again costs memory only once. A recording of 1,000 uses in
 one list and 10,000 submissions needs 13 MiB. Before, it was 318 MiB.

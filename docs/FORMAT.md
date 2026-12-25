@@ -134,11 +134,16 @@ name it with `list` in every record that has this field.
   a single one runs from the first `submitted` instead, and the number is used for this
   submission only, it still finishes all lists once work with another number is finished on
   the queue. Until then, reuse of the memory of the later lists is an open case.
+  So if you write one for each list, do not leave any out: a single one that is left would
+  count as the end of all.
 * A single `fence-completed` finishes everything that was submitted with this number so far.
   Dead memory of the later lists is an open case until work with another number is finished
   on the same queue: maybe the `fence-completed` of these lists is missing, because the
   recording ends there or lost records. If there are several, each finishes one list for
   certain. Memory of a later list that is given away between them is an open case.
+* Completions of different numbers may be recorded in any order, for example newest first if
+  your program learns of several at once. Those with the same number have to stay in the
+  order of submission.
 * It is best to give each submission a new number. A number may be used again, also while
   earlier work with it still runs. Then `delay_ns` tells which work a `fence-completed` is
   about. It has to be the time from the `submitted` to the `t` of the `fence-completed`, not
@@ -181,9 +186,11 @@ code by rule 3, or not notice that the new slot is reused too early.
   allocated after it, although the resource had one before, or something else was submitted on
   this queue or recorded about the resource in between, it is certain only for the next
   submission of the list.
-* Without `list`, it is about the last work on the queue that uses the resource, also after
-  the `submitted`. There is no next submission of that work, so record changes before the
-  `submitted`.
+* Without `list`, it is about the last work on the queue that uses the resource and was not
+  discarded, also after the `submitted`. There is no next submission of that work, so record
+  changes before the `submitted`. After it, another slot than the one named before does not
+  fit, and neither does one that was allocated after the work had finished. The report counts
+  such records, and they change nothing else.
 * `heap` and `offset` have to be those of a `slot-allocated` of this resource, **not the place
   of the data inside it**, and the use has to be recorded before, in the same list. A
   `slot-used` that does not fit is ignored. The report counts such records and shows the first
@@ -241,9 +248,9 @@ each rule. This happens if
 
 So a program that never has two lists open and keeps its slots until the submission needs
 neither field. For all others they are worth it: in 200,000 careless programs of a test,
-55,603 of 66,894 recordings with both fields that broke rule 1 were named with certainty. With
-`list` alone, it was 28,805 of 59,632, with `slot-used` alone, 21,871 of 45,527, and with
-neither, 14,017 of 36,170. The others were open cases; with both fields because some of these
+55,241 of 66,371 recordings with both fields that broke rule 1 were named with certainty. With
+`list` alone, it was 28,557 of 59,316, with `slot-used` alone, 21,542 of 45,284, and with
+neither, 13,893 of 36,148. The others were open cases; with both fields because some of these
 programs name wrong slots or slots that they have lost, leave uses out, do not measure
 `delay_ns`, or write one `fence-completed` for each list of a submission. No correct program
 was blamed in any of the four.
