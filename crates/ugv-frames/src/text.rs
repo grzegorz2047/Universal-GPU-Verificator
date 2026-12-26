@@ -120,7 +120,7 @@ impl Figure {
 }
 
 fn compared(text: &mut String, title: &str, compared: &Compared, figures: usize) {
-    let known = !["not known", "equal hash", "other bytes"].contains(&compared.state);
+    let known = ["differs", "no difference seen"].contains(&compared.state);
     let off = if known {
         format!(", {}", ratio(compared.ratio))
     } else {

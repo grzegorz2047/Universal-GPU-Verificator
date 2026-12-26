@@ -6,6 +6,9 @@ use crate::read::{Constant, Frames, Inputs, Kind, Part, Pass, Read, Source, Writ
 use crate::report::PassNames;
 use std::collections::{BTreeMap, BTreeSet};
 
+/// The name of an empty slot.
+pub(crate) const NOTHING: &str = "nothing";
+
 /// What enters a node.
 pub(crate) struct Input {
     pub slot: String,
@@ -22,6 +25,16 @@ pub(crate) struct Input {
     pub doubt: Option<String>,
     /// The state is that of what the pass saw, and not of what was written.
     pub seen: bool,
+}
+
+impl Input {
+    fn place(&self) -> String {
+        if self.slot.starts_with("read ") {
+            self.slot.clone()
+        } else {
+            format!("slot {}", self.slot)
+        }
+    }
 }
 
 pub(crate) struct Wired {
@@ -81,6 +94,9 @@ impl Facts {
         !self.outputs.is_empty() && self.outputs.iter().all(good) && !self.moved()
     }
 }
+
+/// A read that is only on one side: the side, its slot, and the read.
+type Single<'a> = (usize, Slot, &'a Read);
 
 /// Everything about one frame.
 pub(crate) struct Frame<'a> {
@@ -376,10 +392,7 @@ impl<'a> Frame<'a> {
         &self,
         a: &'a Pass,
         b: &'a Pass,
-    ) -> (
-        Vec<(Slot, &'a Read, &'a Read)>,
-        Vec<(usize, Slot, &'a Read)>,
-    ) {
+    ) -> (Vec<(Slot, &'a Read, &'a Read)>, Vec<Single<'a>>) {
         let slots = |pass: &'a Pass| -> Vec<(Slot, &'a Read)> {
             pass.reads
                 .iter()
@@ -415,7 +428,7 @@ impl<'a> Frame<'a> {
         let texture = |side: usize, read: &Read| read.texture.map(|t| self.texture(side, t));
         let name = texture(0, a)
             .or_else(|| texture(1, b))
-            .unwrap_or_else(|| "nothing".to_owned());
+            .unwrap_or_else(|| NOTHING.to_owned());
         let mut input = Input {
             slot,
             texture: name,
@@ -441,7 +454,7 @@ impl<'a> Frame<'a> {
             (None, None) => input.state = State::Equal,
             (Some(_), None) => {
                 input.state = State::Equal;
-                let text = format!("slot {} is empty in B, but not in A", input.slot);
+                let text = format!("{} is empty in B, but not in A", input.place());
                 input.wired = Some(Wired {
                     text,
                     instead: None,
@@ -453,7 +466,7 @@ impl<'a> Frame<'a> {
                     .sources
                     .iter()
                     .fold(State::Equal, |s, y| s.worse(self.own(*y)));
-                let text = format!("slot {} is empty in A, but not in B", input.slot);
+                let text = format!("{} is empty in A, but not in B", input.place());
                 input.wired = Some(Wired {
                     text,
                     instead: None,
@@ -481,7 +494,7 @@ impl<'a> Frame<'a> {
                                     texture is bound, or the content was overwritten";
                         if input.wired.is_none() && seen.differs() && input.state.clean() {
                             input.wired = Some(Wired {
-                                text: format!("slot {}: {text}", input.slot),
+                                text: format!("{}: {text}", input.place()),
                                 instead: None,
                             });
                         } else if input.wired.is_none() {
@@ -714,7 +727,7 @@ impl<'a> Frame<'a> {
             inputs[side]
                 .sources
                 .iter()
-                .filter_map(move |s| Some((side, *s)))
+                .map(move |s| (side, *s))
                 .collect::<Vec<_>>()
         });
         let from: Vec<usize> = from.filter_map(|(side, s)| self.node(side, s)).collect();

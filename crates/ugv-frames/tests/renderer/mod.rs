@@ -768,7 +768,8 @@ impl Renderer<'_> {
                     let a = inside(a) + 0.5 * (tile % 2) as f32;
                     let b = inside(b) + 0.5 * (tile / 2) as f32;
                     // A not-a-number is not nearer than anything.
-                    let lit = !(images[4].sample(a, b)[0] < far - 0.008);
+                    let shaded = images[4].sample(a, b)[0] < far - 0.008;
+                    let lit = !shaded;
                     let light = if lit { facing * open } else { 0.0 };
                     sum = add(sum, scale(scene.lights[i].colour, light));
                 }
@@ -996,14 +997,14 @@ fn sharing(passes: &[Pass], pass: usize) -> Option<(usize, usize)> {
 
 /// Another texture that a pass could read by mistake.
 fn other_texture(reads: &[usize], writes: &[usize]) -> Option<usize> {
-    let other = match reads.first()? {
-        &GEOMETRY => TILE_COLOURS,
-        &DEPTH => OCCLUSION,
-        &HDR => ALBEDO,
-        &BLOOM_A => HDR,
-        &BLOOM_B => BLOOM_A,
-        &SMOOTH => HDR,
-        &LDR => ALBEDO,
+    let other = match *reads.first()? {
+        GEOMETRY => TILE_COLOURS,
+        DEPTH => OCCLUSION,
+        HDR => ALBEDO,
+        BLOOM_A => HDR,
+        BLOOM_B => BLOOM_A,
+        SMOOTH => HDR,
+        LDR => ALBEDO,
         _ => return None,
     };
     let other = if writes.contains(&other) {

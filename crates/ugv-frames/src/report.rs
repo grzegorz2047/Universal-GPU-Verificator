@@ -156,7 +156,7 @@ pub struct Compared {
     pub slot: String,
     /// The texture, and who wrote it.
     pub texture: String,
-    /// `equal hash`, `no difference seen`, `differs`, `other bytes` or `not known`.
+    /// `equal hash`, `empty on both sides`, `no difference seen`, `differs`, `other bytes` or `not known`.
     pub state: &'static str,
     /// The largest difference in tolerances. Nothing if it is not known or never within it.
     pub ratio: Option<f64>,

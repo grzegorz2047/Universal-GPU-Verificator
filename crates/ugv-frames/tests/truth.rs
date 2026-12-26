@@ -241,13 +241,6 @@ fn table(told: Told, seeds: std::ops::Range<u64>, faults: &[Fault]) -> usize {
     wrong
 }
 
-#[test]
-fn the_right_pass_is_named_and_never_a_wrong_one() {
-    for told in TOLD {
-        assert_eq!(table(told, seeds(1), &Fault::ALL), 0);
-    }
-}
-
 /// Runs all six kinds of correct pairs for a seed. `other` selects another scene for B.
 fn correct(told: Told, seed: u64, other: u64) -> Vec<Report> {
     let mut like: Vec<(Setup, Run)> = Vec::new();
@@ -481,18 +474,37 @@ fn seeds(count: u64) -> std::ops::Range<u64> {
     given.unwrap_or(1000..1000 + count)
 }
 
-#[test]
-fn correct_pairs_blame_no_pass() {
+fn tables(scenes: u64) {
     for told in TOLD {
-        no_false_alarm(told, seeds(8));
+        assert_eq!(table(told, seeds(scenes), &Fault::ALL), 0);
+    }
+}
+
+fn correct_pairs(pairs: u64) {
+    for told in TOLD {
+        no_false_alarm(told, seeds(pairs));
+    }
+}
+
+fn other_scenes(pairs: u64) {
+    for told in TOLD {
+        another_scene(told, seeds(pairs));
     }
 }
 
 #[test]
+fn the_right_pass_is_named_and_never_a_wrong_one() {
+    tables(1);
+}
+
+#[test]
+fn correct_pairs_blame_no_pass() {
+    correct_pairs(8);
+}
+
+#[test]
 fn another_scene_blames_no_pass() {
-    for told in TOLD {
-        another_scene(told, seeds(6));
-    }
+    other_scenes(6);
 }
 
 #[test]
@@ -502,7 +514,39 @@ fn both_of_two_faults_are_named() {
 
 #[test]
 fn recording_what_the_report_asks_for_leads_to_the_pass() {
-    record_next(seeds(2));
+    record_next(seeds(1));
+}
+
+// The same with more seeds. The numbers in docs/FRAMES.md come from these.
+
+#[test]
+#[ignore = "takes minutes"]
+fn full_tables() {
+    tables(5);
+}
+
+#[test]
+#[ignore = "takes minutes"]
+fn full_correct_pairs() {
+    correct_pairs(200);
+}
+
+#[test]
+#[ignore = "takes minutes"]
+fn full_other_scenes() {
+    other_scenes(50);
+}
+
+#[test]
+#[ignore = "takes minutes"]
+fn full_two_faults() {
+    two_at_once(seeds(5));
+}
+
+#[test]
+#[ignore = "takes minutes"]
+fn full_record_next() {
+    record_next(seeds(5));
 }
 
 /// Shows how far correct pairs are apart, to choose the tolerances.

@@ -1,7 +1,7 @@
 //! Compares two frames and finds out where the damage begins.
 
 use crate::diff::{LOUD, QUIET, State};
-use crate::facts::{Facts, Frame, Input, Writers, same_built, show};
+use crate::facts::{Facts, Frame, Input, NOTHING, Writers, same_built, show};
 use crate::matching::matching;
 use crate::read::{Frames, Kind, Pass};
 use crate::report::{
@@ -771,14 +771,15 @@ fn compared(slot: String, texture: String, state: &State) -> Compared {
     let figures = diff.map(|diff| diff.figures.iter().take(FIGURES).cloned().collect());
     Compared {
         slot,
-        texture,
         state: match state {
+            State::Equal if texture == NOTHING => "empty on both sides",
             State::Equal => "equal hash",
             State::Unseen(_) => "no difference seen",
             State::Bytes => "other bytes",
             State::Differs(_) => "differs",
             State::Unknown => "not known",
         },
+        texture,
         ratio,
         figures: figures.unwrap_or_default(),
         area: diff.and_then(|diff| diff.area),
