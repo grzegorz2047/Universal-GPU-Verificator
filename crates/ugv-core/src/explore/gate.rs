@@ -186,11 +186,16 @@ pub(super) fn here() -> (Option<usize>, Option<usize>) {
     (SELF.get().map(|(_, me)| me), TASK.get())
 }
 
+#[allow(
+    clippy::disallowed_methods,
+    reason = "nothing waits for this, and `thread::park` panics in destructors that the system \
+              calls after those of Rust"
+)]
 fn park() -> ! {
     // The code under test may be written in another language, so its stack cannot be
     // unwound. It stays as it is until the process ends.
     loop {
-        thread::park();
+        thread::sleep(Duration::from_secs(3600));
     }
 }
 

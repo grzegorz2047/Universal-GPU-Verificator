@@ -1,7 +1,7 @@
 use crate::{Access, BackendError, Call, Clock, Nanos, PlacementId};
+use std::cell::Cell;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
-use std::thread::{self, ThreadId};
 use ugv_trace::{HeapId, Input, ListId, Outcome, PoolId, QueueId, ResourceId};
 
 /// A position on every queue, by queue number. Position `n` means the `n`-th piece
@@ -403,13 +403,28 @@ struct Next {
     /// Number of calls so far.
     calls: u64,
     /// The calls that did not return yet, in the order in which they began.
-    open: Vec<(ThreadId, CallId)>,
+    /// Threads have the numbers of [`this_thread`].
+    open: Vec<(u64, CallId)>,
+}
+
+/// A number for this thread. `thread::current` panics in destructors that the system calls after
+/// those of Rust, for example those of `thread_local` objects in C++ on Windows, and code can
+/// call the backend there.
+fn this_thread() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    thread_local! {
+        static NUMBER: Cell<u64> = const { Cell::new(0) };
+    }
+    if NUMBER.get() == 0 {
+        NUMBER.set(NEXT.fetch_add(1, Ordering::Relaxed));
+    }
+    NUMBER.get()
 }
 
 impl Next {
     /// Finds out to which call something belongs that happens on this thread.
     fn call(&mut self, what: &Observed) -> Option<CallId> {
-        let thread = thread::current().id();
+        let thread = this_thread();
         if let Observed::Begin(_) = what {
             self.calls += 1;
             self.open.push((thread, CallId(self.calls)));

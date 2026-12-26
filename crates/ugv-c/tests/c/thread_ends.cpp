@@ -1,8 +1,9 @@
 // Code with something that belongs to a thread, and whose destructor takes a lock and calls the
-// GPU: thread_ends local|key ARGUMENTS-OF-UGV...
+// GPU: thread_ends local|key|fails ARGUMENTS-OF-UGV...
 //
-// `local` is a `thread_local` object, `key` a key of `pthread_key_create`. The system calls the
-// destructor of a key after everything that belongs to a thread in Rust is gone.
+// `local` is a `thread_local` object, `key` a key of `pthread_key_create`. The system can call
+// these destructors after everything that belongs to a thread in Rust is gone. With `fails`, a
+// maintenance step ends the run if it comes while such an object is being destroyed.
 #include "ugv.h"
 
 #include "system.h"
@@ -10,11 +11,14 @@
 namespace {
 
 bool with_key = false;
+bool fails = false;
 
 struct Subject {
     const ugv_harness *gpu;
     mutex lock;
     uint64_t value;
+    // Destructors that have begun. Only one thread runs at a time.
+    int ending;
 
     void signal()
     {
@@ -32,7 +36,9 @@ struct Kept {
     ~Kept()
     {
         if (subject) {
+            subject->ending++;
             subject->signal();
+            subject->ending--;
         }
     }
 };
@@ -76,7 +82,11 @@ static ugv_status input(void *subject, const ugv_input *)
 
 static ugv_status maintain(void *subject)
 {
-    keep(static_cast<Subject *>(subject));
+    Subject *s = static_cast<Subject *>(subject);
+    keep(s);
+    if (fails && s->ending > 0) {
+        return ugv_fail(s->gpu, "somebody is about to leave");
+    }
     return UGV_OK;
 }
 
@@ -98,6 +108,7 @@ int main(int argc, char **argv)
 {
     CHECK(argc > 1);
     with_key = strcmp(argv[1], "key") == 0;
+    fails = strcmp(argv[1], "fails") == 0;
 #ifdef _WIN32
     CHECK(!with_key);
 #else
