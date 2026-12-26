@@ -175,7 +175,15 @@ impl Target for RegionTarget {
         let divisor = match config {
             "whole-heap" => 1,
             "quarter-heap" => 4,
-            _ => return Err(format!("`{config}` is neither whole-heap nor quarter-heap")),
+            // Not in the list above. A region is only used again when it is full and then empty, and
+            // in the short workloads of `ugv explore`, only regions as small as these come that far.
+            "eighth-heap" => 8,
+            "sixteenth-heap" => 16,
+            _ => {
+                return Err(format!(
+                    "`{config}` is none of whole-heap, quarter-heap, eighth-heap, sixteenth-heap"
+                ));
+            }
         };
         if let Some(bug) = bug {
             return Err(format!("`{bug}`: this allocator has no bugs to switch on"));

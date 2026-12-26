@@ -23,7 +23,8 @@ struct World {
     /// Covered by the second one.
     covered: Vec<(ResourceId, ResourceId)>,
     pinned: Vec<Until>,
-    /// Submitted in the frame before, with what it uses.
+    /// Submitted in the frame before, with what it uses. None if something of it has gone away
+    /// since it was recorded: its slot can be gone, even if it has come back.
     before: Option<(QueueId, ListId, Vec<ResourceId>)>,
 }
 
@@ -32,6 +33,8 @@ struct Open {
     queue: QueueId,
     list: ListId,
     uses: Vec<ResourceId>,
+    /// Others read what it writes, so it is not thrown away.
+    writes: bool,
 }
 
 /// Eight frames of about ten inputs, with one maintenance step at the end of each. The seed also
@@ -46,6 +49,7 @@ struct Open {
 ///
 /// Like the longer ones, `Streaming` uploads on the copy queue and draws on the main one, and
 /// in `Sharing`, all queues use the same resources, one right after the other, and one is slow.
+/// There, a queue sometimes overwrites a resource that another one may still work with.
 pub(super) fn short(scenario: Scenario, seed: u64) -> InputTrace {
     let layout = scenario.layouts()[(seed % 3) as usize];
     let mut world = World {
@@ -107,12 +111,18 @@ impl World {
             let list = self.rng.below(lists.len() as u64) as usize;
             self.view(&mut lists[list], self.live[at]);
         }
+        if self.scenario == Scenario::Sharing && self.live.len() > 2 && self.rng.percent(50) {
+            let at = self.rng.below(self.live.len() as u64 - 1) as usize;
+            // In the last list, because others may have been recorded to read it before.
+            let last = lists.len() - 1;
+            self.write(&mut lists[last], self.live[at]);
+        }
         let gone = (self.live.len() > 3).then(|| self.live.remove(0));
         if let Some(id) = gone {
             // It can go before the lists that use it are submitted.
             self.let_go(id);
         }
-        self.end(lists, slow);
+        self.end(lists, slow, gone);
     }
 
     /// Two or three lists. The first one is where new resources are filled.
@@ -134,6 +144,7 @@ impl World {
             queue,
             list: self.tape.open(),
             uses: Vec::new(),
+            writes: false,
         };
         on.into_iter().map(open).collect()
     }
@@ -166,12 +177,36 @@ impl World {
     fn fill(&mut self, lists: &mut [Open], id: ResourceId) {
         let to = 1 + self.rng.below(lists.len() as u64 - 1) as usize;
         if self.rng.percent(60) {
-            let Open { queue, list, uses } = &mut lists[0];
-            uses.push(id);
-            let (queue, list) = (*queue, Some(*list));
-            self.tape.event(500, Input::WholeUpload { id, queue, list });
+            self.upload(&mut lists[0], id);
         }
         self.view(&mut lists[to], id);
+    }
+
+    fn upload(&mut self, open: &mut Open, id: ResourceId) {
+        open.uses.push(id);
+        open.writes = true;
+        let (queue, list) = (open.queue, Some(open.list));
+        self.tape.event(500, Input::WholeUpload { id, queue, list });
+    }
+
+    /// Overwrites a resource, as a whole or in part.
+    fn write(&mut self, open: &mut Open, id: ResourceId) {
+        if open.uses.contains(&id) {
+            return;
+        }
+        if self.rng.percent(50) {
+            self.upload(open, id);
+            return;
+        }
+        open.uses.push(id);
+        open.writes = true;
+        let upload = Input::FirstUse {
+            id,
+            queue: open.queue,
+            kind: UseKind::Upload,
+            list: Some(open.list),
+        };
+        self.tape.event(500, upload);
     }
 
     fn view(&mut self, open: &mut Open, id: ResourceId) {
@@ -199,20 +234,26 @@ impl World {
         }
     }
 
-    /// Submits the lists, throws a few away, and submits a few once more.
-    fn end(&mut self, lists: Vec<Open>, slow: QueueId) {
+    /// Submits the lists, throws a few away, and submits a few once more. `gone` went away while
+    /// they were open.
+    fn end(&mut self, lists: Vec<Open>, slow: QueueId, gone: Option<ResourceId>) {
         if let Some((queue, list, uses)) = self.before.take()
             && uses.iter().all(|id| self.live.contains(id))
             && self.rng.percent(20)
         {
             self.tape.submit(queue, &[list], 2 * MS);
         }
-        for (at, Open { queue, list, uses }) in lists.into_iter().enumerate() {
+        for (at, open) in lists.into_iter().enumerate() {
+            let Open {
+                queue,
+                list,
+                uses,
+                writes,
+            } = open;
             if uses.is_empty() {
                 continue;
             }
-            // Not the one that fills, or others would read what nobody wrote.
-            if at > 0 && self.rng.percent(6) {
+            if at > 0 && !writes && self.rng.percent(6) {
                 self.tape.discard(queue, list);
                 continue;
             }
@@ -222,7 +263,99 @@ impl World {
                 self.rng.between(MS, 14 * MS)
             };
             self.tape.submit(queue, &[list], delay);
-            self.before = Some((queue, list, uses));
+            let whole = gone.is_none_or(|gone| !uses.contains(&gone));
+            self.before = whole.then_some((queue, list, uses));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    const SEEDS: std::ops::RangeInclusive<u64> = 1..=1000;
+
+    /// A list does the same work in the same slots when it is submitted again. So none of its
+    /// resources may have been away since they were recorded, also not for a short time.
+    #[test]
+    fn a_list_is_submitted_again_only_if_nothing_in_it_was_away() {
+        for scenario in Scenario::ALL {
+            let mut again = 0;
+            for seed in SEEDS {
+                // How often each resource went away.
+                let mut away: BTreeMap<ResourceId, u32> = BTreeMap::new();
+                let mut lists: BTreeMap<ListId, (bool, Vec<(ResourceId, u32)>)> = BTreeMap::new();
+                for r in short(scenario, seed).records() {
+                    match r.what {
+                        Input::Covered { id, .. } | Input::Released { id } => {
+                            *away.entry(id).or_default() += 1;
+                        }
+                        Input::FirstUse { id, list, .. } | Input::WholeUpload { id, list, .. } => {
+                            let times = away.get(&id).copied().unwrap_or(0);
+                            let list = lists.entry(list.unwrap()).or_default();
+                            list.1.push((id, times));
+                        }
+                        Input::Submitted { list, .. } => {
+                            let (submitted, uses) = lists.get_mut(&list.unwrap()).unwrap();
+                            if std::mem::replace(submitted, true) {
+                                again += 1;
+                                for (id, times) in uses {
+                                    let now = away.get(id).copied().unwrap_or(0);
+                                    assert_eq!(now, *times, "{scenario:?}, seed {seed}, {id}");
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            assert!(again > 100, "{scenario:?}: {again}");
+        }
+    }
+
+    /// In `shared-queues`, a queue overwrites a resource that another one still works with.
+    #[test]
+    fn a_resource_is_written_while_another_queue_uses_it() {
+        let mut found = 0;
+        for seed in SEEDS {
+            let trace = short(Scenario::Sharing, seed);
+            let mut lists: BTreeMap<ListId, Vec<(ResourceId, bool)>> = BTreeMap::new();
+            // Work that is not over, with what it uses.
+            let mut running = Vec::new();
+            let mut written = false;
+            for r in trace.records() {
+                match r.what {
+                    Input::FirstUse { id, list, kind, .. } => {
+                        let uses = lists.entry(list.unwrap()).or_default();
+                        uses.push((id, kind == UseKind::Upload));
+                    }
+                    Input::WholeUpload { id, list, .. } => {
+                        lists.entry(list.unwrap()).or_default().push((id, true));
+                    }
+                    Input::Submitted {
+                        queue,
+                        submission,
+                        list,
+                    } => {
+                        let uses = lists[&list.unwrap()].clone();
+                        let busy = |id: &ResourceId| {
+                            running.iter().any(|(on, _, uses): &(_, _, Vec<_>)| {
+                                *on != queue && uses.iter().any(|(other, _)| other == id)
+                            })
+                        };
+                        written |= uses.iter().any(|(id, writes)| *writes && busy(id));
+                        running.push((queue, submission, uses));
+                    }
+                    Input::FenceCompleted {
+                        queue, submission, ..
+                    } => running.retain(|(q, s, _)| (*q, *s) != (queue, submission)),
+                    _ => {}
+                }
+            }
+            found += u64::from(written);
+        }
+        // The seeds have their say in it, but it is not a rare case.
+        assert!(found * 2 > *SEEDS.end(), "in {found} of {}", SEEDS.end());
     }
 }
