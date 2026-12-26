@@ -173,6 +173,16 @@ impl ForecastReport {
                 steps.join(", ")
             ));
         }
+        for part in self.parts.iter().filter(|part| part.in_a_piece) {
+            if let Some((from, to)) = part.known {
+                lines.push(format!(
+                    "Known only from {} to {}: {}.",
+                    self.at(from),
+                    self.at(to),
+                    part.title()
+                ));
+            }
+        }
         let unknown: Vec<&str> = self
             .parts
             .iter()
@@ -233,8 +243,8 @@ impl ForecastReport {
                 format!("Earlier runs show what comes up to {}.", self.at(from))
             } else {
                 format!(
-                    "From {} on, this is only a line made longer: no run got further, and the \
-                     program may do something quite different there.",
+                    "From {} on, this is only a line made longer: no run that is used here got \
+                     further, and the program may do something quite different there.",
                     self.at(from)
                 )
             });

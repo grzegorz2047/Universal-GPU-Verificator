@@ -1,7 +1,7 @@
 //! What a run says about its budget: what is in use, its parts, and how far the limit is.
 
 use crate::compare::Progress;
-use crate::curve::Curve;
+use crate::curve::{Curve, Point};
 use crate::read::{BUDGET, Better, Budget, Kind, Limit, Run, Sample, Series, Whole};
 use std::collections::BTreeSet;
 
@@ -22,6 +22,9 @@ const RARE: f64 = 0.15;
 const SLOW: f64 = 0.5;
 const SLOW_STEPS: usize = 4;
 const LOW: f64 = 0.2;
+
+/// Budgets whose sizes differ by less than this part are the same one.
+const SAME: f64 = 0.01;
 
 /// Lines with all parts are enough if there is one for so many values of the part that has the
 /// fewest.
@@ -44,12 +47,38 @@ pub(crate) struct Seen<'a> {
     pub over: Curve,
     /// Where the budget was used up. With another budget, this is where it would have been.
     pub used_up: Option<f64>,
-    /// How far away the limit was when the file says that the budget was used up.
+    /// How far away its own limit was when the file says that the budget was used up.
     pub before_limit: Option<f64>,
     /// Where the limit was reached, although the file says that the budget was not used up.
     pub not_the_limit: Option<f64>,
     /// How large its budget was, if that was not the one that is asked about.
     pub other_budget: Option<f64>,
+    /// Whether that was less than what is asked about.
+    pub smaller: bool,
+}
+
+/// The budget that is asked about: how large it is, and at which progress.
+#[derive(Clone, Copy)]
+pub(crate) struct Asked {
+    pub whole: f64,
+    pub at: f64,
+    /// Samples as far away as this count as the same place.
+    pub near: f64,
+}
+
+impl Asked {
+    /// How large the budget of another run is at this place. Where its size changes, the programs
+    /// do not do so at exactly the same progress, so the size that fits best counts.
+    fn size(&self, size: &Curve) -> Option<f64> {
+        let written = |point: &&Point| point.written && !point.y.is_nan();
+        let last = size.points[..size.index(self.at)].iter().rfind(written);
+        let near = size.inside(self.at - self.near, self.at + self.near);
+        let some = near.iter().filter(written).chain(last);
+        let off = |point: &&Point| (point.y - self.whole).abs();
+        let best = some.min_by(|a, b| off(a).total_cmp(&off(b)));
+        // Otherwise it began to log later.
+        best.or(size.points.iter().find(written)).map(|p| p.y)
+    }
 }
 
 /// A part of the budget, or what has no name.
@@ -212,13 +241,13 @@ pub(crate) fn falls(run: &Run, budget: &Budget, limit: &Limit) -> Result<bool, S
 }
 
 impl<'a> Seen<'a> {
-    /// `asked` is how large the budget is that is asked about, at the beginning.
+    /// `asked` is the budget of the run that is asked about, if this is an earlier one.
     pub fn new(
         run: &'a Run,
         budget: &Budget,
         limit: Option<&Limit>,
         axis: &str,
-        asked: Option<f64>,
+        asked: Option<Asked>,
     ) -> Result<Self, String> {
         let progress = Progress::new(run, axis)?;
         let file = &run.file;
@@ -230,17 +259,20 @@ impl<'a> Seen<'a> {
             series.ok_or_else(|| format!("{file}: `{name}` has no values"))
         };
         let of_time = |series: &Series| Curve::of_time(series, run.known_for);
-        let own = self::whole(run, budget).map(|(first, _)| first);
-        let other_budget = own.filter(|own| asked.is_some_and(|asked| asked != *own));
-        // With the budget that is asked about, so much more would have been free.
-        let more = other_budget
-            .zip(asked)
-            .map_or(0.0, |(own, asked)| asked - own);
         let counted = series(&budget.figure)?;
         let whole = match &budget.whole {
             Whole::Number(_) => None,
             Whole::Figure(name) => Some(of_time(series(name)?)),
         };
+        let own = |asked: Asked| match (&budget.whole, &whole) {
+            (Whole::Number(whole), _) => Some(*whole),
+            (_, whole) => asked.size(&whole.as_ref()?.along(&progress.curve)),
+        };
+        let sizes = asked.and_then(|asked| Some((asked.whole, own(asked)?)));
+        let others = sizes.filter(|(asked, own)| (asked - own).abs() >= SAME * asked);
+        let other_budget = others.map(|(_, own)| own);
+        // With the budget that is asked about, so much more would have been free.
+        let more = others.map_or(0.0, |(asked, own)| asked - own);
         let whole = |sample: &Sample| match (&budget.whole, &whole) {
             (Whole::Number(whole), _) => Some(*whole),
             (_, whole) => whole.as_ref()?.progress(sample.t, sample.line),
@@ -296,25 +328,38 @@ impl<'a> Seen<'a> {
         let along = |series: &Series| of_time(series).along(&progress.curve);
         let in_use = used;
         let (used, over) = (along(&in_use), along(&over));
-        let reached = over
-            .points
-            .iter()
-            .find(|point| point.y >= 0.0)
-            .map(|point| point.x);
-        let last = over.points.iter().rev().find(|point| !point.y.is_nan());
-        let left = last.map(|last| -last.y);
+        let known = || over.points.iter().filter(|point| !point.y.is_nan());
+        let last = known().next_back();
+        let reached = known().find(|point| point.y >= 0.0).map(|point| point.x);
+        // Where it was reached for good.
+        let past = known().rev().take_while(|point| point.y >= 0.0);
+        let stayed = past.last().map(|point| point.x);
+        let ended = Some(progress.last);
+        let (smaller, larger) = (more > 0.0, more < 0.0);
         let on_budget = limit.is_none_or(|limit| limit.figure == budget.figure);
-        // The file knows best how the run ended, but only for its own budget.
-        let says = run.used_up.filter(|_| other_budget.is_none());
-        let used_up = match says {
-            Some(true) => Some(progress.last),
-            Some(false) => None,
-            None => reached.filter(|_| other_budget.is_none() || on_budget),
+        let used_up = match run.used_up {
+            // How a figure depends on the size of the budget is not known.
+            _ if other_budget.is_some() && !on_budget => None,
+            None => reached,
+            // It could go on only because its budget was larger.
+            Some(says) if larger => reached.or(ended.filter(|_| says)),
+            Some(true) => stayed.or(ended.filter(|_| !smaller)),
+            Some(false) => stayed.filter(|_| asked.is_some()),
         };
+        let failed_before = run.used_up == Some(true) && stayed.is_none() && used_up == ended;
+        // What is asked about can be farther away than its own limit.
+        let shifted = if budget.free || limit.is_none() {
+            more
+        } else {
+            0.0
+        };
+        let left = last.map(|last| -last.y - shifted);
+        let says_false = run.used_up == Some(false) && !larger && on_budget;
         Ok(Self {
             run,
-            before_limit: left.filter(|_| says == Some(true)),
-            not_the_limit: reached.filter(|_| says == Some(false)),
+            before_limit: left.filter(|_| failed_before),
+            not_the_limit: reached.filter(|_| says_false),
+            smaller,
             in_use,
             used,
             parts,
@@ -323,6 +368,11 @@ impl<'a> Seen<'a> {
             other_budget,
             progress,
         })
+    }
+
+    /// Whether the limit was ever reached.
+    pub fn reached(&self) -> bool {
+        self.over.points.iter().any(|point| point.y >= 0.0)
     }
 
     /// How much more or less is in use from one sample to the next.
@@ -424,18 +474,25 @@ impl<'a> Seen<'a> {
         let steps = grid.steps(&self.over);
         let left = |i: usize| self.over.at(grid.edge(i)).map(|over| -over);
         let last = (0..=grid.count).rev().find(|i| left(*i).is_some())?;
-        let slower = |from: &usize| {
-            let little = (*from..=last).all(|i| left(i).is_none_or(|left| left <= whole * LOW));
-            let took = left(*from).zip(left(last)).map(|(from, last)| from - last);
-            let usual = usual(&steps[..*from]).map(|usual| usual * (last - from) as f64);
-            little
-                && took
-                    .zip(usual)
-                    .is_some_and(|(took, usual)| took < usual * SLOW)
-        };
-        let from = (0..=last.checked_sub(SLOW_STEPS)?).find(slower);
-        from.map(|from| grid.edge(from))
+        // How badly two rates describe the run, one before and one after this step.
+        let off = |from: usize| apart(&steps[..from]) + apart(&steps[from..last]);
+        let changes = (FEWEST - 1..last).min_by(|a, b| off(*a).total_cmp(&off(*b)))?;
+        let little = (changes..=last).all(|i| left(i).is_none_or(|left| left <= whole * LOW));
+        let took = left(changes)? - left(last)?;
+        let usual = usual(&steps[..changes])? * (last - changes) as f64;
+        let slow = little && last - changes >= SLOW_STEPS && took < usual * SLOW;
+        slow.then(|| grid.edge(changes))
     }
+}
+
+/// How far the steps are from the one in the middle, all together.
+fn apart(steps: &[Option<f64>]) -> f64 {
+    let mut known: Vec<f64> = steps.iter().copied().flatten().collect();
+    if known.is_empty() {
+        return 0.0;
+    }
+    let middle = median(&mut known);
+    known.iter().map(|step| (step - middle).abs()).sum()
 }
 
 /// How much a figure changes in each step, where that is known.

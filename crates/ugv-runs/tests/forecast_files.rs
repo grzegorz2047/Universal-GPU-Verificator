@@ -1433,3 +1433,476 @@ fn a_part_that_is_all_of_its_whole_is_not_counted_twice() {
         "{warnings}"
     );
 }
+
+/// The same run with a budget of another size.
+fn with_budget(run: &str, whole: u32) -> String {
+    let other = run.replace(r#""whole":1000"#, &format!(r#""whole":{whole}"#));
+    assert!(whole == 1000 || other != run);
+    other
+}
+
+/// The same run, but the figure for the size of its budget changes at this sample.
+fn resized(run: &str, t: usize, from: u32, to: u32) -> String {
+    let (from, to) = (format!(r#""size":{from}"#), format!(r#""size":{to}"#));
+    // The first sample, at 0, is in line 1.
+    let lines = run.split_inclusive('\n').enumerate().map(|(i, line)| {
+        if i > t {
+            line.replace(&from, &to)
+        } else {
+            line.to_owned()
+        }
+    });
+    lines.collect()
+}
+
+/// How far before the limit a run was used up, if the report warns about it.
+fn told_before_limit(forecast: &Forecast, file: &str) -> Option<f64> {
+    let start = format!("{file} was used up ");
+    let mut warnings = forecast.report.warnings.iter();
+    warnings.find_map(|it| {
+        let (much, _) = it.strip_prefix(&start)?.split_once(" before the limit")?;
+        much.parse().ok()
+    })
+}
+
+#[test]
+fn the_limit_that_is_asked_about_comes_before_what_an_earlier_run_says() {
+    // It passed 750 at 1300 and went on to 1800, where it was used up.
+    let runs = [steady(91, ""), steady(181, USED_UP)];
+    let forecast = asked(&runs, limit("used 750"));
+    near(forecast.report.runs[1].used_up, 1300.0, 10.0);
+    near(forecast.report.end.likely, 1300.0, 15.0);
+    assert_eq!(told_before_limit(&forecast, "run1.jsonl"), None);
+}
+
+#[test]
+fn a_run_that_was_used_up_with_a_larger_budget_would_have_been_used_up_here_too() {
+    // It was used up at 1600, with 900 in use. This run is known up to 900 and points to 1800. So
+    // it counts for 9 of 16, and the end is at 1600 + 200 * 9 / 16.
+    for (whole, left) in [(1000, 100.0), (1001, 101.0), (1100, 200.0)] {
+        let earlier = with_budget(&steady(161, USED_UP), whole);
+        let forecast = of(&[steady(91, ""), earlier]);
+        near(forecast.report.runs[1].used_up, 1600.0, 0.0);
+        near(forecast.report.end.likely, 1712.5, 10.0);
+        // Its own limit is what it was far away from.
+        near(told_before_limit(&forecast, "run1.jsonl"), left, 1.5);
+    }
+}
+
+#[test]
+fn a_run_that_went_on_with_no_larger_budget_was_not_used_up() {
+    // It had 1,000 in use for a moment at 1200, and went on to 1500.
+    for whole in [1000, 990, 900] {
+        let forecast = of(&[steady(91, ""), with_budget(&peak(151, CLOSED), whole)]);
+        assert_eq!(forecast.report.runs[1].used_up, None, "{whole}");
+        near(forecast.report.end.likely, 1800.0, 60.0);
+    }
+}
+
+#[test]
+fn a_run_that_went_on_only_because_its_budget_was_larger_is_an_end() {
+    // It had 1,000 in use for a moment at 1200. With the budget of this run, that was the end.
+    for last in [USED_UP, CLOSED] {
+        let forecast = of(&[steady(91, ""), with_budget(&peak(161, last), 1100)]);
+        near(forecast.report.runs[1].used_up, 1200.0, 0.0);
+        assert_eq!(other_budget(&forecast, 1), Some(1100.0));
+    }
+}
+
+#[test]
+fn sizes_that_differ_by_less_than_1_of_100_are_the_same_budget() {
+    // With the same budget, `used_up` says where it ended. A larger one ended at 1200, where it
+    // reached the limit of this run, and a smaller one only lasted at least that long.
+    let (above, below) = (peak(161, USED_UP), steady(178, USED_UP));
+    for (earlier, whole, same, used_up) in [
+        (&above, 1009, true, Some(1600.0)),
+        (&above, 1015, false, Some(1200.0)),
+        (&below, 991, true, Some(1770.0)),
+        (&below, 985, false, None),
+    ] {
+        let forecast = of(&[steady(91, ""), with_budget(earlier, whole)]);
+        assert_eq!(forecast.report.runs[1].used_up, used_up, "{whole}");
+        let other = (!same).then_some(f64::from(whole));
+        assert_eq!(other_budget(&forecast, 1), other);
+        assert_eq!(says_that_budgets_differ(&forecast), !same, "{whole}");
+    }
+}
+
+#[test]
+fn the_budget_of_this_run_is_what_it_has_at_the_end() {
+    // It had 8,000 up to 1990, and has 16,000 now. The earlier run always had 8,000.
+    let now = resized(&sized(8000, 401, ""), 200, 8000, 16_000);
+    for earlier in [all_of(8000, 801, USED_UP), sized(8000, 801, USED_UP)] {
+        let forecast = of(&[now.clone(), earlier]);
+        near(forecast.report.end.likely, 16_000.0, 100.0);
+        assert_eq!(forecast.report.runs[1].used_up, None);
+        assert_eq!(other_budget(&forecast, 1), Some(8000.0));
+        // The sizes that are named are those that were compared.
+        let warnings = forecast.report.warnings.join("\n");
+        assert!(
+            warnings.contains("run1.jsonl had a budget of 8000, and this run has 16000."),
+            "{warnings}"
+        );
+    }
+    // Here it lost 200 of 1,000 at 700, and the earlier run did not.
+    let now = resized(&sized(1000, 76, ""), 70, 1000, 800);
+    let forecast = of(&[now, sized(1000, 101, USED_UP)]);
+    near(forecast.report.end.likely, 800.0, 5.0);
+    near(forecast.report.runs[1].used_up, 800.0, 0.0);
+    assert_eq!(other_budget(&forecast, 1), Some(1000.0));
+}
+
+#[test]
+fn a_budget_that_has_changed_in_all_runs_is_no_other_budget() {
+    // 200 of 1,000 go to something else at 700. This run is known up to 750.
+    let run = |samples, last| resized(&sized(1000, samples, last), 70, 1000, 800);
+    let forecast = of(&[run(76, ""), run(81, USED_UP)]);
+    assert!(!says_that_budgets_differ(&forecast));
+    assert_eq!(other_budget(&forecast, 1), None);
+    near(forecast.report.runs[1].used_up, 800.0, 0.0);
+    near(forecast.report.end.likely, 800.0, 5.0);
+}
+
+/// One MiB is used for each MiB up to `from`. Then it saves and uses a quarter of that, until all
+/// of `whole` is used up.
+fn saved_from(from: u32, whole: u32) -> String {
+    let start = f64::from(from);
+    let values = |at: f64| {
+        let used = at.min(start) + 0.25 * (at - start).max(0.0);
+        format!(r#""used":{used},"tiles":{used}"#)
+    };
+    let end = from + 4 * (whole - from);
+    let run = text(&first(&["tiles"], ""), end / 10 + 1, values, USED_UP);
+    let t = from / 10;
+    let run = before(&run, t, &format!("{{\"t\":{t},\"saves\":true}}\n"));
+    with_budget(&run, whole)
+}
+
+#[test]
+fn how_a_run_with_a_smaller_budget_saved_is_not_what_comes() {
+    // This run uses 1 for each MiB, as the earlier ones did before they had to save. One of them
+    // began to save where this run is already known.
+    for (from, whole) in [(6000, 8000), (3000, 4000)] {
+        let forecast = of(&[all_of(16_000, 401, ""), saved_from(from, whole)]);
+        near(forecast.report.end.likely, 16_000.0, 100.0);
+        assert_eq!(forecast.report.runs[1].used_up, None);
+    }
+}
+
+#[test]
+fn how_a_run_with_the_same_budget_saved_is_what_comes() {
+    // 2,000 are left at 6000, and with a quarter of the rate they last for 8000 more.
+    for whole in [8000, 8040] {
+        let forecast = of(&[all_of(whole, 401, ""), saved_from(6000, 8000)]);
+        near(forecast.report.end.likely, 14_000.0, 200.0);
+        near(forecast.report.runs[1].used_up, 14_000.0, 0.0);
+    }
+}
+
+#[test]
+fn a_run_that_gave_something_back_after_the_limit_did_not_end_before_it() {
+    // It reached the limit at 1800. 400 were given back at 1810, and there it ended.
+    let run = steady(182, USED_UP);
+    let given_back = run.replace(r#""used":1006,"tiles":1006"#, r#""used":606,"tiles":606"#);
+    assert_ne!(given_back, run);
+    for runs in [vec![given_back.clone()], vec![steady(91, ""), given_back]] {
+        let forecast = of(&runs);
+        let file = format!("run{}.jsonl", runs.len() - 1);
+        assert_eq!(told_before_limit(&forecast, &file), None);
+        near(forecast.report.runs[runs.len() - 1].used_up, 1810.0, 0.0);
+    }
+}
+
+/// Whether the report says that the run grows more slowly, and since when, if it names a place.
+fn slower_since(forecast: &Forecast) -> Option<Option<f64>> {
+    let mut warnings = forecast.report.warnings.iter();
+    let hint = warnings.find(|it| it.starts_with("It grows more slowly"))?;
+    let since = hint.split_once(" since ").map(|(_, since)| {
+        let number = since.split(' ').next().unwrap_or("");
+        number.parse().expect("a number")
+    });
+    Some(since)
+}
+
+/// Uses `scene` at once in the first 50, and `before` for each MiB up to `change`. After that, it
+/// uses `after`.
+fn slowed(scene: f64, [before, after]: [f64; 2], change: f64, samples: u32) -> Forecast {
+    let values = |at: f64| {
+        let scene = scene * (at / 50.0).min(1.0);
+        let grown = before * at.min(change) + after * (at - change).max(0.0);
+        format!(r#""used":{0},"tiles":{0}"#, scene + grown + 0.2 * shake(at))
+    };
+    of(&[text(&first(&["tiles"], ""), samples, values, "")])
+}
+
+#[test]
+fn the_place_since_when_it_grows_more_slowly_is_where_the_rate_changes() {
+    let near_the_change = |forecast: &Forecast, change: f64| {
+        let step = (forecast.report.known.1 - forecast.report.known.0) / 40.0;
+        let since = slower_since(forecast).expect("there is a hint");
+        assert!(
+            since.is_none_or(|since| (since - change).abs() <= step),
+            "{change}: {since:?}"
+        );
+    };
+    near_the_change(&of(&[saving(200, false)]), 1400.0);
+    // At the change, 200 or less are left. The limit is never reached.
+    for (scene, rates, change, samples) in [
+        (100.0, [0.55, 0.05], 1400.0, 200),
+        (100.0, [0.5, 0.0], 1500.0, 200),
+        (100.0, [0.5, 0.1], 1650.0, 200),
+        (50.0, [0.3, 0.05], 2800.0, 401),
+        (50.0, [0.3, 0.1], 2600.0, 351),
+        (100.0, [1.0, 0.2], 750.0, 101),
+        // A large first scene is no usual growth.
+        (500.0, [0.3, 0.02], 1200.0, 160),
+        (600.0, [0.1, 0.01], 2500.0, 351),
+    ] {
+        near_the_change(&slowed(scene, rates, change, samples), change);
+    }
+}
+
+#[test]
+fn a_run_that_became_slower_while_much_was_left_gets_no_wrong_place() {
+    // It takes 0.5 for each MiB up to 1000, and 0.1 after it. 200 or less are left from 3000 on.
+    let since = slower_since(&slowed(100.0, [0.5, 0.1], 1000.0, 351)).flatten();
+    assert!(
+        since.is_none_or(|since| (since - 1000.0).abs() <= 87.5),
+        "{since:?}"
+    );
+    // Here the first scene takes 720 up to 100, and that is where it gets slower.
+    let since = slower_since(&of(&[large_beginning(6.2, 101, "")])).flatten();
+    assert!(
+        since.is_none_or(|since| (since - 100.0).abs() <= 25.0),
+        "{since:?}"
+    );
+}
+
+#[test]
+fn there_is_no_hint_if_it_does_not_grow_more_slowly_while_little_is_left() {
+    // It gets slower with 700 left, and 640 are left at the end.
+    let early = slowed(100.0, [0.5, 0.1], 400.0, 101);
+    assert_eq!(slower_since(&early), None);
+    for samples in [101, 171, 179] {
+        assert_eq!(slower_since(&of(&[steady(samples, "")])), None, "{samples}");
+    }
+    // Neither if it gets faster, or only a little slower.
+    for rates in [[0.4, 0.6], [0.5, 0.4]] {
+        assert_eq!(slower_since(&slowed(100.0, rates, 1500.0, 170)), None);
+    }
+}
+
+#[test]
+fn what_was_taken_at_once_while_it_saves_does_not_grow() {
+    // It takes 0.4 for each MiB, and nothing while it saves, but for 4,000 at once. What is left of
+    // 4,520 at 1000 lasts for as long as 0.4 for each MiB takes: 60, 140 or 220.
+    let first = first(&["tiles"], "").replace("1000", "4520");
+    for (from, truth) in [(900.0, 1150.0), (700.0, 1350.0), (500.0, 1550.0)] {
+        for scene in [980.0, 990.0] {
+            let values = |at: f64| {
+                let once = if at >= scene { 4000.0 } else { 0.0 };
+                let used = 100.0 + 0.4 * at.min(from) + once;
+                format!(r#""used":{used},"tiles":{used}"#)
+            };
+            let t = (from / 10.0) as u32;
+            let run = text(&first, 101, values, "");
+            let run = before(&run, t, &format!("{{\"t\":{t},\"saves\":true}}\n"));
+            let end = of(&[run]).report.end;
+            assert!(
+                end.likely
+                    .is_some_and(|likely| (likely - truth).abs() < 5.0),
+                "saves from {from}, taken at {scene}: {truth}, {end:?}"
+            );
+        }
+    }
+}
+
+/// The first and last place where a part is known.
+fn known(part: &PartReport) -> Option<(f64, f64)> {
+    let part = serde_json::to_value(part).unwrap();
+    let known = part.get("known").expect("a part has `known`");
+    serde_json::from_value(known.clone()).unwrap()
+}
+
+/// What is said about parts that are known only in a piece of the run.
+fn known_only(forecast: &Forecast) -> Vec<String> {
+    let text = forecast.text();
+    let lines = text.lines().map(str::trim);
+    let mut lines: Vec<String> = lines
+        .filter(|line| line.starts_with("Known only"))
+        .map(str::to_owned)
+        .collect();
+    lines.sort();
+    lines
+}
+
+/// The tiles are written up to 300. It uses 0.8 there, and 0.4 from there to 1000.
+fn tiles_up_to_300() -> String {
+    let values = |at: f64| {
+        let used = 100.0 + 0.8 * at.min(300.0) + 0.4 * (at - 300.0).max(0.0);
+        let tiles = if at <= 300.0 {
+            (used - 20.0).to_string()
+        } else {
+            "null".to_owned()
+        };
+        format!(r#""used":{used},"tiles":{tiles}"#)
+    };
+    text(&first(&["tiles"], ""), 101, values, "")
+}
+
+#[test]
+fn a_part_that_is_known_in_a_piece_of_the_run_has_no_rate() {
+    let options = ForecastOptions {
+        what_if: vec![
+            "tiles growth -10%".parse().unwrap(),
+            "without a name growth -10%".parse().unwrap(),
+        ],
+        ..ForecastOptions::default()
+    };
+    let forecast = asked(&[tiles_up_to_300()], options);
+    let text = forecast.text();
+    for name in [Some("tiles"), None] {
+        let part = part(&forecast, name);
+        assert_eq!(part.rate, None, "{name:?}");
+        // The last two columns: what it grows by, and how much that is until the end.
+        let mut lines = text.lines().map(str::trim);
+        let row = lines.find(|line| line.starts_with(part.title())).unwrap();
+        let cells: Vec<&str> = row.split_whitespace().rev().take(2).collect();
+        assert_eq!(cells, ["-", "-"], "{row}");
+    }
+    for row in &forecast.report.what_if {
+        assert!(row.end.likely.is_none() && row.end.why.is_some(), "{row:?}");
+    }
+    assert!(
+        text.lines()
+            .any(|line| line.contains("tiles growth -10%") && line.contains("cannot be said")),
+        "{text}"
+    );
+    // What is in use is known everywhere: 520 grew in 1000, and 380 are left.
+    near(forecast.report.together.rate, 0.52, 0.01);
+    near(forecast.report.end.likely, 1731.0, 25.0);
+}
+
+#[test]
+fn a_part_with_a_short_gap_or_few_values_has_a_rate() {
+    // Tiles grow by 0.3, and what has no name by 0.2.
+    let gap: fn(f64) -> bool = |at| !(400.0..500.0).contains(&at);
+    let few: fn(f64) -> bool = |at| at % 200.0 == 0.0;
+    for (what, written) in [("a gap", gap), ("few values", few)] {
+        let values = |at: f64| {
+            let tiles = 100.0 + 0.3 * at;
+            let used = tiles + 50.0 + 0.2 * at;
+            if written(at) {
+                format!(r#""used":{used},"tiles":{tiles}"#)
+            } else if what == "a gap" {
+                format!(r#""used":{used},"tiles":null"#)
+            } else {
+                format!(r#""used":{used}"#)
+            }
+        };
+        let options = ForecastOptions {
+            what_if: vec!["tiles growth -50%".parse().unwrap()],
+            ..ForecastOptions::default()
+        };
+        let run = text(&first(&["tiles"], ""), 101, values, "");
+        let forecast = asked(&[run], options);
+        near(part(&forecast, Some("tiles")).rate, 0.3, 0.01);
+        near(part(&forecast, None).rate, 0.2, 0.01);
+        // 850 are free at the beginning, for 0.5 or 0.35 for each MiB.
+        near(forecast.report.end.likely, 1700.0, 20.0);
+        near(forecast.report.what_if[0].end.likely, 2428.6, 40.0);
+    }
+}
+
+#[test]
+fn the_report_says_from_where_to_where_a_part_is_known() {
+    // Up to 300, each line has both. After that they are written in turn, so what has no name is
+    // not known there.
+    let values = |at: f64| {
+        let used = format!(r#""used":{}"#, 150.0 + 0.5 * at);
+        let tiles = format!(r#""tiles":{}"#, 100.0 + 0.3 * at);
+        match (at / 10.0) as u32 {
+            t if t <= 30 => format!("{used},{tiles}"),
+            t if t % 2 == 0 => used,
+            _ => tiles,
+        }
+    };
+    let forecast = of(&[text(&first(&["tiles"], ""), 101, values, "")]);
+    assert_eq!(known(part(&forecast, None)), Some((0.0, 300.0)));
+    assert_eq!(known(part(&forecast, Some("tiles"))), Some((0.0, 990.0)));
+    let nameless = "Known only from 0 MiB to 300 MiB: without a name.";
+    assert_eq!(known_only(&forecast), [nameless]);
+    assert_eq!(part(&forecast, None).rate, None);
+    near(part(&forecast, Some("tiles")).rate, 0.3, 0.01);
+    near(forecast.report.end.likely, 1700.0, 20.0);
+
+    // Here the tiles are not known either.
+    let forecast = of(&[tiles_up_to_300()]);
+    let tiles = "Known only from 0 MiB to 300 MiB: tiles.";
+    assert_eq!(known_only(&forecast), [tiles, nameless]);
+}
+
+#[test]
+fn nothing_is_said_about_parts_that_are_known_everywhere() {
+    let forecast = of(&[steady(101, "")]);
+    assert!(known_only(&forecast).is_empty(), "{}", forecast.text());
+    for name in [Some("tiles"), None] {
+        assert_eq!(known(part(&forecast, name)), Some((0.0, 1000.0)));
+    }
+    // A piece is missing in the middle, but it is short.
+    let mut run = steady(101, "");
+    for t in [50, 51] {
+        let at = f64::from(t * 10);
+        let tiles = format!(r#""tiles":{}"#, 100.0 + 0.5 * at + shake(at));
+        assert!(run.contains(&tiles));
+        run = run.replace(&tiles, r#""tiles":null"#);
+    }
+    let forecast = of(&[run]);
+    assert!(known_only(&forecast).is_empty(), "{}", forecast.text());
+    for name in [Some("tiles"), None] {
+        assert_eq!(known(part(&forecast, name)), Some((0.0, 1000.0)));
+    }
+}
+
+#[test]
+fn a_run_that_is_not_used_is_not_said_to_be_missing() {
+    let settings = |run: String, cache: u32| {
+        let with = format!(r#""ugv_run":1,"settings":{{"cache":{cache}}},"#);
+        run.replacen(r#""ugv_run":1,"#, &with, 1)
+    };
+    let whole = steady(180, USED_UP);
+    // This one was only written from 800 on, so it shares 4 of 40 steps with the first one.
+    let from = whole.find("{\"t\":80,").unwrap();
+    let (first, _) = whole.split_once('\n').unwrap();
+    let late = [first, "\n", &whole[from..]].concat();
+    for (what, runs) in [
+        (
+            "other settings",
+            [settings(steady(91, ""), 1), settings(whole.clone(), 2)],
+        ),
+        ("too few shared steps", [steady(91, ""), late]),
+    ] {
+        let forecast = of(&runs);
+        near(forecast.report.end.line_from, 900.0, 0.0);
+        let text = forecast.text();
+        assert!(
+            text.contains("no run that is used here got further"),
+            "{what}: {text}"
+        );
+        assert!(!text.contains("no run got further"), "{what}: {text}");
+    }
+}
+
+#[test]
+fn after_the_last_earlier_run_half_of_the_difference_goes_on() {
+    // This run takes 0.6 for each MiB, so 640 are in use at 900. The earlier one took 0.5 up to
+    // 1200. With half of the difference it is 0.55 up to there, which are 805, and also after it:
+    // the other 195 last for 354.5. With 0.5 it would be 1590, and with 0.6 it would be 1525.
+    let run = |rate: f64, samples, last| {
+        let used = |at: f64| format!(r#""used":{0},"tiles":{0}"#, 100.0 + rate * at);
+        text(&first(&["tiles"], ""), samples, used, last)
+    };
+    let forecast = of(&[run(0.6, 91, ""), run(0.5, 121, CLOSED)]);
+    near(forecast.report.end.likely, 1200.0 + 195.0 / 0.55, 1.0);
+    near(forecast.report.end.line_from, 1200.0, 0.0);
+}

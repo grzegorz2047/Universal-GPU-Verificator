@@ -141,8 +141,24 @@ pub(crate) fn path(
         ..*grid
     };
     let steps: Vec<Steps> = earlier.iter().map(|run| longer.steps(&run.over)).collect();
-    let mut others = mean(&steps, longer.count);
-    let known = without(grid.steps(&own.over), grid, &saving[0]);
+    let growing = steps.iter().zip(&saving[1..]);
+    let growing: Vec<Steps> = growing
+        .map(|(steps, saving)| without(steps.clone(), &longer, saving))
+        .collect();
+    let shows = earlier.iter().zip(steps).zip(&growing);
+    let shows = shows.map(|((run, steps), growing)| {
+        // With more to use, it would not have saved there, but gone on.
+        let instead = budget::usual(growing).filter(|_| run.smaller);
+        let steps = steps.into_iter().zip(growing);
+        let steps = steps.map(|(step, growing)| match growing {
+            None if run.smaller => step.and(instead),
+            _ => step,
+        });
+        steps.collect()
+    });
+    let mut others = mean(&shows.collect::<Vec<Steps>>(), longer.count);
+    let all_known = grid.steps(&own.over);
+    let known = without(all_known.clone(), grid, &saving[0]);
     let values = values(&own.over);
     if values < FEWEST {
         return Err(format!(
@@ -165,10 +181,6 @@ pub(crate) fn path(
     let shown = others[CELLS..].iter().any(Option::is_some) && shared >= FEWEST;
     let mut beyond = 0.0;
     if shown {
-        let growing = steps.into_iter().zip(&saving[1..]);
-        let growing: Vec<Steps> = growing
-            .map(|(steps, saving)| without(steps, &longer, saving))
-            .collect();
         beyond = usual(&mean(&growing, longer.count)).unwrap_or(0.0);
     } else {
         others = vec![Some(0.0); CELLS];
@@ -190,8 +202,13 @@ pub(crate) fn path(
     // step behind. It says nothing if something was taken at once there.
     let now = own.over.points.last().map_or(0.0, |point| point.y);
     let average = own.over.averages_of(end - grid.wide / 2.0, end, 1)[0];
-    let average = average.filter(|_| !at_once(&known)[CELLS - 1]);
     let own_usual = budget::usual(&known).unwrap_or(0.0);
+    let mut with_last = known.clone();
+    with_last[CELLS - 1] = all_known[CELLS - 1];
+    // That it grows less while it saves is nothing that was taken at once.
+    let saves = |step: f64| known[CELLS - 1].is_none() && step.abs() <= own_usual.abs();
+    let quiet = with_last[CELLS - 1].is_some_and(saves);
+    let average = average.filter(|_| quiet || !at_once(&with_last)[CELLS - 1]);
     let start = average.map(|average| average + own_usual / 4.0);
     // The limit is not reached yet, whatever the average says.
     let mut over = start.filter(|start| *start < 0.0).unwrap_or(now);
@@ -220,6 +237,13 @@ pub(crate) fn path(
         path.towards(middle, grid.from);
     }
     Ok(path)
+}
+
+/// The first and the last place with a value.
+pub(crate) fn known_from_to(curve: &Curve) -> Option<(f64, f64)> {
+    let mut known = curve.points.iter().filter(|point| !point.y.is_nan());
+    let first = known.next()?;
+    Some((first.x, known.next_back().unwrap_or(first).x))
 }
 
 /// What a part took, once and with the progress. The latter is known only if the run says
@@ -254,8 +278,10 @@ pub(crate) fn part(curve: &Curve, grid: &Grid, saving: &[(f64, f64)], enough: bo
         taken.push(StepReport { at, size });
     }
     PartReport {
+        known: known_from_to(curve),
         name: None,
         part_of: None,
+        in_a_piece: false,
         beginning: beginning.map(|point| point.y),
         end: end.map(|point| point.y),
         highest,

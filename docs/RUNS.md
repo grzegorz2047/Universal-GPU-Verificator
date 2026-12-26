@@ -240,8 +240,10 @@ There are four additions:
 * **What is used and has no name** is what the parts leave over. Nothing has to be written for
   it. A part can also have parts that do not add up to it.
 * **A run without `used_up`** counts as one that ended for another reason, unless it reached the
-  limit. The budget lasted *at least* that long. The same goes for a run without an `end`. If the
-  file has `used_up`, that counts and not the limit.
+  limit. The budget lasted *at least* that long. The same goes for a run without an `end`.
+* **If an earlier run passed the limit and stayed past it** until its end, it was used up where it
+  passed it, whatever the file says. If it never reached the limit, or was below it again at its end,
+  `used_up` in the file counts: `true` means that it was used up at its end.
 
 ### What an older `ugv` does with such a file
 
@@ -255,7 +257,9 @@ them, checks them, and does not use them.
 1. **Where it went.** Each part with its first, last and highest value, how much was **taken
    once**, and how much it **grows** with each unit of the axis; largest growth first. What the
    parts leave over has a row of its own, `without a name`. If it is among the three that grow
-   most, this is the first thing that the report says. A value that is not known is `-`.
+   most, this is the first thing that the report says. A value that is not known is `-`. If a part is
+   known only in a piece of the run, less than 90 of 100 of it, the report says from where to where,
+   and nothing about its growth.
 2. **When it is used up,** as an interval and the most likely progress. The time is a side note.
 3. **What a change would bring.** Without an option, 100 units less and 10 % less growth for each
    of the three parts that grow most. With `--what-if`, which can be given several times:
@@ -306,10 +310,16 @@ What is **without a name** is worked out only in lines that have a value for eve
 is written less often makes it known less often, too. If there are hardly any such lines, less than
 one for ten values of the part that has the fewest, the values between two lines count instead.
 
-**If the budget of an earlier run had another size,** the report says so. What counts then is where
-that run reached the limit of *this* run. If it never did, it only lasted at least that long. If the
-limit is on a figure that does not count the budget, its end is not used. If the size is in the
-`settings`, too, they differ, and it takes `--mix-settings` to use that run.
+**If the budget of an earlier run had another size,** the report says so. Sizes that differ by less
+than 1 of 100 are the same. If the size changes, the one at the end of the known part of this run
+counts, and what the earlier run had at that progress.
+
+* **It was larger:** what counts is where that run first reached the limit of *this* run, as it could
+  go on only because it had more. If it never did, `used_up` counts.
+* **It was smaller:** that it was used up only says that this run lasts at least that long. Where it
+  saved, this run would not, so its usual rate counts there.
+* If the limit is on a figure that does not count the budget, the end of that run is not used.
+* If the size is in the `settings`, too, they differ, and it takes `--mix-settings` to use that run.
 
 A run that was closed early is never taken for an end. It shows what comes as far as it goes, and
 that is all. Earlier runs whose `settings` differ are named and not used, unless `--mix-settings`
@@ -323,8 +333,8 @@ done with that figure. There is no what-if then: how it depends on the parts is 
 This was measured on generated programs, with seeds that were run once, after the last change of the
 method. It is compared with two trivial methods: a straight line through the last third of what is
 known, and "it ends where the earlier runs ended". The numbers say how far the most likely end is
-from the real one: the median, and what 95 of 100 programs stay below. In each row, all methods are
-asked about the same programs. There are 2,000 programs of each kind.
+from the real one: the median, and what 95 of 100 programs stay below. There are 2,000 programs of
+each kind. A row counts only those for which every method in it has an answer, ROWS.
 
 | Programs of many kinds | Known | `ugv` | A straight line | As the earlier runs |
 |---|---|---|---|---|

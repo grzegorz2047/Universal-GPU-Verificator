@@ -1,9 +1,9 @@
 //! Where a budget goes, when it is used up, and what a change would bring.
 
-use crate::budget::{CELLS, FEWEST, Grid, Part, Seen, Wrong, inside, whole};
+use crate::budget::{self, CELLS, FEWEST, Grid, Part, Seen, Wrong, inside, whole};
 use crate::compare::TIME;
 use crate::curve::{Curve, Point};
-use crate::method::{LONGER, Path, counted, part, path, values};
+use crate::method::{LONGER, Path, counted, known_from_to, part, path, values};
 use crate::read::{Limit, Run, Whole};
 use crate::text::{one_without_settings, place, short};
 use serde::Serialize;
@@ -21,8 +21,9 @@ const NEAR: f64 = 3.0;
 /// So many parts are looked at first.
 const LARGEST: usize = 3;
 
-/// If a part is known in less than this share of the steps of the whole, the parts say nothing about
-/// the rate of the whole.
+/// If a part is known only in a piece of the run that is smaller than this share of it, nobody knows
+/// how it grows in the rest. If it is known in less than this share of the steps of the whole, it
+/// says nothing about the rate of the whole.
 const ALMOST: f64 = 0.9;
 
 /// What the smallest part of all growth is that is worth a warning.
@@ -156,6 +157,10 @@ pub struct PartReport {
     pub name: Option<String>,
     /// The part that this is a part of. Nothing for a part of the budget itself.
     pub part_of: Option<String>,
+    /// From where to where it is known.
+    pub known: Option<(f64, f64)>,
+    /// Whether that is only a piece of what is known of all that is in use.
+    pub in_a_piece: bool,
     /// The first value.
     pub beginning: Option<f64>,
     /// The last value.
@@ -534,7 +539,7 @@ fn warnings(
         ),
     }));
     for run in runs {
-        if let Some((own, (asked, _))) = run.other_budget.zip(whole) {
+        if let Some((own, (_, asked))) = run.other_budget.zip(whole) {
             warnings.push(format!(
                 "{} had a budget of {}, and this run has {}. {}",
                 run.run.file,
@@ -542,8 +547,10 @@ fn warnings(
                 short(asked),
                 if other_limit {
                     "Where it was used up does not count."
+                } else if run.smaller && run.used_up.is_none() {
+                    "It lasted at least that long."
                 } else {
-                    "What counts is where it reached the limit of this run."
+                    "What counts is where it reached the limit of this run, or was used up."
                 }
             ));
         }
@@ -556,7 +563,8 @@ fn warnings(
             ));
         }
         let left = run.before_limit;
-        if let Some(left) = left.filter(|left| *left > run.usual_change() * NEAR) {
+        let left = left.filter(|left| !run.reached() && *left > run.usual_change() * NEAR);
+        if let Some(left) = left {
             warnings.push(format!(
                 "{} was used up {} before the limit. If that is usual, give the limit with \
                  --used-up-at.",
@@ -589,6 +597,13 @@ pub fn forecast(runs: &[Run], options: &ForecastOptions) -> Result<Forecast, Str
     // This run is the first one.
     let mut seen = vec![Seen::new(own, budget, limit, axis, None)?];
     let whole = whole(own, budget);
+    let its_end = seen[0].over.points.last();
+    let its_end = its_end.map_or(seen[0].progress.last, |point| point.x);
+    let asked = whole.map(|(_, last)| budget::Asked {
+        whole: last,
+        at: its_end,
+        near: (its_end - seen[0].progress.first) / CELLS as f64,
+    });
     for run in earlier.runs {
         let its = run.budget.as_ref().unwrap_or(budget);
         for (name, other) in [(axis, axis), (&budget.figure, &its.figure)] {
@@ -599,13 +614,7 @@ pub fn forecast(runs: &[Run], options: &ForecastOptions) -> Result<Forecast, Str
                 ));
             }
         }
-        seen.push(Seen::new(
-            run,
-            its,
-            limit,
-            axis,
-            whole.map(|(first, _)| first),
-        )?);
+        seen.push(Seen::new(run, its, limit, axis, asked)?);
     }
     let points = &seen[0].over.points;
     let (Some(first), Some(last)) = (points.first(), points.last()) else {
@@ -638,10 +647,15 @@ pub fn forecast(runs: &[Run], options: &ForecastOptions) -> Result<Forecast, Str
 
     // A part can be written less often than the run, and says something all the same.
     let tells_rates = enough && values(&seen[0].over) >= FEWEST;
-    let of_part = |of: &Part| PartReport {
-        name: of.name.clone(),
-        part_of: of.of.clone(),
-        ..part(&of.curve, &grid, &saving[0], tells_rates)
+    let of_part = |of: &Part| {
+        let covers = |curve: &Curve| known_from_to(curve).map_or(0.0, |(from, to)| to - from);
+        let in_a_piece = covers(&of.curve) < ALMOST * covers(&seen[0].used);
+        PartReport {
+            name: of.name.clone(),
+            part_of: of.of.clone(),
+            in_a_piece,
+            ..part(&of.curve, &grid, &saving[0], tells_rates)
+        }
     };
     let parts = seen[0]
         .parts
@@ -651,7 +665,13 @@ pub fn forecast(runs: &[Run], options: &ForecastOptions) -> Result<Forecast, Str
     let mut order = Vec::new();
     sorted(&parts, None, &mut order);
     let curves = order.iter().map(|(_, curve)| (*curve).clone()).collect();
-    let parts: Vec<PartReport> = order.iter().map(|(part, _)| part.clone()).collect();
+    let mut parts: Vec<PartReport> = order.iter().map(|(part, _)| part.clone()).collect();
+    // What grows most is told also if that is known only in a piece of the run, but not how much it
+    // grows in all of it.
+    let rates: Vec<Option<f64>> = parts.iter().map(|part| part.rate).collect();
+    for part in parts.iter_mut().filter(|part| part.in_a_piece) {
+        (part.rate, part.once) = (None, None);
+    }
     let first = || parts.iter().filter(|part| part.part_of.is_none());
     let mut together = part(&seen[0].used, &grid, &saving[0], tells_rates);
     // The parts add up to the whole, if they are known where it is.
@@ -691,16 +711,29 @@ pub fn forecast(runs: &[Run], options: &ForecastOptions) -> Result<Forecast, Str
         unit(own, axis)
     };
     let small = together.rate.unwrap_or(0.0).abs() * SMALL;
-    let largest = first().filter(|part| part.rate > Some(small)).take(LARGEST);
-    let largest: Vec<Option<String>> = largest.map(|part| part.name.clone()).collect();
+    let grow = |rates: &[Option<f64>]| {
+        let parts = parts.iter().zip(rates);
+        let grow = parts.filter(|(part, rate)| part.part_of.is_none() && **rate > Some(small));
+        let largest = grow.take(LARGEST).map(|(part, _)| part.name.clone());
+        largest.collect::<Vec<Option<String>>>()
+    };
+    let nameless_is_large = grow(&rates).contains(&None);
+    let nameless = parts.iter().find(|part| part.name.is_none());
+    let nameless_in_a_piece = nameless.is_some_and(|part| part.in_a_piece);
+    let largest = grow(&parts.iter().map(|part| part.rate).collect::<Vec<_>>());
     let mut all_warnings = Vec::new();
     if parts.len() == 1 {
         all_warnings.push(format!(
             "The file names no parts, so all that is in use is {NAMELESS}."
         ));
-    } else if largest.contains(&None) {
+    } else if nameless_is_large {
         all_warnings.push(format!(
-            "What is {NAMELESS} is among the three parts that grow most."
+            "What is {NAMELESS} is among the three parts that grow most{}.",
+            if nameless_in_a_piece {
+                ", as far as it is known"
+            } else {
+                ""
+            }
         ));
     }
     all_warnings.extend(earlier.warnings);
