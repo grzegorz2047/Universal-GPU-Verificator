@@ -306,7 +306,6 @@ impl CSubject {
     fn check(&self, name: &str, status: Status) {
         self.handle.raise_failure();
         if status != OK {
-            self.handle.end();
             stop(format!("`{name}` of the code under test returned {status}"));
         }
     }
