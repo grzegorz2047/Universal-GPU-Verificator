@@ -1,10 +1,10 @@
 //! The functions of `ugv.h` that C code calls while it runs.
 
 use crate::abi::{self, Status};
-use crate::border::{Handle, Trouble, enter, keep, list, out, sized, text};
+use crate::border::{Handle, Trouble, any_text, enter, keep, list, out, sized, text};
 use crate::target::input_from_c;
 use std::ffi::c_char;
-use ugv_core::{AccessKind, Harness, Placement, PlacementId, Work};
+use ugv_core::{AccessKind, BackendError, Harness, Placement, PlacementId, Work};
 use ugv_trace::{HeapId, Input, ListId, Outcome, PoolId, QueueId, ResourceId};
 
 /// Defines functions that get a harness. The body returns `Result<(), Trouble>`.
@@ -30,6 +30,12 @@ macro_rules! result {
         // SAFETY: C promises that it is null or belongs to this call.
         unsafe { out($pointer, stringify!($pointer)) }?
     };
+}
+
+/// A report about an unknown queue would only confuse the judge.
+fn known_queue(harness: &Harness, queue: u32) -> Result<QueueId, BackendError> {
+    let known = queue < harness.queues;
+    known.then_some(QueueId(queue)).ok_or(BackendError::Invalid)
 }
 
 calls! {
@@ -112,6 +118,9 @@ calls! {
     }
     ugv_report_heap_created(heap: u64, pool: u32, bytes: u64) |h| {
         let (heap, pool) = (HeapId(heap), PoolId(pool));
+        if pool.0 as usize >= h.settings.pools.len() {
+            return Err(BackendError::Invalid.into());
+        }
         h.outcomes.report(Outcome::HeapCreated { heap, pool, bytes });
         Ok(())
     }
@@ -128,7 +137,7 @@ calls! {
         Ok(())
     }
     ugv_report_zeroing_issued(queue: u32, heap: u64, offset: u64, bytes: u64) |h| {
-        let (queue, heap) = (QueueId(queue), HeapId(heap));
+        let (queue, heap) = (known_queue(h, queue)?, HeapId(heap));
         h.outcomes.report(Outcome::ZeroingIssued { queue, heap, offset, bytes });
         Ok(())
     }
@@ -139,7 +148,7 @@ calls! {
     ugv_report_slot_used(resource: u64, queue: u32, list: u64, heap: u64, offset: u64) |h| {
         h.outcomes.report(Outcome::SlotUsed {
             resource: ResourceId(resource),
-            queue: QueueId(queue),
+            queue: known_queue(h, queue)?,
             list: ListId::new(list),
             heap: HeapId(heap),
             offset,
@@ -165,7 +174,7 @@ calls! {
     }
     ugv_fail(message: *const c_char) |_h| {
         // SAFETY: C promises that it is null or a text.
-        let message = unsafe { text(message, "message") }?;
-        Err(Trouble::Stop(message.to_owned()))
+        let message = unsafe { any_text(message, "message") }?;
+        Err(Trouble::Stop(message.to_string_lossy().into_owned()))
     }
 }

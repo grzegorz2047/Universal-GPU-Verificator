@@ -6,9 +6,14 @@
  *
  * Rules for both sides:
  *
- * - Every call returns a status. A call with a null pointer, an unknown number or a structure
- *   of a wrong size returns UGV_INVALID and does nothing else, and the run fails with a
- *   message. Only if `harness` is null is there no run that could fail.
+ * - Every call returns a status. A call with a null pointer, a structure of a wrong size, or a
+ *   number that this header does not have for a kind or a type returns UGV_INVALID and does
+ *   nothing else, and the run fails with a message. Only if `harness` is null is there no run
+ *   that could fail.
+ * - A call with an unknown queue, pool, heap or placement returns UGV_INVALID and does nothing
+ *   else, too, but the run goes on.
+ * - All texts are UTF-8. Others are refused like a null pointer, but in the message of ugv_fail
+ *   only the wrong bytes are replaced.
  * - Your functions can be called from any thread, `input` and `maintain` also at the same time.
  *   They must not throw, and must not leave with longjmp.
  * - Pointers that a function gets are valid until it returns, but `harness` until `destroy`
@@ -59,7 +64,8 @@ typedef struct ugv_harness ugv_harness;
  * ugv_queue_wait and ugv_copy_zeros. The others only fail if they are called in a wrong way, or
  * if the run has failed already. */
 
-/* Creates a heap. Its memory starts out as zeros. */
+/* Creates a heap. Its memory starts out as zeros. Not every real system promises that, and code
+ * that relies on it is not blamed here. */
 ugv_status ugv_create_heap(const ugv_harness *harness, uint32_t pool, uint64_t bytes,
                            uint64_t *heap);
 /* Destroys a heap. Nothing may be placed in it, and no queue may use it. */

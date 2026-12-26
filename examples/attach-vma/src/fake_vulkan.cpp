@@ -189,7 +189,7 @@ VKAPI_ATTR void VKAPI_CALL copy_buffer(VkCommandBuffer, VkBuffer, VkBuffer, uint
 } // namespace
 
 FakeDevice::FakeDevice(const ugv_setup& setup)
-    : harness(setup.harness), unit(setup.unit_bytes), used(setup.pool_count) {
+    : harness(setup.harness), unit(std::max(setup.unit_bytes, setup.alignment)), used(setup.pool_count) {
     if (setup.pool_count > VK_MAX_MEMORY_HEAPS) {
         throw std::runtime_error("Vulkan has no more than 16 memory heaps");
     }

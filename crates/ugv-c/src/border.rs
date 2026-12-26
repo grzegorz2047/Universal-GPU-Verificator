@@ -1,25 +1,17 @@
 //! Pointers from C, and panics that must not reach it.
 
 use crate::abi::{INVALID, OK, STOPPED, Status};
-use std::any::Any;
 use std::collections::BTreeSet;
 use std::ffi::{CStr, c_char};
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
-use std::sync::{Mutex, PoisonError, RwLock};
-use ugv_core::{BackendError, Harness};
+use std::sync::{OnceLock, PoisonError, RwLock};
+use ugv_core::{BackendError, Harness, panic_message};
 
 /// `ugv_harness`: what the code under test talks to during one run.
 pub struct Handle {
     pub harness: Harness,
-    failure: Mutex<Failure>,
-}
-
-enum Failure {
-    None,
-    /// Waits for the function of the C side to return.
-    Pending(Box<dyn Any + Send>),
-    /// On its way through the harness.
-    Raised,
+    /// Why the run is over. The first reason stays, and every thread gets it.
+    failure: OnceLock<String>,
 }
 
 /// Why a call from C did nothing.
@@ -48,49 +40,22 @@ impl Handle {
     pub fn new(harness: Harness) -> Self {
         Self {
             harness,
-            failure: Mutex::new(Failure::None),
+            failure: OnceLock::new(),
         }
     }
 
-    /// Ends the run with `reason`, unless it has one already.
-    fn fail(&self, reason: Box<dyn Any + Send>) {
-        let mut failure = self.failure.lock().unwrap_or_else(PoisonError::into_inner);
-        if !matches!(*failure, Failure::Pending(_)) {
-            *failure = Failure::Pending(reason);
-        }
+    /// Ends the run, unless it is over already. All further calls do nothing.
+    pub fn fail(&self, reason: String) {
+        let _ = self.failure.set(reason);
     }
 
-    /// The run is over for another reason. All further calls do nothing.
-    pub fn end(&self) {
-        let mut failure = self.failure.lock().unwrap_or_else(PoisonError::into_inner);
-        if matches!(*failure, Failure::None) {
-            *failure = Failure::Raised;
-        }
-    }
-
-    fn has_failed(&self) -> bool {
-        let failure = self.failure.lock().unwrap_or_else(PoisonError::into_inner);
-        !matches!(*failure, Failure::None)
-    }
-
-    /// Goes on with a panic that a call from C has caught.
+    /// If the run is over, goes on with a panic that says why. No report of it appears: nothing
+    /// is wrong in Rust.
     pub fn raise_failure(&self) {
-        let mut failure = self.failure.lock().unwrap_or_else(PoisonError::into_inner);
-        if matches!(*failure, Failure::None) {
-            return;
-        }
-        let reason = std::mem::replace(&mut *failure, Failure::Raised);
-        drop(failure);
-        match reason {
-            Failure::Pending(reason) => resume_unwind(reason),
-            _ => stop("another thread of this run has failed".to_owned()),
+        if let Some(reason) = self.failure.get() {
+            resume_unwind(Box::new(reason.clone()));
         }
     }
-}
-
-/// Ends the run with a message. No report of a panic appears: nothing is wrong in Rust.
-pub fn stop(message: String) -> ! {
-    resume_unwind(Box::new(message))
 }
 
 /// Everything that C calls goes through here.
@@ -107,22 +72,22 @@ pub unsafe fn enter(
     let Some(handle) = (unsafe { handle.as_ref() }) else {
         return INVALID;
     };
-    if handle.has_failed() {
+    if handle.failure.get().is_some() {
         return STOPPED;
     }
     match catch_unwind(AssertUnwindSafe(|| call(&handle.harness))) {
         Ok(Ok(())) => OK,
         Ok(Err(Trouble::Backend(error))) => error as Status,
         Ok(Err(Trouble::Misuse(message))) => {
-            handle.fail(Box::new(format!("wrong call of `{name}`: {message}")));
+            handle.fail(format!("wrong call of `{name}`: {message}"));
             INVALID
         }
         Ok(Err(Trouble::Stop(message))) => {
-            handle.fail(Box::new(message));
+            handle.fail(message);
             STOPPED
         }
         Err(panic) => {
-            handle.fail(panic);
+            handle.fail(panic_message(&*panic));
             STOPPED
         }
     }
@@ -195,10 +160,20 @@ pub unsafe fn sized<T: Copy>(pointer: *const T, what: &str) -> Result<T, String>
 ///
 /// `pointer` is null or points to a text that ends with a zero byte and stays as it is.
 pub unsafe fn text<'a>(pointer: *const c_char, what: &str) -> Result<&'a str, String> {
+    // SAFETY: this function has the same contract.
+    let text = unsafe { any_text(pointer, what) }?;
+    text.to_str().map_err(|_| format!("`{what}` is not UTF-8"))
+}
+
+/// The same, but it may have any bytes.
+///
+/// # Safety
+///
+/// As for [`text`].
+pub unsafe fn any_text<'a>(pointer: *const c_char, what: &str) -> Result<&'a CStr, String> {
     let pointer = checked(pointer, what)?;
     // SAFETY: not null, and the caller promises the zero byte.
-    let text = unsafe { CStr::from_ptr(pointer) };
-    text.to_str().map_err(|_| format!("`{what}` is not UTF-8"))
+    Ok(unsafe { CStr::from_ptr(pointer) })
 }
 
 /// What stays until the end of the program, each only once.

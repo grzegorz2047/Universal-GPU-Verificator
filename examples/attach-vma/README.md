@@ -13,8 +13,17 @@ driver or loader is needed.
 | [`adapter.cpp`](src/adapter.cpp) | inputs become calls, decisions become reports, and `main` |
 | [`vma.h`](src/vma.h), [`vma.cpp`](src/vma.cpp) | include and compile the allocator, without its warnings |
 
-For your own code on the same allocator, take `fake_vulkan` and `vma` as they are, and write
-an adapter.
+For your own code on the same allocator, copy `fake_vulkan` and `vma`, and write an adapter.
+Two things tie `fake_vulkan` to this cache:
+
+* It includes `cache.h` for the interface `Queues`, through which the cache submits, signals and
+  waits, and for `Access` and `ImageUse`. Put yours in their place.
+* An image has no size of its own there. Each `VkImageCreateInfo` needs an `ImageSize` in
+  `pNext`, or `vkCreateImage` fails.
+
+**One mistake cannot be found in this way:** new memory from the fake GPU is full of zeros, but
+Vulkan does not promise that. Code that reads the first image in a new `VkDeviceMemory` without
+clearing it gets no alarm. The cache here clears every image that it has not written.
 
 ## Build and run
 
@@ -36,8 +45,9 @@ cl /std:c++17 /O2 /MD /EHsc /I crates\ugv-c\include /I target\vma examples\attac
 target\attach-vma calibrate --bug-seeds 50 --clean-seeds 15
 ```
 
-`cargo test -p ugv-c --test vma` builds it with each compiler that is there and checks the
-numbers below. It is skipped, and says so, if `fetch.sh` did not run.
+`cargo test -p ugv-c --test vma` builds it with each compiler that is there. It checks that no
+correct run gives an alarm, and that each mistake is found in as many seeds as the table "The
+mistakes" says. It is skipped, and says so, if `fetch.sh` did not run.
 
 ## The correct cache
 

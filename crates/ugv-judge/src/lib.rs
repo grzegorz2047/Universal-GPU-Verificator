@@ -199,6 +199,9 @@
 //!
 //! # What the judge does not see
 //!
+//! * New memory that is read before anything wrote it. A new heap of the fake GPU is full of
+//!   zeros, but Vulkan, for example, does not promise that. So code that clears only memory
+//!   which it has used before is not blamed.
 //! * Zeroing the memory of a living resource after waiting for its work: the
 //!   contents are lost, but no read returns old data.
 //! * Zeroing that runs into work which only changed the state of a resource that

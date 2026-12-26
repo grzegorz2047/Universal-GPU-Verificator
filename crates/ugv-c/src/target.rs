@@ -1,7 +1,7 @@
 //! Code in C as a [`Target`] and a [`Subject`] of the harness.
 
 use crate::abi::{self, OK, Status};
-use crate::border::{Handle, keep, keep_list, list, sized, stop, text};
+use crate::border::{Handle, keep, keep_list, list, sized, text};
 use std::ffi::{CString, OsString, c_char, c_int, c_void};
 use std::io::Write as _;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -9,7 +9,7 @@ use std::ptr::{null, null_mut};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use ugv_cli::{KnownBug, Target, run_with};
-use ugv_core::{Factory, Harness, MemoryReport, Profile, Subject};
+use ugv_core::{Factory, Harness, MemoryReport, Profile, Subject, panic_message};
 use ugv_judge::Rule;
 use ugv_trace::synth::Scenario;
 use ugv_trace::{
@@ -43,8 +43,8 @@ pub unsafe extern "C" fn ugv_main(
             }
         }
     });
-    let status = catch_unwind(run).unwrap_or_else(|_| {
-        eprintln!("error: `ugv` itself has failed, see above");
+    let status = catch_unwind(run).unwrap_or_else(|panic| {
+        eprintln!("error: `ugv` itself has failed: {}", panic_message(&*panic));
         2
     });
     // The main function is not in Rust, so nobody else does it.
@@ -304,17 +304,21 @@ impl CSubject {
 
     /// Ends the run if something was wrong while C code ran.
     fn check(&self, name: &str, status: Status) {
-        self.handle.raise_failure();
         if status != OK {
-            stop(format!("`{name}` of the code under test returned {status}"));
+            // If a call has failed before, that is the reason.
+            let reason = format!("`{name}` of the code under test returned {status}");
+            self.handle.fail(reason);
         }
+        self.handle.raise_failure();
     }
 
-    /// Nothing may be called after `destroy`.
+    /// Nothing may be called after `destroy`, or after a failure on another thread.
     fn alive(&self) {
         if self.destroyed.load(Ordering::SeqCst) {
-            stop("the code under test was used after `destroy`".to_owned());
+            let reason = "the code under test was used after `destroy`";
+            self.handle.fail(reason.to_owned());
         }
+        self.handle.raise_failure();
     }
 }
 
@@ -323,7 +327,7 @@ impl Drop for CSubject {
         if !self.destroyed.load(Ordering::SeqCst) {
             // The run has failed. The C side was not told, and may still have threads that use
             // the harness. So it stays for good, and says so to them.
-            self.handle.end();
+            self.handle.fail("the run is over".to_owned());
             std::mem::forget(self.handle.clone());
         }
     }

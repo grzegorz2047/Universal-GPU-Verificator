@@ -10,9 +10,11 @@ use crate::{
     BackendError, BackendOp, Call, Clock, Event, Factory, FakeBackend, FaultPlan, Harness,
     InputLog, Journal, Nanos, Observed, Observer, Subject, SyncPoints,
 };
+use std::any::Any;
 use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
 use std::io::Write;
+use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
@@ -315,7 +317,7 @@ fn split(script: &InputTrace, queues: u32) -> Vec<Vec<Task>> {
 ///
 /// # Panics
 ///
-/// If the code under test panics.
+/// If the code under test panics, with what it said first. The other threads stop soon then.
 pub fn run_and_record<W: Write + Send + 'static>(
     script: &InputTrace,
     config: LiveConfig,
@@ -372,21 +374,25 @@ pub fn run_and_record<W: Write + Send + 'static>(
         progress: threads.iter().map(|_| AtomicU64::new(0)).collect(),
         streamed_bytes: AtomicU64::new(0),
         stop: AtomicBool::new(false),
+        failure: Mutex::default(),
         handed: Count::default(),
     };
     thread::scope(|scope| {
         let live = &live;
         let workers = threads.iter().enumerate();
         let workers: Vec<_> = workers
-            .map(|(index, tasks)| scope.spawn(move || live.play(index, tasks)))
+            .map(|(index, tasks)| scope.spawn(move || live.guard(|| live.play(index, tasks))))
             .collect();
-        scope.spawn(|| live.maintain(&config));
-        let results: Vec<_> = workers.into_iter().map(|w| w.join()).collect();
-        live.stop.store(true, Ordering::SeqCst);
-        for result in results {
-            result.unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+        scope.spawn(|| live.guard(|| live.maintain(&config)));
+        for worker in workers {
+            // It cannot fail: `guard` keeps every panic.
+            let _ = worker.join();
         }
+        live.stop.store(true, Ordering::SeqCst);
     });
+    if let Some(panic) = live.failure().take() {
+        resume_unwind(panic);
+    }
     let end = clock.now();
     let shutdown_seq = recorder.next_seq();
     let (announced, logged) = (subject.records_inputs(), tap.logged.get());
@@ -421,6 +427,8 @@ struct Live<'a, W: Write + Send + 'static> {
     progress: Vec<AtomicU64>,
     streamed_bytes: AtomicU64,
     stop: AtomicBool,
+    /// The first panic of the code under test.
+    failure: Mutex<Option<Box<dyn Any + Send>>>,
     /// What the code under test was called with.
     handed: Count,
 }
@@ -432,6 +440,18 @@ const POLL: Duration = Duration::from_micros(200);
 const SNAPSHOT_TRIES: u32 = 1000;
 
 impl<W: Write + Send + 'static> Live<'_, W> {
+    fn failure(&self) -> MutexGuard<'_, Option<Box<dyn Any + Send>>> {
+        self.failure.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Runs what one thread does. If the code under test panics, all threads stop.
+    fn guard(&self, run: impl FnOnce()) {
+        if let Err(panic) = catch_unwind(AssertUnwindSafe(run)) {
+            self.failure().get_or_insert(panic);
+            self.stop.store(true, Ordering::SeqCst);
+        }
+    }
+
     fn play(&self, thread: usize, tasks: &[Task]) {
         // Even if this thread panics, the others must not wait for it forever.
         struct Release<'a>(&'a AtomicU64);
@@ -443,6 +463,10 @@ impl<W: Write + Send + 'static> Live<'_, W> {
         let _release = Release(&self.progress[thread]);
         for task in tasks {
             self.clock.sleep_until(task.at_ns);
+            // Only set this early if another thread has failed.
+            if self.stop.load(Ordering::SeqCst) {
+                return;
+            }
             for &(other, position) in &task.after {
                 while self.progress[other].load(Ordering::SeqCst) <= position {
                     thread::sleep(POLL);

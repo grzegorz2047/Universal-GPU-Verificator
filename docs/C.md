@@ -173,8 +173,11 @@ easily overlooked**. Two complete examples:
 What to know:
 
 * **Errors.** Every call returns a status. A wrong call, such as a null pointer or an unknown
-  number, does nothing, and the run fails with a message that names the call. A failure in the
-  library never reaches your code as a crash or an exception.
+  kind of access, does nothing, and the run fails with a message that names the call. An unknown
+  queue, pool, heap or placement only returns `UGV_INVALID`, and the run goes on. A failure in
+  the library never reaches your code as a crash or an exception.
+* **Texts are UTF-8.** On Windows, `main` gets its arguments in the code page of the system, so
+  the program above cannot open a path with letters outside ASCII.
 * **Your functions** may be called from several threads. They must not throw, and must not
   leave with `longjmp`: that cannot be caught.
 * **An `assert` of your code ends the whole program**, not only the run, and there is no report.
