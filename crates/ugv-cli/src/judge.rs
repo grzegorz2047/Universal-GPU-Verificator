@@ -1,6 +1,6 @@
 //! `ugv judge`
 
-use crate::report::{LIMITS, dropped_warning, limits, notes, write_json};
+use crate::report::{LIMITS, gaps_warning, is_none, limits, notes, write_json};
 use crate::report::{Report, VerdictReport};
 use crate::{RuleSettings, Target, judge_recording};
 use serde::Serialize;
@@ -23,6 +23,9 @@ struct Outcome {
     producer: String,
     records: usize,
     dropped_records: u64,
+    /// Only for a binary recording without its end.
+    #[serde(skip_serializing_if = "is_none")]
+    missing_records: u64,
     contains: Vec<&'static str>,
     notes: Vec<String>,
     verdict: VerdictReport,
@@ -49,6 +52,7 @@ pub(crate) fn run(request: &Request<'_>) -> Result<bool, String> {
             producer: recording.settings().producer.clone(),
             records: recording.records().len(),
             dropped_records: recording.inputs.dropped(),
+            missing_records: recording.missing,
             contains: recording.contents().iter().map(|c| c.name()).collect(),
             notes: notes(recording),
             verdict: VerdictReport::new(&verdict),
@@ -67,7 +71,7 @@ pub(crate) fn run(request: &Request<'_>) -> Result<bool, String> {
 
 fn text(report: &Report<Outcome, Timing>) -> String {
     let r = &report.result;
-    let mut text = dropped_warning(r.dropped_records);
+    let mut text = gaps_warning(r.dropped_records, r.missing_records);
     let from = if r.producer.is_empty() {
         "an unnamed program"
     } else {

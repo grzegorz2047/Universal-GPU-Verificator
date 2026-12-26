@@ -267,8 +267,7 @@ fn a_binary_file_that_is_cut_off_says_what_is_missing() {
     assert_eq!(cut.missing, sample().records().len() as u64 - 1);
     let notes = cut.notes().join("\n");
     assert!(notes.contains("no end record"), "{notes}");
-    assert!(notes.contains("36 records before the last one"), "{notes}");
-    assert!(!sample().notes().join("\n").contains("missing"));
+    assert_eq!(sample().missing, 0);
     // It does not become whole on the way through the other form.
     let again = read(text(&cut)).unwrap();
     assert!(!again.complete);
@@ -277,6 +276,43 @@ fn a_binary_file_that_is_cut_off_says_what_is_missing() {
     let mut damaged = good.clone();
     damaged[good.len() - 64] = b'X';
     assert!(read(damaged).unwrap_err().contains("the footer"));
+}
+
+#[test]
+fn zeros_after_a_loss_of_power_are_left_out() {
+    let good = binary(&sample());
+    let cut = &good[..good.len() - 64];
+    let expected = read(cut).unwrap();
+    let with = |start: &[u8], zeros: usize| [start, &vec![0; zeros][..]].concat();
+    // Also if the last record was only written in part.
+    for (zeros, blocks) in [(4096, 64), (64, 1), (4096 + 20, 64), (20, 0)] {
+        let mut recording = read(with(cut, zeros)).unwrap();
+        assert_eq!(recording.zero_blocks, blocks);
+        let notes = recording.notes().join("\n");
+        let expected_note = match blocks {
+            1 => "ends with a block of zeros",
+            64 => "ends with 64 blocks of zeros",
+            _ => "",
+        };
+        assert!(notes.contains(expected_note), "{notes}");
+        assert_eq!(notes.contains("zeros"), blocks > 0, "{notes}");
+        recording.zero_blocks = 0;
+        assert_eq!(recording, expected);
+    }
+    // The recording itself may be whole.
+    let whole = read(with(&good, 4096)).unwrap();
+    assert!(whole.complete);
+    assert_eq!(
+        (whole.zero_blocks, whole.records()),
+        (64, sample().records())
+    );
+    // In the middle, they are an error.
+    let last = &cut[cut.len() - 64..];
+    let middle = [&with(&cut[..cut.len() - 64], 128), last].concat();
+    let error = read(middle).unwrap_err();
+    assert!(error.contains("has a bad type"), "{error}");
+    // Nothing is left if the settings were lost, too.
+    assert!(read(with(&good[..64], 4096)).is_err());
 }
 
 #[test]

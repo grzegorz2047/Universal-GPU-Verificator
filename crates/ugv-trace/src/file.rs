@@ -206,6 +206,10 @@ impl Recording {
     }
 }
 
+fn is_zero(bytes: &[u8]) -> bool {
+    bytes.iter().all(|b| *b == 0)
+}
+
 fn parse(bytes: &[u8]) -> Result<Recording, TraceError> {
     if bytes.len() < 16 || &bytes[..8] != HEADER_MAGIC {
         return Err(TraceError::NotARecording);
@@ -218,8 +222,16 @@ fn parse(bytes: &[u8]) -> Result<Recording, TraceError> {
         return Err(TraceError::Damaged("unexpected record size"));
     }
     // Without a footer, the recording was cut off, and everything up to its last whole record
-    // can be used.
-    let whole = bytes.len() / BLOCK * BLOCK;
+    // can be used. After a loss of power, a file can end with blocks of zeros.
+    let mut whole = bytes.len() / BLOCK * BLOCK;
+    let torn = &bytes[whole..];
+    let mut zero_blocks = 0;
+    if is_zero(torn) {
+        while whole > BLOCK && is_zero(&bytes[whole - BLOCK..whole]) {
+            whole -= BLOCK;
+            zero_blocks += 1;
+        }
+    }
     let last = whole.saturating_sub(BLOCK);
     if last == 0 {
         return Err(TraceError::Truncated);
@@ -229,7 +241,7 @@ fn parse(bytes: &[u8]) -> Result<Recording, TraceError> {
     checksum.add(contents);
     checksum.add(&footer[8..24]);
     let matches = checksum.0 == word(footer, 3);
-    let complete = whole == bytes.len() && &footer[..8] == FOOTER_MAGIC;
+    let complete = is_zero(torn) && &footer[..8] == FOOTER_MAGIC;
     if complete && !matches {
         return Err(TraceError::Damaged("checksum mismatch"));
     }
@@ -260,6 +272,10 @@ fn parse(bytes: &[u8]) -> Result<Recording, TraceError> {
         let words: Words = std::array::from_fn(|i| word(block, i));
         let [seq, at_ns, ..] = words;
         let bad = |field| TraceError::BadRecord { index, field };
+        if !complete && words[2] as u16 == 0 {
+            // No type has this number.
+            return Err(bad("type"));
+        }
         let what = decode(&words).map_err(bad)?;
         check(&what).map_err(bad)?;
         records.push(Recorded { seq, at_ns, what });
@@ -270,5 +286,6 @@ fn parse(bytes: &[u8]) -> Result<Recording, TraceError> {
     let dropped = if complete { word(footer, 2) } else { 0 };
     let mut recording = Recording::new(settings, records, dropped, complete)?;
     recording.missing = if complete { 0 } else { missing };
+    recording.zero_blocks = zero_blocks;
     Ok(recording)
 }

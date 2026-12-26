@@ -141,9 +141,15 @@ struct ugv_recorder {
     unsigned char buffer[BUFFER_BYTES];
 };
 
-/* A bounded queue for many producers and one consumer, after Dmitry Vyukov's design. Every
- * record takes a sequence number, also if it is dropped, so that a gap shows where records are
- * missing. */
+/* Counts a record that is not written. It takes a sequence number, too, so that a gap shows
+ * where records are missing. */
+static void drop(ugv_recorder *r)
+{
+    ADD(&r->next_seq, 1);
+    ADD(&r->dropped, 1);
+}
+
+/* A bounded queue for many producers and one consumer, after Dmitry Vyukov's design. */
 static void push(ugv_recorder *r, uint64_t t, uint32_t type, uint32_t small_value, uint64_t a,
                  uint64_t b, uint64_t c, uint64_t d, uint64_t e)
 {
@@ -153,14 +159,14 @@ static void push(ugv_recorder *r, uint64_t t, uint32_t type, uint32_t small_valu
     if (!r) {
         return;
     }
-    if (t == UGV_RECORD_NOW) {
-        t = r->now ? r->now(r->user) : 0;
-    }
-    seq = ADD(&r->next_seq, 1);
-    if (LOAD_RELAXED(&r->ended) != UGV_RECORD_OK) {
-        ADD(&r->dropped, 1);
+    if (LOAD_RELAXED(&r->ended) != UGV_RECORD_OK || (t == UGV_RECORD_NOW && !r->now)) {
+        drop(r);
         return;
     }
+    if (t == UGV_RECORD_NOW) {
+        t = r->now(r->user);
+    }
+    seq = ADD(&r->next_seq, 1);
     position = LOAD_RELAXED(&r->tail);
     for (;;) {
         uint64_t turn;
@@ -228,10 +234,16 @@ static void add_to_checksum(ugv_recorder *r, const unsigned char *bytes, size_t 
     r->checksum = sum;
 }
 
-/* Writes what the queue had when this began, so that it ends even if others never stop. */
+/* Writes what is in the queue. It stops after a full one, even if others never stop. After a
+ * failed write, it only counts the records as dropped. */
 static ugv_record_status drain(ugv_recorder *r)
 {
     const uint64_t end = r->head + r->capacity;
+    ugv_record_status status = UGV_RECORD_OK;
+    uint64_t lost = 0;
+    if (LOAD_RELAXED(&r->ended) == UGV_RECORD_WRITE_FAILED) {
+        status = UGV_RECORD_WRITE_FAILED;
+    }
     while (r->head != end) {
         slot *place = &r->slots[r->head & (r->capacity - 1)];
         unsigned char *block;
@@ -239,22 +251,33 @@ static ugv_record_status drain(ugv_recorder *r)
         if (LOAD_ACQUIRE(&place->turn) != r->head + 1) {
             break;
         }
-        if (r->buffered == BUFFER_BYTES && write_buffer(r) != UGV_RECORD_OK) {
-            return UGV_RECORD_WRITE_FAILED;
+        if (r->buffered == BUFFER_BYTES) {
+            status = write_buffer(r);
+            lost = status == UGV_RECORD_OK ? 0 : BUFFER_BYTES / BLOCK;
         }
-        block = next_block(r);
-        for (i = 0; i < WORDS; i++) {
-            put(block + (size_t)8 * i, place->words[i]);
+        if (status == UGV_RECORD_OK) {
+            block = next_block(r);
+            for (i = 0; i < WORDS; i++) {
+                put(block + (size_t)8 * i, place->words[i]);
+            }
+            add_to_checksum(r, block, BLOCK);
+            r->records++;
+        } else {
+            lost++;
         }
         STORE_RELEASE(&place->turn, r->head + r->capacity);
-        add_to_checksum(r, block, BLOCK);
         r->head++;
-        r->records++;
     }
-    return write_buffer(r);
+    if (status == UGV_RECORD_OK) {
+        const uint64_t last = r->buffered / BLOCK;
+        status = write_buffer(r);
+        lost = status == UGV_RECORD_OK ? 0 : last;
+    }
+    ADD(&r->dropped, lost);
+    return status;
 }
 
-/* Returns UGV_RECORD_OK if this thread may flush now. */
+/* Returns UGV_RECORD_OK if this thread may flush now, also after a failed write. */
 static ugv_record_status begin_flush(ugv_recorder *r)
 {
     uint64_t ended;
@@ -271,10 +294,11 @@ static ugv_record_status begin_flush(ugv_recorder *r)
         }
     }
     ended = LOAD_RELAXED(&r->ended);
-    if (ended != UGV_RECORD_OK) {
+    if (ended == UGV_RECORD_CLOSED) {
         STORE_RELEASE(&r->flushing, 0);
+        return UGV_RECORD_CLOSED;
     }
-    return (ugv_record_status)ended;
+    return UGV_RECORD_OK;
 }
 
 ugv_record_status ugv_recorder_open(ugv_recorder **recorder, const ugv_recorder_config *config)
@@ -295,7 +319,7 @@ ugv_record_status ugv_recorder_open(ugv_recorder **recorder, const ugv_recorder_
         return UGV_RECORD_INVALID;
     }
     settings = config->settings ? config->settings : "{\"ugv\":1}";
-    if (settings[0] != '{') {
+    if (settings[strspn(settings, " \t\r\n")] != '{') {
         return UGV_RECORD_INVALID;
     }
     length = strlen(settings);
@@ -357,7 +381,9 @@ ugv_record_status ugv_recorder_close(ugv_recorder *recorder)
     if (status != UGV_RECORD_OK) {
         return status;
     }
-    STORE_RELEASE(&recorder->ended, UGV_RECORD_CLOSED);
+    if (LOAD_RELAXED(&recorder->ended) == UGV_RECORD_OK) {
+        STORE_RELEASE(&recorder->ended, UGV_RECORD_CLOSED);
+    }
     status = drain(recorder);
     if (status == UGV_RECORD_OK) {
         /* A record that another thread did not finish is lost, and all after it. */
@@ -382,6 +408,18 @@ uint64_t ugv_recorder_dropped(const ugv_recorder *recorder)
 
 /* ---- The record types, with the numbers and words of docs/FORMAT.md ---- */
 
+/* One impossible value makes a reader refuse the whole recording. So a record with such a value
+ * is not written, but counted as dropped. */
+#define DROP_IF(recorder, condition)                                                         \
+    do {                                                                                     \
+        if ((recorder) && (condition)) {                                                     \
+            drop(recorder);                                                                  \
+            return;                                                                          \
+        }                                                                                    \
+    } while (0)
+/* The highest number of a queue that `ugv` accepts. */
+#define MAX_QUEUE 1023u
+
 /* Two numbers in one word. */
 static uint64_t pair(uint32_t low, uint32_t high)
 {
@@ -393,14 +431,16 @@ void ugv_record_resource_created(ugv_recorder *recorder, uint64_t t, uint64_t id
 {
     uint32_t exponent = 0;
     uint32_t small_value;
+    DROP_IF(recorder, !desc || (uint32_t)desc->kind > UGV_RECORD_OTHER
+                          || (uint32_t)desc->memory > UGV_RECORD_PAGE_MAPPED);
     if (!recorder || !desc) {
         return;
     }
     while (exponent < 63 && (UINT64_C(1) << exponent) < desc->alignment) {
         exponent++;
     }
-    small_value = exponent | ((uint32_t)desc->kind & 0xff) << 8 | (uint32_t)desc->mips << 16
-                  | ((uint32_t)desc->memory & 0xff) << 24;
+    small_value = exponent | (uint32_t)desc->kind << 8 | (uint32_t)desc->mips << 16
+                  | (uint32_t)desc->memory << 24;
     push(recorder, t, 1, small_value, id, desc->bytes, pair(desc->width, desc->height),
          pair(desc->depth, desc->format), pair(desc->other_kind, desc->pool));
 }
@@ -408,6 +448,7 @@ void ugv_record_resource_created(ugv_recorder *recorder, uint64_t t, uint64_t id
 void ugv_record_range_assigned(ugv_recorder *recorder, uint64_t t, uint64_t id, uint64_t start,
                                uint64_t bytes)
 {
+    DROP_IF(recorder, bytes > UINT64_MAX - start);
     push(recorder, t, 2, 0, id, start, bytes, 0, 0);
 }
 
@@ -424,12 +465,14 @@ void ugv_record_uncovered(ugv_recorder *recorder, uint64_t t, uint64_t id, uint6
 void ugv_record_first_use(ugv_recorder *recorder, uint64_t t, uint64_t id, uint32_t queue,
                           ugv_record_use kind, uint64_t list)
 {
+    DROP_IF(recorder, queue > MAX_QUEUE || (uint32_t)kind > UGV_RECORD_COPY);
     push(recorder, t, 5, queue, id, (uint64_t)kind, list, 0, 0);
 }
 
 void ugv_record_whole_upload(ugv_recorder *recorder, uint64_t t, uint64_t id, uint32_t queue,
                              uint64_t list)
 {
+    DROP_IF(recorder, queue > MAX_QUEUE);
     push(recorder, t, 6, queue, id, 0, list, 0, 0);
 }
 
@@ -451,12 +494,14 @@ void ugv_record_released(ugv_recorder *recorder, uint64_t t, uint64_t id)
 void ugv_record_submitted(ugv_recorder *recorder, uint64_t t, uint32_t queue,
                           uint64_t submission, uint64_t list)
 {
+    DROP_IF(recorder, queue > MAX_QUEUE);
     push(recorder, t, 10, queue, submission, 0, list, 0, 0);
 }
 
 void ugv_record_fence_completed(ugv_recorder *recorder, uint64_t t, uint32_t queue,
                                 uint64_t submission, uint64_t delay_ns)
 {
+    DROP_IF(recorder, queue > MAX_QUEUE);
     push(recorder, t, 11, queue, submission, delay_ns, 0, 0, 0);
 }
 
@@ -473,18 +518,21 @@ void ugv_record_maintenance(ugv_recorder *recorder, uint64_t t)
 
 void ugv_record_discarded(ugv_recorder *recorder, uint64_t t, uint32_t queue, uint64_t list)
 {
+    DROP_IF(recorder, queue > MAX_QUEUE);
     push(recorder, t, 14, queue, 0, 0, list, 0, 0);
 }
 
 void ugv_record_slot_allocated(ugv_recorder *recorder, uint64_t t, uint64_t resource,
                                uint64_t heap, uint64_t offset, uint64_t bytes)
 {
+    DROP_IF(recorder, bytes == 0 || bytes > UINT64_MAX - offset);
     push(recorder, t, 257, 0, resource, heap, offset, bytes, 0);
 }
 
 void ugv_record_slot_freed(ugv_recorder *recorder, uint64_t t, uint64_t resource, uint64_t heap,
                            uint64_t offset, uint64_t bytes)
 {
+    DROP_IF(recorder, bytes > UINT64_MAX - offset);
     push(recorder, t, 258, 0, resource, heap, offset, bytes, 0);
 }
 
@@ -513,6 +561,7 @@ void ugv_record_resource_revived(ugv_recorder *recorder, uint64_t t, uint64_t re
 void ugv_record_zeroing_issued(ugv_recorder *recorder, uint64_t t, uint32_t queue, uint64_t heap,
                                uint64_t offset, uint64_t bytes)
 {
+    DROP_IF(recorder, bytes > UINT64_MAX - offset);
     push(recorder, t, 263, queue, heap, offset, bytes, 0, 0);
 }
 
@@ -536,6 +585,7 @@ void ugv_record_slot_used(ugv_recorder *recorder, uint64_t t, uint64_t resource,
 void ugv_record_custom(ugv_recorder *recorder, uint64_t t, uint16_t type, uint32_t small_value,
                        const uint64_t data[5])
 {
+    DROP_IF(recorder, !data || type < 32768);
     if (data) {
         push(recorder, t, type, small_value, data[0], data[1], data[2], data[3], data[4]);
     }

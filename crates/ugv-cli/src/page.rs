@@ -1,7 +1,7 @@
 //! A self-contained page with the charts of `ugv compare`.
 
 use crate::compare::{Comparison, Side, rows};
-use crate::report::{LIMITS, SnapshotReport, dropped_warning, mib};
+use crate::report::{LIMITS, SnapshotReport, gaps_warning, mib};
 use std::fmt::Write as _;
 
 /// The style sheet of all pages.
@@ -139,7 +139,7 @@ pub(crate) fn render(report: &Comparison) -> String {
         names[0],
         names[1]
     );
-    let warning = dropped_warning(report.dropped_records);
+    let warning = gaps_warning(report.dropped_records, report.missing_records);
     let notes: String = report
         .notes
         .iter()

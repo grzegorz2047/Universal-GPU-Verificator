@@ -31,11 +31,11 @@ extern "C" {
 
 typedef enum ugv_record_status {
     UGV_RECORD_OK = 0,
-    /* A null pointer, too little memory, or settings that are no JSON object. */
+    /* A null pointer, too little memory, or settings that do not begin with `{`. */
     UGV_RECORD_INVALID = 1,
     /* `write` failed. The recording ends there: all later calls return this, too, later
-     * records count as dropped, and what was still in the queue is lost. What was written
-     * before can be read. */
+     * records count as dropped, and so does what was in the queue. What was written before
+     * can be read. */
     UGV_RECORD_WRITE_FAILED = 2,
     /* Another thread is flushing. */
     UGV_RECORD_BUSY = 3,
@@ -55,7 +55,8 @@ typedef struct ugv_recorder_config {
     void *memory;
     size_t memory_bytes;
     /* The settings of the recording as JSON text, or NULL for the defaults. Read only by
-     * ugv_recorder_open. For example:
+     * ugv_recorder_open, which only copies them: a mistake in them shows when the recording
+     * is read, and then all of it is refused. So try yours once with `ugv judge`. Example:
      * {"ugv":1,"contains":["allocations","submissions","fences"]} */
     const char *settings;
     /* Writes all bytes and returns 0, or anything else if it failed. Called by
@@ -63,7 +64,8 @@ typedef struct ugv_recorder_config {
      * bytes. */
     int (*write)(void *user, const void *bytes, size_t count);
     /* The time in nanoseconds since the recording began, for records with UGV_RECORD_NOW.
-     * Called by the threads that record. Can be NULL if you never use UGV_RECORD_NOW. */
+     * Called by the threads that record. Can be NULL if you never use UGV_RECORD_NOW: without
+     * it, such records are dropped. */
     uint64_t (*now)(void *user);
     /* Handed to both functions. */
     void *user;
@@ -130,12 +132,19 @@ ugv_record_status ugv_recorder_flush(ugv_recorder *recorder);
 /* Writes the rest and the end of the recording. */
 ugv_record_status ugv_recorder_close(ugv_recorder *recorder);
 
-/* How many records were lost so far. */
+/* How many records were lost so far: the queue was full, the call was wrong, or the recorder
+ * had ended. After a failed write, this includes all that `write` did not take, of which a few
+ * can be in the file after all. */
 uint64_t ugv_recorder_dropped(const ugv_recorder *recorder);
 
 /* One function for each record type of docs/FORMAT.md. `t` is the time in nanoseconds since
  * the recording began, or UGV_RECORD_NOW. `list` is 0 if the program does not number its
  * command lists. If `recorder` is NULL, they do nothing.
+ *
+ * One record with an impossible value would make the whole recording unreadable. So such a record
+ * is dropped and counted: an unknown `kind` or `memory`, a `desc` or `data` that is NULL, a slot
+ * of 0 bytes, a range that ends beyond 64 bits, a queue above 1023, a type of your own below
+ * 32768. A `pool` that the settings do not have cannot be noticed here.
  *
  * What the application and the GPU do: */
 void ugv_record_resource_created(ugv_recorder *recorder, uint64_t t, uint64_t id,

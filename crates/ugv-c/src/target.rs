@@ -307,6 +307,7 @@ impl CSubject {
     fn check(&self, name: &str, status: Status) {
         self.handle.raise_failure();
         if status != OK {
+            self.handle.end();
             stop(format!("`{name}` of the code under test returned {status}"));
         }
     }
@@ -323,7 +324,8 @@ impl Drop for CSubject {
     fn drop(&mut self) {
         if !self.destroyed.load(Ordering::SeqCst) {
             // The run has failed. The C side was not told, and may still have threads that use
-            // the harness, so it stays for good.
+            // the harness. So it stays for good, and says so to them.
+            self.handle.end();
             std::mem::forget(self.handle.clone());
         }
     }

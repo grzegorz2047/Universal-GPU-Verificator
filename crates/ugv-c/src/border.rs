@@ -60,6 +60,14 @@ impl Handle {
         }
     }
 
+    /// The run is over for another reason. All further calls do nothing.
+    pub fn end(&self) {
+        let mut failure = self.failure.lock().unwrap_or_else(PoisonError::into_inner);
+        if matches!(*failure, Failure::None) {
+            *failure = Failure::Raised;
+        }
+    }
+
     fn has_failed(&self) -> bool {
         let failure = self.failure.lock().unwrap_or_else(PoisonError::into_inner);
         !matches!(*failure, Failure::None)

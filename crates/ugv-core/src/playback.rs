@@ -127,7 +127,8 @@ pub fn play_back(
     let contents = recording.contents();
     let whole = recording.complete && recording.inputs.dropped() == 0;
     let records = recording.records();
-    let reaches = completions::reaches(&records, recording.inputs.dropped() > 0);
+    let gaps = recording.inputs.dropped() > 0 || recording.missing > 0;
+    let reaches = completions::reaches(&records, gaps);
     let plan = contents
         .contains(&Content::Uses)
         .then(|| Plan::new(&records, &reaches, !whole));

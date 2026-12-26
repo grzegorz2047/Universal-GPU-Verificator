@@ -13,6 +13,9 @@
  *   They must not throw, and must not leave with longjmp.
  * - Pointers that a function gets are valid until it returns, but `harness` until `destroy`
  *   returns. All calls may come from any thread.
+ * - If a run fails, `destroy` is not called for it. The harness then stays valid until the
+ *   process ends, and every call returns UGV_STOPPED. The subject and what it has are leaked,
+ *   and AddressSanitizer will say so.
  *
  * MIT OR Apache-2.0, https://github.com/grzegorz2047/Universal-GPU-Verificator */
 #ifndef UGV_H

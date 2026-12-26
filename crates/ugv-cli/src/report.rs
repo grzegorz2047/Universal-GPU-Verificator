@@ -45,7 +45,18 @@ pub(crate) fn limits() -> String {
 }
 
 /// The first line of a report on an incomplete recording.
-pub(crate) fn dropped_warning(dropped: u64) -> String {
+pub(crate) fn gaps_warning(dropped: u64, missing: u64) -> String {
+    if missing > 0 {
+        let records = match missing {
+            1 => "a record before its last one is".to_owned(),
+            count => format!("{count} records before its last one are"),
+        };
+        return format!(
+            "WARNING: the recording has no end, and {records} missing: the recorder \
+             dropped something or did not come to write it, or the program left out numbers. \
+             Violations may be caused by the gaps.\n\n"
+        );
+    }
     if dropped == 0 {
         return String::new();
     }
@@ -53,6 +64,10 @@ pub(crate) fn dropped_warning(dropped: u64) -> String {
         "WARNING: the recorder dropped {dropped} records. The replay differs from what \
          happened, and violations may be caused by the gaps.\n\n"
     )
+}
+
+pub(crate) fn is_none(count: &u64) -> bool {
+    *count == 0
 }
 
 /// What a reader has to know about the recording.
