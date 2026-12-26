@@ -448,7 +448,7 @@ impl State {
             ms(pinned_since)
         );
         let about = About::Range(heap, start, end);
-        let rule = Rule::ReuseAfterFence;
+        let rule = (Rule::ReuseAfterFence, "pinned and freed");
         Violation {
             seq: loss.seq,
             at_ns: loss.at,

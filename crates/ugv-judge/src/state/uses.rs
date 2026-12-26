@@ -336,7 +336,7 @@ impl State {
                  recorded for {queue} and not submitted yet uses it"
             );
             let about = About::Range(heap, start, end);
-            let rule = Rule::ReuseAfterFence;
+            let rule = (Rule::ReuseAfterFence, "freed while recorded");
             let violation = self.violation(rule, &about, &[(queue, 0)], Some(resource), message);
             let uses = self.uses.open.get_mut(&list);
             if let Some(open) = uses.and_then(|uses| uses.get_mut(&owner)) {
