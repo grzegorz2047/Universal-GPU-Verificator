@@ -438,6 +438,31 @@ static void throw_away(allocator *al, uint32_t q, uint64_t number)
     free(l);
 }
 
+/* It gives its lock back while it submits and in the middle of a maintenance step, so its calls
+ * can overlap. A recording does not say how far each of two such calls was, and a replay makes
+ * one after the other. Built with ONE_CALL_AT_A_TIME, it keeps its lock for the whole call. Then
+ * a replay has to repeat every decision. */
+static void let_others_in(allocator *al)
+{
+#ifdef ONE_CALL_AT_A_TIME
+    (void)al;
+#else
+    mutex_unlock(&al->lock);
+#endif
+}
+
+/* The same place, afterwards. */
+static void go_on(allocator *al, const char *point)
+{
+#ifdef ONE_CALL_AT_A_TIME
+    (void)al;
+    (void)point;
+#else
+    ugv_point(al->gpu, point);
+    mutex_lock(&al->lock);
+#endif
+}
+
 static void submit(allocator *al, uint32_t q, uint64_t number)
 {
     list *l = find_list(al, q, number);
@@ -475,11 +500,10 @@ static void submit(allocator *al, uint32_t q, uint64_t number)
         }
     }
     /* Maintenance may run now. The slots are safe from it, as the list is still open. */
-    mutex_unlock(&al->lock);
+    let_others_in(al);
     status = UGV_FAILED;
     RETRY(status, ugv_submit(al->gpu, q, accesses, count));
-    ugv_point(al->gpu, "submitted, not signalled");
-    mutex_lock(&al->lock);
+    go_on(al, "submitted, not signalled");
     free(accesses);
     for (i = 0; i < count; i++) {
         if (status == UGV_OK) {
@@ -617,9 +641,8 @@ static ugv_status maintain(void *subject)
             }
         }
     }
-    mutex_unlock(&al->lock);
-    ugv_point(al->gpu, "slots freed, heaps not");
-    mutex_lock(&al->lock);
+    let_others_in(al);
+    go_on(al, "slots freed, heaps not");
     examined += al->heap_count;
     destroy_heaps(al, EMPTY_STEPS);
     mutex_unlock(&al->lock);
