@@ -2,8 +2,9 @@
 // GPU: thread_ends local|key|fails ARGUMENTS-OF-UGV...
 //
 // `local` is a `thread_local` object, `key` a key of `pthread_key_create`. The system can call
-// these destructors after everything that belongs to a thread in Rust is gone. With `fails`, a
-// maintenance step ends the run if it comes while such an object is being destroyed.
+// these destructors after everything that belongs to a thread in Rust is gone. On Windows, it has a
+// lock meanwhile that other threads need to begin and to end. With `fails`, a maintenance step ends
+// the run if it comes while such an object is being destroyed.
 #include "ugv.h"
 
 #include "system.h"

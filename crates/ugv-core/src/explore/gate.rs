@@ -3,12 +3,14 @@
 use super::order::{Choice, Chooser, Pick, Place, Spot};
 use super::plan::Plan;
 use crate::locks::{Watch, Watching};
+use crate::replay::panic_message;
 use crate::{
     Backend, BackendError, Clock, FakeBackend, Journal, Nanos, Observed, OutcomeSink, Placement,
     PlacementId, Stage, Subject, SyncHook, VirtualClock, Work,
 };
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::thread;
 use std::time::Duration;
@@ -94,6 +96,8 @@ enum At {
     Again(usize, bool),
     Waits(QueueId, u64),
     Sleeps(Nanos),
+    /// After its last call, while another one is still ending.
+    Leaves,
     Done,
 }
 
@@ -110,6 +114,14 @@ struct Thread {
     moved: bool,
     /// Locks that it tried to take in this call and did not get.
     missed: BTreeSet<usize>,
+    /// Locks that it gave back while others were about to try them again. These go first.
+    owes: BTreeSet<usize>,
+    /// The lock that it is about to take or to try.
+    next_lock: Option<usize>,
+    /// All its calls are over, and it runs destructors. Windows holds a lock of its own meanwhile,
+    /// which other threads need to begin and to end. So nobody else is chosen, unless it has to
+    /// wait.
+    ends: bool,
     last: Place,
 }
 
@@ -220,6 +232,9 @@ impl Gate {
             held_up: false,
             moved: false,
             missed: BTreeSet::new(),
+            owes: BTreeSet::new(),
+            next_lock: None,
+            ends: false,
             last: Place::Begins,
         };
         let state = State {
@@ -348,6 +363,7 @@ impl Gate {
             At::Wants(address, shared) => Self::free(s, address, shared),
             At::Waits(queue, value) => self.gpu.wait_ends(queue, value).is_none(),
             At::Sleeps(until) => self.clock.now() >= until,
+            At::Leaves => !s.threads.iter().any(|t| t.ends),
             At::Done => false,
         }
     }
@@ -358,6 +374,24 @@ impl Gate {
             At::Again(address, shared) => !Self::free(s, address, shared),
             _ => false,
         }
+    }
+
+    /// It would take a lock that it has just given back, although another one tries to get it. If it
+    /// did that each time, nobody would ever come further: that is how threads that take two locks
+    /// in another order, and let go of the first one if they do not get the second, stay out of a
+    /// deadlock.
+    fn is_too_soon(s: &State, thread: usize) -> bool {
+        let own = &s.threads[thread];
+        let Some(lock) = own.next_lock.filter(|lock| own.owes.contains(lock)) else {
+            return false;
+        };
+        let mut others = s.threads.iter();
+        others.any(|t| matches!(t.at, At::Again(address, _) if address == lock))
+    }
+
+    /// It is ending and can go on, so there is nothing to choose.
+    fn just_ends(&self, s: &State, thread: usize) -> bool {
+        s.threads[thread].ends && self.can(s, thread) && !Self::is_in_vain(s, thread)
     }
 
     fn is_due(&self, s: &State, task: usize) -> bool {
@@ -474,7 +508,7 @@ impl Gate {
         spot: Spot,
         options: Vec<Pick>,
         current: bool,
-        again: Option<usize>,
+        again: Vec<usize>,
     ) -> Pick {
         let open = s.threads.iter().filter_map(|t| t.task);
         let window = open.map(|t| self.plan.tasks[t].frame).min();
@@ -538,6 +572,12 @@ impl Gate {
                 current = None;
                 continue;
             }
+            if let Some(me) = on.iter().copied().find(|t| self.just_ends(&s, *t)) {
+                s.turn = Some(me);
+                s.pulse += 1;
+                self.turns[me].notify_all();
+                return s;
+            }
             let position = |t: &usize| match s.threads[*t].at {
                 At::Begins(task) => task,
                 _ => s.threads[*t].task.unwrap_or(0),
@@ -550,13 +590,14 @@ impl Gate {
             let left_out = s.threads.iter().enumerate().any(left_out);
             s.left_out += u64::from(left_out);
             // Whoever could only fail again goes last, and most of all if it has just failed.
-            on.sort_by_key(|t| Self::is_in_vain(&s, *t));
-            let again = came.filter(|t| current == came && Self::is_in_vain(&s, *t));
-            if let Some(me) = again {
+            let is_last = |t: &usize| Self::is_in_vain(&s, *t) || Self::is_too_soon(&s, *t);
+            on.sort_by_key(is_last);
+            let last: Vec<usize> = on.iter().copied().filter(is_last).collect();
+            if let Some(me) = current.filter(|t| last.contains(t)) {
                 on.retain(|t| *t != me);
                 on.push(me);
             }
-            let could = current.filter(|t| on.contains(t) && again.is_none());
+            let could = current.filter(|t| on.contains(t) && !last.contains(t));
             if let Some(me) = could {
                 on.retain(|t| *t != me);
                 on.insert(0, me);
@@ -574,7 +615,7 @@ impl Gate {
             let pick = if options.len() == 1 {
                 options[0]
             } else {
-                self.ask(&mut s, spot.clone(), options, could.is_some(), again)
+                self.ask(&mut s, spot.clone(), options, could.is_some(), last)
             };
             if let Some(me) = could.filter(|me| pick != Pick::Go(*me))
                 && !s.threads[me].held_up
@@ -623,7 +664,11 @@ impl Gate {
         s.scheduled = false;
         let streamed = s.streamed;
         drop(s);
-        self.snapshot(streamed);
+        // This can be on a thread of the harness, where nobody else would notice a panic.
+        let look = catch_unwind(AssertUnwindSafe(|| self.snapshot(streamed)));
+        if let Err(panic) = look {
+            self.panicked(panic_message(&*panic));
+        }
         let mut s = self.lock();
         s.scheduled = true;
         s
@@ -659,6 +704,10 @@ impl Gate {
             let message = self.describe(&s, &format!("{} {message}", self.name(me)));
             self.stop(&mut s, Err(message));
         }
+        if s.end.is_none() && self.just_ends(&s, me) {
+            s.threads[me].next_lock = None;
+            return;
+        }
         let spot = self.spot(&mut s, me, place);
         s = self.decide(s, spot, Some(me));
         while s.turn != Some(me) {
@@ -669,6 +718,7 @@ impl Gate {
             let wait = self.turns[me].wait(s);
             s = wait.unwrap_or_else(PoisonError::into_inner);
         }
+        s.threads[me].next_lock = None;
         if std::mem::take(&mut s.threads[me].held_up) {
             self.note(Some(me), s.threads[me].task, Did::GoesOn);
         }
@@ -790,6 +840,27 @@ impl Gate {
             }
             self.after_a_call(me, at);
         }
+        self.leave(me);
+    }
+
+    /// The last call of the thread `me` is over, and its destructors come next. Only one thread at a
+    /// time does that.
+    fn leave(&self, me: usize) {
+        let mut s = self.lock();
+        s.threads[me].at = At::Leaves;
+        if !self.can(&s, me) {
+            let spot = self.spot(&mut s, me, Place::Ended);
+            s = self.decide(s, spot, None);
+            while s.turn != Some(me) {
+                if s.end.is_some() {
+                    drop(s);
+                    park();
+                }
+                let wait = self.turns[me].wait(s);
+                s = wait.unwrap_or_else(PoisonError::into_inner);
+            }
+        }
+        s.threads[me].ends = true;
     }
 
     /// The thread `me` has ended, so another one goes on.
@@ -801,6 +872,7 @@ impl Gate {
         // The spot still names the last call.
         let spot = self.spot(&mut s, me, Place::Ended);
         s.threads[me].at = At::Done;
+        s.threads[me].ends = false;
         s.threads[me].task = None;
         drop(self.decide(s, spot, None));
     }
@@ -954,7 +1026,7 @@ impl Gate {
         let spot = self.spot(&mut s, me, Place::Fence(queue));
         let counts = std::iter::once(0).chain(least + 1..=pending.len());
         let options = counts.map(Pick::Fences).collect();
-        let pick = self.ask(&mut s, spot, options, false, None);
+        let pick = self.ask(&mut s, spot, options, false, Vec::new());
         drop(s);
         if let Pick::Fences(count) = pick
             && count > 0
@@ -1067,6 +1139,7 @@ impl Watch for Announced {
         };
         let name = self.known(&mut s, lock, name);
         let free = Gate::free(&s, lock, shared);
+        s.threads[self.me].next_lock = Some(lock);
         drop(s);
         if !free {
             self.note(Did::Waits(name.clone()));
@@ -1083,7 +1156,9 @@ impl Watch for Announced {
             return;
         };
         let name = self.known(&mut s, lock, name);
-        let at = if s.threads[self.me].missed.contains(&lock) {
+        let own = &mut s.threads[self.me];
+        own.next_lock = Some(lock);
+        let at = if own.missed.contains(&lock) {
             At::Again(lock, shared)
         } else {
             At::Here
@@ -1102,6 +1177,10 @@ impl Watch for Announced {
             let message = format!("the lock `{name}` was taken, although another thread has it");
             let message = self.gate.describe(&s, &message);
             self.gate.stop(&mut s, Err(message));
+        }
+        // Whoever let this one go first has done so.
+        for thread in &mut s.threads {
+            thread.owes.remove(&lock);
         }
         let missed = &mut s.threads[self.me].missed;
         if taken {
@@ -1123,6 +1202,10 @@ impl Watch for Announced {
         let own = |l: &Lock| l.address == lock && l.thread == self.me;
         if let Some(i) = s.locks.iter().rposition(own) {
             let name = s.locks.remove(i).name;
+            let waits = |t: &Thread| matches!(t.at, At::Again(address, _) if address == lock);
+            if s.threads.iter().any(waits) {
+                s.threads[self.me].owes.insert(lock);
+            }
             drop(s);
             self.note(Did::Gives(name));
         } else {

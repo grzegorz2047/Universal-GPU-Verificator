@@ -24,6 +24,10 @@ use ugv_judge::{Rule, Status, Verdict};
 /// that the first finding is the same, too.
 const BATCH: usize = 64;
 
+/// The recorded order runs at least so many times more, to notice code that does something else each
+/// time.
+const SAME: usize = 4;
+
 /// A level with more orders than this is not begun, however large the budget is. It would need
 /// too much memory.
 const MOST: usize = 4_000_000;
@@ -234,7 +238,7 @@ impl Chooser for Priorities {
             }
             return 0;
         }
-        if let Some(thread) = choice.again {
+        if let Some(thread) = choice.spot.thread.filter(|t| choice.again.contains(t)) {
             // It could only fail once more.
             self.priority[thread] = self.lowest;
             self.lowest -= 1;
@@ -561,16 +565,20 @@ pub(crate) fn search(
         search.out.found = Some(first);
         return Ok(search.out);
     }
-    if let Some(time) = budget.time {
-        // How long an order takes decides which frames get a turn. What came before this, for
-        // example the start of the program, would be a bad measure for it.
-        let began = time();
-        let some = std::thread::available_parallelism().map_or(1, usize::from);
-        let again =
-            crate::run::parallel(some, |_| orders.run(Box::new(|_: &Choice| 0), Log::Nothing));
-        for tried in again {
-            tried?;
+    // The same once more, in case the code does something else each time. How long that takes also
+    // decides which frames get a turn. What came before this, for example the start of the program,
+    // would be a bad measure for it.
+    let began = budget.time.map(|time| time());
+    let some = std::thread::available_parallelism().map_or(1, usize::from);
+    let some = some.max(SAME);
+    let again = crate::run::parallel(some, |_| orders.run(Box::new(|_: &Choice| 0), Log::Nothing));
+    for tried in again {
+        let tried = tried?;
+        if tried.digest != first.digest || tried.ran.trail != first.ran.trail {
+            return Err(not_repeatable());
         }
+    }
+    if let Some(began) = began {
         search.measured = (began, some as u64);
     }
     search.out.windows = search.choose_windows(&first);

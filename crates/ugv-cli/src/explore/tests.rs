@@ -370,14 +370,29 @@ fn after_a_fix_the_other_orders_can_be_unusual_in_several_frames() {
     assert!(report.contains("in-another-order"), "{report}");
 }
 
-/// Comes to as many places in each run, but not to the same ones.
-struct Changing;
+/// Does something else in each run, like code that goes through a `HashMap`.
+struct Changing {
+    /// Comes to as many places, but not to the same ones. Otherwise to the same places, and does
+    /// something else there.
+    other_places: bool,
+}
 
-struct ChangingCode(Harness, u64);
+struct ChangingCode {
+    harness: Harness,
+    run: u64,
+    other_places: bool,
+}
 
 impl Subject for ChangingCode {
     fn input(&self, _: &Input) {
-        self.0.points.hit(["one", "other"][self.1 as usize % 2]);
+        let other = self.run % 2;
+        if self.other_places {
+            self.harness.points.hit(["one", "other"][other as usize]);
+        } else {
+            self.harness.points.hit("entry");
+            let examined = other;
+            self.harness.outcomes.report(Outcome::StepDone { examined });
+        }
     }
 
     fn maintain(&self) {}
@@ -400,27 +415,35 @@ impl Target for Changing {
 
     fn factory(&self, _: &str, _: Option<&str>) -> Result<Box<Factory<'static>>, String> {
         let runs = AtomicU64::new(0);
+        let other_places = self.other_places;
         Ok(Box::new(move |harness| {
-            let nth = runs.fetch_add(1, Ordering::Relaxed);
-            Box::new(ChangingCode(harness, nth))
+            Box::new(ChangingCode {
+                harness,
+                run: runs.fetch_add(1, Ordering::Relaxed),
+                other_places,
+            })
         }))
     }
 }
 
 #[test]
-fn code_that_comes_to_other_places_each_time_is_noticed() {
-    let rules = RuleSettings::default();
-    let code = Code::new(&Changing, "only", None, &rules, RunConfig::default()).unwrap();
-    let orders = code.orders(&trace(&two_frames())).unwrap();
-    let budget = Budget {
-        runs: 1000,
-        time: None,
-    };
-    let error = search(&orders, &budget, &Scope::default()).err().unwrap();
-    assert!(
-        error.contains("something that is different each time"),
-        "{error}"
-    );
+fn code_that_does_something_else_each_time_is_noticed() {
+    for other_places in [true, false] {
+        let rules = RuleSettings::default();
+        let target = Changing { other_places };
+        let code = Code::new(&target, "only", None, &rules, RunConfig::default()).unwrap();
+        let orders = code.orders(&trace(&two_frames())).unwrap();
+        let budget = Budget {
+            runs: 1000,
+            time: None,
+        };
+        let error = search(&orders, &budget, &Scope::default()).err();
+        let error = error.unwrap_or_else(|| panic!("not noticed: {other_places}"));
+        assert!(
+            error.contains("something that is different each time"),
+            "{error}"
+        );
+    }
 }
 
 /// Prepares what a list uses, submits it, and forgets nothing, but a maintenance step that comes

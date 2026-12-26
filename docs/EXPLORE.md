@@ -44,7 +44,9 @@ fn announces_all_locks(&self) -> bool {
 `locks::share` is for the reading side of an `RwLock`. `locks::try_hold` and `locks::try_share`
 are for an attempt that does not wait: it can fail, and code that skips its work then is worth a
 look. Code that tries again until it gets the lock works, too: the others go on first, and trying
-again at once counts as a switch. In C and C++, with [`ugv.h`](../crates/ugv-c/include/ugv.h):
+again at once counts as a switch. So does taking a lock again that somebody else is about to try once
+more. Two threads that take two locks the other way round, and each time give the first one back if
+they do not get the second, get past each other in this way. In C and C++, with [`ugv.h`](../crates/ugv-c/include/ugv.h):
 
 ```cpp
 class Mutex { // instead of std::mutex, also with std::lock_guard
@@ -101,7 +103,13 @@ interrupted there. After that, and after a panic, your code is not taken down an
 destructor could wait for one of them.
 
 A thread keeps its turn until it has ended. So destructors of its own variables (`thread_local!`)
-belong to the order, too.
+belong to the order, too. But nobody else is chosen while they run, unless they have to wait, because
+Windows has a lock of its own meanwhile that other threads need to begin and to end. If a run ends while
+a thread waits there, for example in a deadlock, the command may not come to its end on Windows.
+
+Your code has to do the same each time when the decisions are the same. The recorded order runs a few
+times more at the beginning, and if the calls or reports differ, the command says so and stops. A
+usual reason is the order of a `HashMap` in Rust.
 
 ## Which orders are tried
 
@@ -301,6 +309,7 @@ JSON report has it in `result.repeat`: `fits`, `misfit`, and `shown`, which is `
 
 * Memory that two threads touch without a lock between two places for a switch. ThreadSanitizer is
   for that.
+* What another thread could do in the middle of a destructor that runs while a thread ends.
 * Effects of weak memory orders.
 * What happens in threads that the code starts itself, see above.
 * Work of the real driver, and everything else in the list `LIMITS` of each report.

@@ -249,9 +249,8 @@ fn explore_finds_the_same_in_c_as_in_rust() {
     }
 }
 
-/// Runs code that takes a lock and calls the GPU while a thread ends, in many orders. Some of them
-/// hold up one thread there and let another one end.
-fn explore_while_threads_end(how: &str, expected: i32, says: &str) {
+/// Runs code that takes a lock and calls the GPU while a thread ends, in many orders.
+fn explore_while_threads_end(how: &str) {
     let source = root().join("crates/ugv-c/tests/c/thread_ends.cpp");
     let mut program = Program::new(&format!("ends-{how}"), Language::Cpp11, &[&source]);
     program.with_ugv = true;
@@ -261,24 +260,24 @@ fn explore_while_threads_end(how: &str, expected: i32, says: &str) {
         let mut command = Command::new(program);
         command.args([how, "explore", "--runs", "1500", "--json"]);
         let output = command.arg(&json).output().unwrap();
-        assert_eq!(output.status.code(), Some(expected), "{}", text(&output));
+        assert_eq!(output.status.code(), Some(0), "{}", text(&output));
         let result = result(&json);
-        assert!(result.contains(says), "{result}");
+        assert!(result.contains("\"orders\": 1500"), "{result}");
     }
 }
 
-/// On Windows, the system has a lock of its own while it calls these destructors.
+/// On Windows, the system has a lock of its own meanwhile, and a switch would never come back.
 #[test]
 fn a_thread_local_object_in_cpp_can_call_the_gpu_when_its_thread_ends() {
-    explore_while_threads_end("local", 0, "\"orders\": 1500");
-    // A run can also end while a thread is there. It stays there until the process ends.
-    explore_while_threads_end("fails", 1, "somebody is about to leave");
+    explore_while_threads_end("local");
+    // Nobody else is chosen while a thread is there.
+    explore_while_threads_end("fails");
 }
 
 #[cfg(unix)]
 #[test]
 fn a_key_of_a_thread_can_call_the_gpu_when_its_thread_ends() {
-    explore_while_threads_end("key", 0, "\"orders\": 1500");
+    explore_while_threads_end("key");
 }
 
 #[test]

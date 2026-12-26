@@ -26,6 +26,8 @@ struct Toy {
     act: Arc<Act>,
     announces: bool,
     begins_with_a_lock: bool,
+    /// Panics if it is asked for its memory.
+    no_figures: bool,
 }
 
 impl Subject for Toy {
@@ -46,6 +48,7 @@ impl Subject for Toy {
     }
 
     fn memory(&self) -> MemoryReport {
+        assert!(!self.no_figures, "no figures");
         MemoryReport::default()
     }
 
@@ -58,6 +61,7 @@ struct Program {
     act: Arc<dyn Fn() -> Arc<Act> + Send + Sync>,
     announces: bool,
     begins_with_a_lock: bool,
+    no_figures: bool,
     config: RunConfig,
 }
 
@@ -93,6 +97,7 @@ fn program_with(
         act: Arc::new(act),
         announces: true,
         begins_with_a_lock: false,
+        no_figures: false,
         config: RunConfig {
             settle_ns: 0,
             ..RunConfig::default()
@@ -103,13 +108,14 @@ fn program_with(
 impl Program {
     fn with<T>(&self, run: impl FnOnce(&Runner<'_>) -> T) -> Result<T, String> {
         let (act, announces) = (self.act.clone(), self.announces);
-        let begins_with_a_lock = self.begins_with_a_lock;
+        let (begins_with_a_lock, no_figures) = (self.begins_with_a_lock, self.no_figures);
         let factory = move |harness: Harness| -> Box<dyn Subject> {
             Box::new(Toy {
                 harness,
                 act: act(),
                 announces,
                 begins_with_a_lock,
+                no_figures,
             })
         };
         let plan = Arc::new(Plan::new(&self.inputs));
@@ -119,6 +125,11 @@ impl Program {
     /// All orders, whatever they cost. Finds them in another way than `ugv explore`: always
     /// the last decision that can still be another one.
     fn all(&self) -> Vec<Ran> {
+        self.up_to(u32::MAX)
+    }
+
+    /// All with so many switches at most.
+    fn up_to(&self, switches: u32) -> Vec<Ran> {
         let all = self.with(|runner| {
             let mut all = Vec::new();
             let mut path: Vec<usize> = Vec::new();
@@ -132,10 +143,18 @@ impl Program {
                 let ran = runner.run(Box::new(chooser), Vec::new(), true).unwrap();
                 let trail = ran.trail.clone();
                 all.push(ran);
-                let open = trail.iter().rposition(|c| c.taken + 1 < c.options.len());
-                let Some(open) = open else { return all };
+                let next = (0..trail.len()).rev().find_map(|at| {
+                    let choice = &trail[at];
+                    let before = cost(&trail[..at]).switches;
+                    let mut others = choice.taken + 1..choice.options.len();
+                    let other = others.find(|o| before + choice.cost(*o).switches <= switches);
+                    Some((at, other?))
+                });
+                let Some((open, option)) = next else {
+                    return all;
+                };
                 path = trail[..open].iter().map(|c| c.taken).collect();
-                path.push(trail[open].taken + 1);
+                path.push(option);
                 assert!(all.len() < 200_000, "too many orders for a test");
             }
         });
@@ -1027,20 +1046,65 @@ fn what_a_thread_does_while_it_ends_has_its_turn_too() {
         program(&[(1, created(1)), (1, STEP)], act).all()
     });
     assert_eq!(together.load(Ordering::SeqCst), 0);
-    // The lock and the signal while a thread ends are places, too. So each thread has these
-    // pieces: until it wants the lock, the call, until the signal, and the rest. The last two are
-    // under the lock. If the other thread has begun, it waits for that lock, so they are one piece
-    // and there are three. If it has not, it can begin between the two, with one switch, and then
-    // has to wait. That is one more order for each of the threads.
+    // Nobody else is chosen while a thread ends, although it takes the lock and signals. So each
+    // thread has two pieces: until it wants the lock, and the rest.
     assert!(all.iter().all(|ran| ran.end == End::Finished));
-    let mut expected = by_hand(3, 3);
-    expected[1] += 2;
-    assert_eq!(by_switches(&all), expected);
+    assert_eq!(by_switches(&all), by_hand(2, 2));
     let signals = |ran: &Ran| {
         let mut steps = ran.steps.iter();
         steps.any(|s| s.thread.is_some() && matches!(&s.what, Did::Event(Observed::Op(_))))
     };
     assert!(all.iter().all(signals));
+}
+
+thread_local! {
+    static LEAVING: std::cell::RefCell<Option<Leaving>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Needs a lock while its thread ends.
+struct Leaving {
+    lock: Arc<Mutex<()>>,
+    ending: Arc<AtomicUsize>,
+    /// How many others were there already, and whether somebody had the lock.
+    seen: Arc<Mutex<Vec<(usize, bool)>>>,
+}
+
+impl Drop for Leaving {
+    fn drop(&mut self) {
+        let others = self.ending.fetch_add(1, Ordering::SeqCst);
+        let has_to_wait = self.lock.try_lock().is_err();
+        self.seen.lock().unwrap().push((others, has_to_wait));
+        drop(locks::hold("l", &*self.lock, || self.lock.lock().unwrap()));
+        self.ending.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// On Windows, a thread cannot end while another one is in the middle of that. So whoever has the
+/// lock gives it back, but does not leave before the one that waits for it.
+#[test]
+fn a_thread_that_ends_can_wait_for_a_lock_but_not_for_the_end_of_another_one() {
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let all_seen = seen.clone();
+    let all = in_time(move || {
+        let (lock, ending) = (Arc::new(Mutex::new(())), Arc::new(AtomicUsize::new(0)));
+        let act = move |harness: &Harness, input: &Input| {
+            let leaving = Leaving {
+                lock: lock.clone(),
+                ending: ending.clone(),
+                seen: seen.clone(),
+            };
+            LEAVING.with(|own| *own.borrow_mut() = Some(leaving));
+            if *input != STEP {
+                let _held = locks::hold("l", &*lock, || lock.lock().unwrap());
+                harness.points.hit("has it");
+            }
+        };
+        program(&[(1, created(1)), (1, STEP), (1, view(2, 0, 1))], act).up_to(3)
+    });
+    assert!(all.iter().all(|ran| ran.end == End::Finished));
+    let seen = all_seen.lock().unwrap();
+    assert!(seen.iter().any(|(_, has_to_wait)| *has_to_wait));
+    assert!(seen.iter().all(|(others, _)| *others == 0));
 }
 
 /// The one that holds the lock has several places under it. So the attempts fail until it goes on.
@@ -1092,15 +1156,12 @@ fn code_that_tries_a_lock_until_it_gets_it_lets_others_go_on() {
                 if std::mem::take(&mut first) {
                     return 1;
                 }
-                if let Some(thread) = choice.again
+                if let [thread] = choice.again[..]
                     && tries < 2
                 {
                     tries += 1;
-                    return choice
-                        .options
-                        .iter()
-                        .position(|o| *o == Pick::Go(thread))
-                        .unwrap();
+                    let mut options = choice.options.iter();
+                    return options.position(|o| *o == Pick::Go(thread)).unwrap();
                 }
                 one_point(choice)
             };
@@ -1121,6 +1182,77 @@ fn code_that_tries_a_lock_until_it_gets_it_lets_others_go_on() {
     assert_eq!((costs, all.each_ref().map(missed)), ([0, 1, 3], [0, 1, 3]));
 }
 
+/// Neither of the two that fail costs less than the other. Otherwise they could take turns for ever.
+#[test]
+fn two_threads_that_try_the_same_lock_again_and_again_have_an_end() {
+    let all = in_time(|| {
+        let lock = Arc::new(Mutex::new(()));
+        let act = move |harness: &Harness, input: &Input| {
+            if *input == STEP {
+                let _held = locks::hold("l", &*lock, || lock.lock().unwrap());
+                harness.points.hit("has it");
+            } else {
+                while locks::try_hold("l", &*lock, || lock.try_lock().ok()).is_none() {}
+            }
+        };
+        let records = [(1, STEP), (1, created(1)), (1, view(2, 0, 1))];
+        program(&records, act).up_to(1)
+    });
+    assert!(all.iter().all(|ran| ran.end == End::Finished));
+    let missed = |ran: &Ran| {
+        let failed = |s: &&ugv_core::explore::Step| matches!(s.what, Did::Tried(_, false));
+        ran.steps.iter().filter(failed).count()
+    };
+    // The switch while the step has the lock. Then each of the two fails once before it goes on.
+    assert_eq!(all.iter().map(missed).max(), Some(2));
+}
+
+/// The usual way to take two locks in any order without a deadlock: to let go of the first one if the
+/// second one is taken.
+#[test]
+fn whoever_gives_a_lock_back_lets_the_one_go_first_that_tries_to_get_it() {
+    let all = in_time(|| {
+        let all = Arc::new([(); 2].map(Mutex::new));
+        let act = move |harness: &Harness, input: &Input| {
+            let (first, second) = if *input == STEP { (1, 0) } else { (0, 1) };
+            let name = |i: usize| ["a", "b"][i];
+            loop {
+                let _one = locks::hold(name(first), &all[first], || all[first].lock().unwrap());
+                let try_lock = || all[second].try_lock().ok();
+                if locks::try_hold(name(second), &all[second], try_lock).is_some() {
+                    harness.points.hit("has both");
+                    return;
+                }
+            }
+        };
+        program(&[(1, created(1)), (1, STEP)], act).up_to(2)
+    });
+    assert!(all.iter().all(|ran| ran.end == End::Finished));
+    let failed = |ran: &Ran| {
+        let mut steps = ran.steps.iter();
+        steps.any(|s| matches!(s.what, Did::Tried(_, false)))
+    };
+    assert!(all.iter().any(failed));
+}
+
+/// The books are looked at after the last call of a frame, and that can be on a thread that the
+/// harness has only for the end of another one.
+#[test]
+fn a_panic_after_the_last_call_of_a_thread_is_a_finding() {
+    let ends = in_time(|| {
+        let mut program = program(&[(1, created(1)), (20, STEP)], |_, _| {});
+        program.no_figures = true;
+        program
+            .up_to(0)
+            .into_iter()
+            .map(|ran| ran.end)
+            .collect::<Vec<_>>()
+    });
+    let panicked =
+        |end: &End| matches!(end, End::Panicked { message, .. } if message.contains("no figures"));
+    assert!(!ends.is_empty() && ends.iter().all(panicked), "{ends:?}");
+}
+
 /// What a step submits itself takes a while, also if everything that the recording knows is over.
 #[test]
 fn work_of_the_step_itself_can_still_be_running() {
@@ -1130,6 +1262,7 @@ fn work_of_the_step_itself_can_still_be_running() {
         (11, done(0, 1, 10)),
         (30, created(1)),
         (30, STEP),
+        (36, STEP),
         (50, created(2)),
         (50, STEP),
     ];
@@ -1147,7 +1280,7 @@ fn work_of_the_step_itself_can_still_be_running() {
     let program = program(&records, move |harness, input| match input {
         Input::Submitted { .. } => submit(harness, 1),
         Input::Maintenance => {
-            let nth = steps.fetch_add(1, Ordering::Relaxed) % 3;
+            let nth = steps.fetch_add(1, Ordering::Relaxed) % 4;
             if nth == 1 {
                 submit(harness, 2);
             }
@@ -1163,11 +1296,12 @@ fn work_of_the_step_itself_can_still_be_running() {
             .unwrap()
     };
     let ran = program.with(run).unwrap();
-    // At 30 ms, it has just been submitted. At 50 ms, it is over.
-    assert_eq!(*seen.lock().unwrap(), [0, 1, 2]);
+    // At 30 ms, it has just been submitted, and it takes 10 ms, as the recorded one did. So it still
+    // runs at 36 ms, and at 50 ms it is over.
+    assert_eq!(*seen.lock().unwrap(), [0, 1, 1, 2]);
     // That it is over at once can still be chosen.
     let fence = |c: &&Choice| c.spot.place == Place::Fence(QueueId(0));
-    assert_eq!(ran.trail.iter().filter(fence).count(), 2);
+    assert_eq!(ran.trail.iter().filter(fence).count(), 3);
 }
 
 #[test]
