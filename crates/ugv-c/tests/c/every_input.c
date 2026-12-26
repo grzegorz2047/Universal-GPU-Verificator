@@ -70,7 +70,9 @@ static ugv_status input(void *with, const ugv_input *in)
     if (live) {
         const int own = logged < count;
         CHECK(ugv_log_input(s->gpu, own ? &kept[logged] : in) == UGV_OK);
-        logged += own ? 1 : 0;
+        if (own) {
+            logged++;
+        }
     } else {
         CHECK(count < sizeof kept / sizeof *kept);
         kept[count++] = *in;

@@ -452,7 +452,7 @@ static ugv_status maintain(void *with)
         failed = s->failed;
         mutex_unlock(&s->lock);
         status = ugv_now(s->gpu, &now);
-        CHECK(status == (failed ? UGV_STOPPED : UGV_OK));
+        check_status("ugv_now", status, failed ? UGV_STOPPED : UGV_OK);
         if (failed && is("a lock at ugv_point, input returns first")) {
             return_later();
         }
