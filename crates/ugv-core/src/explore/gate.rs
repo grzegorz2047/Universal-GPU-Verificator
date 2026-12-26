@@ -14,10 +14,6 @@ use std::thread;
 use std::time::Duration;
 use ugv_trace::{HeapId, Input, Outcome, PoolId, QueueId, Snapshot};
 
-/// How long a thread may take from one place to the next. This only turns something that is
-/// wrong into a message. It never decides anything.
-const LIMIT: Duration = Duration::from_secs(20);
-
 /// So many places in one call mean that it goes round in circles.
 const ENDLESS: u32 = 100_000;
 
@@ -168,6 +164,8 @@ pub(super) struct Gate {
     /// Fences can be later than recorded.
     late: bool,
     pub log: Option<Arc<Mutex<Vec<Step>>>>,
+    /// See [`RunConfig`](super::RunConfig).
+    patience: Duration,
 }
 
 thread_local! {
@@ -201,6 +199,7 @@ impl Gate {
         hints: Arc<Vec<FirstLock>>,
         late: bool,
         log: Option<Arc<Mutex<Vec<Step>>>>,
+        patience: Duration,
     ) -> Self {
         let thread = |(_, tasks): &(String, Vec<usize>)| Thread {
             at: tasks.first().map_or(At::Done, |t| At::Begins(*t)),
@@ -243,6 +242,7 @@ impl Gate {
             hints,
             late,
             log,
+            patience,
         }
     }
 
@@ -681,12 +681,12 @@ impl Gate {
                 }
                 return end;
             }
-            let waited = self.over.wait_timeout(s, LIMIT);
+            let waited = self.over.wait_timeout(s, self.patience);
             let (state, timeout) = waited.unwrap_or_else(PoisonError::into_inner);
             s = state;
             if timeout.timed_out() && s.end.is_none() && s.pulse == pulse {
                 let who = s.turn.map_or("nobody", |t| self.name(t)).to_owned();
-                let seconds = LIMIT.as_secs();
+                let seconds = self.patience.as_secs();
                 let why = if self.announces() {
                     "it probably waits for a lock that was not announced"
                 } else {

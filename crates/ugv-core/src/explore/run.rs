@@ -10,6 +10,7 @@ use std::collections::BTreeMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
+use std::time::Duration;
 
 const MS: Nanos = 1_000_000;
 
@@ -26,6 +27,9 @@ pub struct RunConfig {
     pub step_ns: Nanos,
     /// A thread can also be stopped at named points.
     pub points: bool,
+    /// How long a thread may take from one place to the next. This only turns something that is
+    /// wrong into a message. It never decides anything.
+    pub patience: Duration,
 }
 
 impl Default for RunConfig {
@@ -36,6 +40,7 @@ impl Default for RunConfig {
             settle_ns: 3000 * MS,
             step_ns: 10 * MS,
             points: true,
+            patience: Duration::from_secs(20),
         }
     }
 }
@@ -176,6 +181,7 @@ impl<'a> Runner<'a> {
             self.hints.clone(),
             late,
             steps.clone(),
+            self.config.patience,
         ));
         let front = Arc::new(Front(gate.clone()));
         let built = catch_unwind(AssertUnwindSafe(|| {
