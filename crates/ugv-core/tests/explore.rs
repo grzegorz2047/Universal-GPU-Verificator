@@ -1,0 +1,835 @@
+//! The scheduler of `explore` with very small programs: which calls may overlap, what is a
+//! choice, and what is said if something is wrong.
+
+#![cfg(feature = "sync-points")]
+
+use std::collections::BTreeSet;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
+use ugv_core::explore::{
+    Choice, Cost, Did, End, Pick, Place, Plan, Ran, RunConfig, Runner, cost, frames,
+};
+use ugv_core::{Harness, MemoryReport, Nanos, Observed, PlacementId, Subject, Work, locks};
+use ugv_trace::{
+    Input, InputTrace, Kind, ListId, Memory, Outcome, PoolId, QueueId, Recorded, ResourceDesc,
+    ResourceId, Settings, SubmissionId, UseKind,
+};
+
+const MS: Nanos = 1_000_000;
+
+/// What a program does for an input. A maintenance step is one, too.
+type Act = dyn Fn(&Harness, &Input) + Send + Sync;
+
+struct Toy {
+    harness: Harness,
+    act: Arc<Act>,
+    announces: bool,
+}
+
+impl Subject for Toy {
+    fn input(&self, input: &Input) {
+        (self.act)(&self.harness, input);
+    }
+
+    fn maintain(&self) {
+        (self.act)(&self.harness, &Input::Maintenance);
+    }
+
+    fn announces_all_locks(&self) -> bool {
+        self.announces
+    }
+
+    fn memory(&self) -> MemoryReport {
+        MemoryReport::default()
+    }
+
+    fn finish(&self) {}
+}
+
+struct Program {
+    inputs: InputTrace,
+    /// Makes the program anew for each run.
+    act: Arc<dyn Fn() -> Arc<Act> + Send + Sync>,
+    announces: bool,
+    config: RunConfig,
+}
+
+fn trace(records: &[(Nanos, Input)]) -> InputTrace {
+    let records = (0..).zip(records).map(|(seq, (at, what))| Recorded {
+        seq,
+        at_ns: at * MS,
+        what: *what,
+    });
+    let settings = Settings {
+        queues: ["main", "copy"].map(str::to_owned).into(),
+        ..Settings::default()
+    };
+    InputTrace::new(settings, records.collect(), 0)
+}
+
+/// A program that announces its locks. The records are used as they are.
+fn program(
+    records: &[(Nanos, Input)],
+    act: impl Fn(&Harness, &Input) + Send + Sync + 'static,
+) -> Program {
+    let act: Arc<Act> = Arc::new(act);
+    program_with(records, move || act.clone())
+}
+
+/// The same for one that has something to remember, which is new in each run.
+fn program_with(
+    records: &[(Nanos, Input)],
+    act: impl Fn() -> Arc<Act> + Send + Sync + 'static,
+) -> Program {
+    Program {
+        inputs: trace(records),
+        act: Arc::new(act),
+        announces: true,
+        config: RunConfig {
+            settle_ns: 0,
+            ..RunConfig::default()
+        },
+    }
+}
+
+impl Program {
+    fn with<T>(&self, run: impl FnOnce(&Runner<'_>) -> T) -> Result<T, String> {
+        let (act, announces) = (self.act.clone(), self.announces);
+        let factory = move |harness: Harness| -> Box<dyn Subject> {
+            Box::new(Toy {
+                harness,
+                act: act(),
+                announces,
+            })
+        };
+        let plan = Arc::new(Plan::new(&self.inputs));
+        Runner::new(plan, self.config.clone(), &factory).map(|runner| run(&runner))
+    }
+
+    /// All orders, whatever they cost. Finds them in another way than `ugv explore`: always
+    /// the last decision that can still be another one.
+    fn all(&self) -> Vec<Ran> {
+        let all = self.with(|runner| {
+            let mut all = Vec::new();
+            let mut path: Vec<usize> = Vec::new();
+            loop {
+                let follow = path.clone();
+                let mut at = 0;
+                let chooser = move |_: &Choice| {
+                    at += 1;
+                    follow.get(at - 1).copied().unwrap_or(0)
+                };
+                let ran = runner.run(Box::new(chooser), Vec::new(), true).unwrap();
+                let trail = ran.trail.clone();
+                all.push(ran);
+                let open = trail.iter().rposition(|c| c.taken + 1 < c.options.len());
+                let Some(open) = open else { return all };
+                path = trail[..open].iter().map(|c| c.taken).collect();
+                path.push(trail[open].taken + 1);
+                assert!(all.len() < 200_000, "too many orders for a test");
+            }
+        });
+        all.unwrap()
+    }
+
+    /// Which inputs overlap in at least one order, by their numbers.
+    fn overlaps(&self) -> BTreeSet<(usize, usize)> {
+        let all = self.all();
+        let pairs = all.iter().flat_map(|ran| &ran.overlaps);
+        pairs.map(|(a, b)| (*a.min(b), *a.max(b))).collect()
+    }
+}
+
+/// How many orders there are for each number of switches, without moved fences.
+fn by_switches(all: &[Ran]) -> Vec<usize> {
+    let mut counts = Vec::new();
+    for ran in all {
+        let Cost {
+            switches, fences, ..
+        } = cost(&ran.trail);
+        assert_eq!(fences, 0);
+        let switches = switches as usize;
+        if counts.len() <= switches {
+            counts.resize(switches + 1, 0);
+        }
+        counts[switches] += 1;
+    }
+    counts
+}
+
+fn created(id: u64) -> Input {
+    let id = ResourceId(id);
+    let desc = ResourceDesc {
+        bytes: 65_536,
+        alignment: 65_536,
+        kind: Kind::Texture,
+        memory: Memory::Placed,
+        pool: PoolId(0),
+        width: 128,
+        height: 128,
+        depth: 1,
+        mips: 1,
+        format: 0,
+    };
+    Input::ResourceCreated { id, desc }
+}
+
+fn used(id: u64, kind: UseKind, queue: u32, list: u64) -> Input {
+    Input::FirstUse {
+        id: ResourceId(id),
+        queue: QueueId(queue),
+        kind,
+        list: ListId::new(list),
+    }
+}
+
+fn view(id: u64, queue: u32, list: u64) -> Input {
+    used(id, UseKind::View, queue, list)
+}
+
+fn submitted(queue: u32, n: u64, list: u64) -> Input {
+    Input::Submitted {
+        queue: QueueId(queue),
+        submission: SubmissionId(n),
+        list: ListId::new(list),
+    }
+}
+
+fn done(queue: u32, n: u64, delay: Nanos) -> Input {
+    Input::FenceCompleted {
+        queue: QueueId(queue),
+        submission: SubmissionId(n),
+        delay_ns: delay * MS,
+    }
+}
+
+const STEP: Input = Input::Maintenance;
+
+/// One place in each call, so that every call can be held up in the middle.
+fn point(harness: &Harness, _: &Input) {
+    harness.points.hit("middle");
+}
+
+// ---- What may overlap ----
+
+/// All pairs of these inputs that overlap, if everything is due at once.
+fn pairs(inputs: &[Input]) -> BTreeSet<(usize, usize)> {
+    let records: Vec<_> = inputs.iter().map(|i| (1, *i)).collect();
+    program(&records, point).overlaps()
+}
+
+#[test]
+fn two_inputs_that_name_the_same_resource_do_not_overlap() {
+    let (id, by) = (ResourceId(1), ResourceId(2));
+    // Both change it, on different threads.
+    let write = used(1, UseKind::Upload, 0, 1);
+    assert_eq!(pairs(&[created(1), write]), [].into());
+    assert_eq!(pairs(&[write, view(1, 1, 2)]), [].into());
+    // As the one that takes over, too.
+    let covered = Input::Covered { id, by };
+    assert_eq!(pairs(&[view(2, 0, 1), covered]), [].into());
+    assert_eq!(
+        pairs(&[Input::Uncovered { id, by }, view(2, 0, 1)]),
+        [].into()
+    );
+    // A barrier is a change.
+    let barrier = used(1, UseKind::Barrier, 0, 1);
+    assert_eq!(pairs(&[barrier, view(1, 1, 2)]), [].into());
+    // Two that read it, and two that have nothing in common, may.
+    assert_eq!(pairs(&[view(1, 0, 1), view(1, 1, 2)]), [(0, 1)].into());
+    assert_eq!(pairs(&[created(2), view(1, 0, 1)]), [(0, 1)].into());
+}
+
+#[test]
+fn a_submission_names_everything_that_its_list_uses() {
+    let write = |list| used(1, UseKind::Upload, 0, list);
+    // The second submission needs what the first one writes, on another queue.
+    let inputs = [
+        write(1),
+        view(1, 1, 2),
+        submitted(0, 1, 1),
+        submitted(1, 1, 2),
+    ];
+    assert_eq!(pairs(&inputs), [].into());
+    // Both only read.
+    let inputs = [
+        view(1, 0, 1),
+        view(1, 1, 2),
+        submitted(0, 1, 1),
+        submitted(1, 1, 2),
+    ];
+    assert!(pairs(&inputs).contains(&(2, 3)));
+    // A list that is thrown away names them, too, and the application waits with the end of a
+    // resource for it.
+    let thrown = Input::Discarded {
+        queue: QueueId(0),
+        list: ListId::new(1),
+    };
+    let released = Input::Released { id: ResourceId(1) };
+    assert_eq!(pairs(&[view(1, 0, 1), thrown, released]), [].into());
+    // A list that is submitted once more uses everything again.
+    let inputs = [
+        view(1, 0, 1),
+        submitted(0, 1, 1),
+        submitted(0, 2, 1),
+        released,
+    ];
+    assert_eq!(pairs(&inputs), [].into());
+}
+
+#[test]
+fn everything_in_one_command_list_stays_in_order() {
+    assert_eq!(
+        pairs(&[view(1, 0, 1), view(2, 0, 1), submitted(0, 1, 1)]),
+        [].into()
+    );
+    // Without a list, it belongs to the next submission of the queue.
+    let none = |id| Input::FirstUse {
+        id: ResourceId(id),
+        queue: QueueId(0),
+        kind: UseKind::View,
+        list: None,
+    };
+    let submission = Input::Submitted {
+        queue: QueueId(0),
+        submission: SubmissionId(1),
+        list: None,
+    };
+    assert_eq!(pairs(&[none(1), none(2), submission]), [].into());
+}
+
+#[test]
+fn submissions_to_one_queue_stay_in_order_but_their_lists_overlap() {
+    let same = [
+        view(1, 0, 1),
+        view(2, 0, 2),
+        submitted(0, 1, 1),
+        submitted(0, 2, 2),
+    ];
+    let found = pairs(&same);
+    assert!(!found.contains(&(2, 3)), "{found:?}");
+    // Two lists of one queue that are open at once are recorded on two threads.
+    assert!(found.contains(&(0, 1)), "{found:?}");
+    let other = [
+        view(1, 0, 1),
+        view(2, 1, 2),
+        submitted(0, 1, 1),
+        submitted(1, 1, 2),
+    ];
+    assert!(pairs(&other).contains(&(2, 3)));
+}
+
+#[test]
+fn two_steps_do_not_overlap_but_a_step_does_with_everything() {
+    let (id, by) = (ResourceId(1), ResourceId(2));
+    let inputs = [
+        created(1),
+        Input::RangeAssigned {
+            id,
+            start: ugv_trace::Offset::from_base(0, 0).unwrap(),
+            bytes: 1,
+        },
+        created(2),
+        Input::Covered { id, by },
+        Input::Uncovered { id, by },
+        Input::Pinned { id },
+        Input::Unpinned { id },
+        view(1, 0, 1),
+        submitted(0, 1, 1),
+        Input::WholeUpload {
+            id,
+            queue: QueueId(0),
+            list: ListId::new(2),
+        },
+        Input::Discarded {
+            queue: QueueId(0),
+            list: ListId::new(2),
+        },
+        Input::Released { id },
+    ];
+    for input in inputs {
+        assert_eq!(pairs(&[input, STEP]), [(0, 1)].into(), "{input:?}");
+    }
+    assert_eq!(pairs(&[STEP, STEP]), [].into());
+}
+
+#[test]
+fn an_input_after_a_fence_waits_for_it() {
+    // The step holds the submission up as long as it can. The application still sees the fence.
+    let records = [
+        (1, view(1, 0, 1)),
+        (1, submitted(0, 1, 1)),
+        (1, done(0, 1, 0)),
+        (1, created(2)),
+    ];
+    let program = program(&records, |harness, input| match input {
+        Input::Submitted { queue, .. } => {
+            harness.points.hit("before");
+            let work = Work {
+                accesses: &[],
+                token: 0,
+            };
+            harness.backend.submit(*queue, &work).unwrap();
+            harness.backend.signal(*queue, 1).unwrap();
+            harness.points.hit("after");
+        }
+        Input::ResourceCreated { .. } => {
+            assert_eq!(harness.backend.completed(QueueId(0)), Ok(1));
+        }
+        _ => {}
+    });
+    let all = program.all();
+    assert!(!all.is_empty());
+    assert!(all.iter().all(|ran| ran.end == End::Finished));
+    assert_eq!(program.overlaps(), [].into());
+}
+
+#[test]
+fn a_recording_can_name_its_threads() {
+    let records = [(1, created(1)), (1, created(2)), (1, view(3, 0, 1))];
+    let mut program = program(&records, point);
+    // Without them, the first two are on one thread.
+    assert_eq!(program.overlaps(), [(0, 2), (1, 2)].into());
+    let threads = [(0, 7), (1, 9), (2, 9)];
+    program.inputs = program.inputs.clone().with_threads(threads.into());
+    assert_eq!(program.overlaps(), [(0, 1), (0, 2)].into());
+    // A part of the workload keeps them.
+    let plan = Plan::new(&program.inputs);
+    assert_eq!(plan.with_threads().threads(), program.inputs.threads());
+}
+
+// ---- What is a choice ----
+
+/// Orders of two threads with `a` and `b` steps between which they can be held up, by the number
+/// of switches. One of the changes from one to the other is no switch, but the end of a thread.
+/// So with k switches there are k + 2 pieces that take turns. The first thread has one half of
+/// them, rounded up, and n steps make m pieces in C(n - 1, m - 1) ways.
+fn by_hand(a: usize, b: usize) -> Vec<usize> {
+    fn choose(n: usize, k: usize) -> usize {
+        (0..k).fold(1, |all, i| if k > n { 0 } else { all * (n - i) / (i + 1) })
+    }
+    let mut counts = Vec::new();
+    for pieces in 2..=2 * a.max(b) + 1 {
+        let (more, less) = (pieces.div_ceil(2), pieces / 2);
+        let begins = |a: usize, b: usize| choose(a - 1, more - 1) * choose(b - 1, less - 1);
+        counts.push(begins(a, b) + begins(b, a));
+    }
+    while counts.last() == Some(&0) {
+        counts.pop();
+    }
+    counts
+}
+
+#[test]
+fn the_number_of_orders_is_the_one_worked_out_by_hand() {
+    assert_eq!(by_hand(3, 3), [2, 4, 8, 4, 2]);
+    for (a, b) in [(1, 1), (1, 4), (3, 3), (4, 3)] {
+        let act = move |harness: &Harness, input: &Input| {
+            let steps = if *input == STEP { b } else { a };
+            (1..steps).for_each(|_| harness.points.hit("place"));
+        };
+        let all = program(&[(1, created(1)), (1, STEP)], act).all();
+        assert_eq!(by_switches(&all), by_hand(a, b), "{a} and {b}");
+        // The recorded order is the first one.
+        assert_eq!(cost(&all[0].trail), Cost::default());
+        // No order comes twice: each is another sequence of what the threads do.
+        let sequence =
+            |ran: &Ran| -> Vec<Option<usize>> { ran.trail.iter().map(|c| Some(c.taken)).collect() };
+        let different: BTreeSet<_> = all.iter().map(sequence).collect();
+        assert_eq!(different.len(), all.len());
+    }
+}
+
+#[test]
+fn a_place_where_nobody_else_can_go_on_is_no_choice() {
+    // Both do everything under one lock. So only who is first can be chosen.
+    let lock = Arc::new(Mutex::new(()));
+    let both = lock.clone();
+    let act = move |harness: &Harness, _: &Input| {
+        let _held = locks::hold("all", &*both, || both.lock().unwrap());
+        harness.points.hit("place");
+        harness.points.hit("place");
+    };
+    // Each call has one place more than its beginning: before it takes the lock. None under it.
+    let all = program(&[(1, created(1)), (1, STEP)], act).all();
+    assert_eq!(by_switches(&all), by_hand(2, 2));
+    // If it takes the lock twice, there are two.
+    let act = move |harness: &Harness, _: &Input| {
+        for _ in 0..2 {
+            let _held = locks::hold("all", &*lock, || lock.lock().unwrap());
+            harness.points.hit("place");
+        }
+    };
+    let all = program(&[(1, created(1)), (1, STEP)], act).all();
+    assert_eq!(by_switches(&all), by_hand(3, 3));
+}
+
+#[test]
+fn without_announced_locks_only_points_and_calls_are_places() {
+    let act = |harness: &Harness, _: &Input| {
+        let _ = harness.backend.free_memory(PoolId(0));
+        let _ = harness.backend.completed(QueueId(0));
+    };
+    let mut program = program(&[(1, created(1)), (1, STEP)], act);
+    // Before each of the two calls, one can be held up.
+    assert_eq!(by_switches(&program.all()), by_hand(3, 3));
+    program.announces = false;
+    assert_eq!(by_switches(&program.all()), by_hand(1, 1));
+    program.announces = true;
+    program.config.points = false;
+    program.act = Arc::new(|| Arc::new(point));
+    assert_eq!(by_switches(&program.all()), by_hand(1, 1));
+}
+
+#[test]
+fn two_that_share_a_lock_overlap_and_a_writer_waits() {
+    let lock = Arc::new(std::sync::RwLock::new(()));
+    let act = move |harness: &Harness, input: &Input| {
+        if matches!(input, Input::ResourceCreated { .. }) {
+            let _held = locks::hold("w", &*lock, || lock.write().unwrap());
+            harness.points.hit("place");
+        } else {
+            let _held = locks::share("w", &*lock, || lock.read().unwrap());
+            harness.points.hit("place");
+        }
+    };
+    let inside = Arc::new(act);
+    let shared = inside.clone();
+    let readers = program(&[(1, view(1, 0, 1)), (1, STEP)], move |h, i| shared(h, i));
+    let place = |ran: &Ran| {
+        // Another one is chosen while the first one is at the place under the lock.
+        let point = Place::Point("place".into());
+        ran.trail.iter().any(|c| c.spot.place == point)
+    };
+    assert!(readers.all().iter().any(place));
+    let writer = program(&[(1, created(1)), (1, STEP)], move |h, i| inside(h, i));
+    assert!(!writer.all().iter().any(place));
+}
+
+#[test]
+fn an_attempt_never_waits_and_can_fail() {
+    let lock = Arc::new(Mutex::new(()));
+    let results = Arc::new(Mutex::new(BTreeSet::new()));
+    let seen = results.clone();
+    let act = move |harness: &Harness, input: &Input| {
+        if *input == STEP {
+            let held = locks::try_hold("l", &*lock, || lock.try_lock().ok());
+            seen.lock().unwrap().insert(held.is_some());
+            if held.is_some() {
+                harness.points.hit("has it");
+            }
+        } else {
+            let _held = locks::hold("l", &*lock, || lock.lock().unwrap());
+            harness.points.hit("in the middle");
+        }
+    };
+    let all = program(&[(1, created(1)), (1, STEP)], act).all();
+    assert_eq!(*results.lock().unwrap(), [false, true].into());
+    // While the attempt was successful, the other one cannot be chosen.
+    let point = Place::Point("has it".into());
+    assert!(all.iter().all(|r| r.end == End::Finished));
+    assert!(
+        !all.iter()
+            .any(|r| r.trail.iter().any(|c| c.spot.place == point))
+    );
+    let tried = |ran: &Ran, taken| {
+        let mut steps = ran.steps.iter();
+        steps.any(|s| matches!(&s.what, Did::Tried(name, t) if &**name == "l" && *t == taken))
+    };
+    assert!(all.iter().any(|r| tried(r, true)) && all.iter().any(|r| tried(r, false)));
+}
+
+// ---- The GPU and the clock ----
+
+#[test]
+fn a_queue_that_is_found_further_is_one_moved_fence() {
+    // Three signals, and the recording says that they pass only at 50 ms.
+    let mut records: Vec<_> = (1..=3).map(|n| (1, submitted(0, n, n))).collect();
+    records.push((1, STEP));
+    records.extend((1..=3).map(|n| (50, done(0, n, 49))));
+    records.push((50, STEP));
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let all_seen = seen.clone();
+    let program = program(&records, move |harness, input| {
+        let queue = QueueId(0);
+        if let Input::Submitted { submission, .. } = input {
+            harness
+                .backend
+                .submit(
+                    queue,
+                    &Work {
+                        accesses: &[],
+                        token: 0,
+                    },
+                )
+                .unwrap();
+            harness.backend.signal(queue, submission.0).unwrap();
+        } else {
+            let value = harness.backend.completed(queue).unwrap();
+            all_seen.lock().unwrap().push(value);
+        }
+    });
+    let after = |options: &[usize]| {
+        let taken = options.to_vec();
+        let mut nth = 0;
+        let chooser = move |choice: &Choice| {
+            if choice.spot.place == Place::Fence(QueueId(0)) {
+                nth += 1;
+                return taken.get(nth - 1).copied().unwrap_or(0);
+            }
+            0
+        };
+        seen.lock().unwrap().clear();
+        let run = |runner: &Runner<'_>| {
+            seen.lock().unwrap().clear();
+            runner.run(Box::new(chooser), Vec::new(), false).unwrap()
+        };
+        let ran = program.with(run).unwrap();
+        (seen.lock().unwrap().clone(), cost(&ran.trail))
+    };
+    let fences = |fences| Cost {
+        fences,
+        ..Cost::default()
+    };
+    // At the latest at the recorded time.
+    assert_eq!(after(&[0]), (vec![0, 3], fences(0)));
+    // Each position, and always one decision.
+    assert_eq!(after(&[1]), (vec![1, 3], fences(1)));
+    assert_eq!(after(&[2]), (vec![2, 3], fences(1)));
+    assert_eq!(after(&[3]), (vec![3, 3], fences(1)));
+}
+
+#[test]
+fn whoever_waits_for_a_fence_is_not_chosen_until_it_has_passed() {
+    let records = [
+        (1, submitted(0, 1, 1)),
+        (1, created(1)),
+        (1, STEP),
+        (20, STEP),
+        (31, done(0, 1, 30)),
+        (40, created(2)),
+    ];
+    let times = Arc::new(Mutex::new(Vec::new()));
+    let seen = times.clone();
+    let program = program(&records, move |harness, input| {
+        let queue = QueueId(0);
+        match input {
+            Input::Submitted { .. } => {
+                harness
+                    .backend
+                    .submit(
+                        queue,
+                        &Work {
+                            accesses: &[],
+                            token: 0,
+                        },
+                    )
+                    .unwrap();
+                harness.backend.signal(queue, 1).unwrap();
+                harness.backend.wait(queue, 1).unwrap();
+                seen.lock()
+                    .unwrap()
+                    .push(("waited", harness.clock.now() / MS));
+            }
+            Input::Maintenance => {
+                seen.lock()
+                    .unwrap()
+                    .push(("step", harness.clock.now() / MS));
+            }
+            _ => {}
+        }
+    });
+    let run = |runner: &Runner<'_>| {
+        times.lock().unwrap().clear();
+        runner
+            .run(Box::new(|_: &Choice| 0), Vec::new(), false)
+            .unwrap()
+    };
+    assert_eq!(program.with(run).unwrap().end, End::Finished);
+    // The clock does not move past the step at 20 ms.
+    let wanted = [("step", 1), ("step", 20), ("waited", 31)];
+    assert_eq!(*times.lock().unwrap(), wanted);
+}
+
+#[test]
+fn a_call_can_be_held_up_into_the_next_frame_but_not_further() {
+    let records = [
+        (1, STEP),
+        (10, created(1)),
+        (10, STEP),
+        (20, created(2)),
+        (20, STEP),
+    ];
+    let program = program(&records, point);
+    let all = program.all();
+    let mut furthest = 0;
+    for ran in &all {
+        // Time that passes while the first step is open.
+        let mut open = false;
+        for step in &ran.steps {
+            match &step.what {
+                Did::Event(Observed::Begin(_)) if step.task == Some(0) => open = true,
+                Did::Event(Observed::End(_)) if step.task == Some(0) => open = false,
+                Did::Time(at) if open => furthest = furthest.max(at / MS),
+                _ => {}
+            }
+        }
+        let cost = cost(&ran.trail);
+        let held = ran.trail.iter().filter(|c| c.pick() == Pick::Time).count();
+        assert_eq!(cost.held as usize, held);
+        assert!(cost.held <= cost.switches, "it is one switch: {cost:?}");
+    }
+    assert_eq!(furthest, 10);
+    // The next step waits for it.
+    let overlaps = program.overlaps();
+    assert!(
+        overlaps.contains(&(0, 1)) && !overlaps.contains(&(0, 2)),
+        "{overlaps:?}"
+    );
+}
+
+#[test]
+fn a_prepared_workload_has_one_time_for_each_frame() {
+    let records = [
+        (1, created(1)),
+        (2, view(1, 0, 1)),
+        (3, STEP),
+        (11, created(2)),
+        (12, STEP),
+    ];
+    let prepared = frames(&trace(&records));
+    let times: Vec<Nanos> = prepared.records().iter().map(|r| r.at_ns / MS).collect();
+    assert_eq!(times, [1, 1, 1, 11, 11]);
+}
+
+// ---- If something is wrong ----
+
+#[test]
+fn reports_that_no_lock_keeps_in_order_are_counted() {
+    let lock = Arc::new(Mutex::new(()));
+    let run = |under_a_lock: bool| {
+        let lock = lock.clone();
+        let act = move |harness: &Harness, input: &Input| {
+            let held = under_a_lock.then(|| locks::hold("l", &*lock, || lock.lock().unwrap()));
+            harness.points.hit("a place");
+            if let Input::ResourceCreated { id, .. } = input {
+                let resource = *id;
+                harness.outcomes.report(Outcome::ResourceEnded { resource });
+                let _ = harness.backend.unplace(PlacementId(1));
+            }
+            drop(held);
+        };
+        let all = program(&[(1, created(1)), (1, STEP)], act).all();
+        let names = all.iter().flat_map(|ran| ran.unlocked.keys());
+        names.copied().collect::<BTreeSet<_>>()
+    };
+    assert_eq!(run(false), ["resource-ended", "unplace"].into());
+    assert_eq!(run(true), [].into());
+}
+
+#[test]
+fn threads_that_wait_for_each_other_are_a_finding() {
+    let act = || -> Arc<Act> {
+        let pair = (Mutex::new(()), Mutex::new(()));
+        Arc::new(move |_: &Harness, input: &Input| {
+            let first = || locks::hold("a", &pair.0, || pair.0.lock().unwrap());
+            let second = || locks::hold("b", &pair.1, || pair.1.lock().unwrap());
+            if *input == STEP {
+                let _a = first();
+                let _b = second();
+            } else {
+                let _b = second();
+                let _a = first();
+            }
+        })
+    };
+    let all = program_with(&[(1, created(1)), (1, STEP)], act).all();
+    let stuck: Vec<&Ran> = all.iter().filter(|r| r.end != End::Finished).collect();
+    let switches = stuck.iter().map(|ran| cost(&ran.trail).switches);
+    assert_eq!(switches.min(), Some(1));
+    assert!(stuck.len() < all.len());
+    for ran in stuck {
+        let End::Deadlock(blocked) = &ran.end else {
+            panic!("{:?}", ran.end);
+        };
+        let mut who: Vec<(String, Option<String>)> = Vec::new();
+        for b in blocked {
+            assert_eq!(b.holds.len(), 1);
+            who.push((
+                b.holds[0].to_string(),
+                b.wants.as_ref().map(ToString::to_string),
+            ));
+        }
+        who.sort();
+        let wanted = [("a", "b"), ("b", "a")];
+        assert_eq!(who, wanted.map(|(h, w)| (h.to_owned(), Some(w.to_owned()))));
+    }
+}
+
+#[test]
+fn a_thread_that_the_code_starts_itself_ends_the_run_with_a_message() {
+    let act = |harness: &Harness, _: &Input| {
+        let harness = harness.clone();
+        std::thread::spawn(move || harness.points.hit("elsewhere"));
+        // Comes back only when the run has ended.
+        std::thread::park_timeout(Duration::from_secs(5));
+    };
+    let program = program(&[(1, created(1))], act);
+    let error = program.with(|_| ()).unwrap_err();
+    assert!(
+        error.contains("a thread that it has started itself"),
+        "{error}"
+    );
+}
+
+#[test]
+fn a_lock_that_was_forgotten_ends_in_a_message_and_not_in_a_guess() {
+    let (told, forgotten) = (Arc::new(Mutex::new(())), Arc::new(Mutex::new(())));
+    let act = move |harness: &Harness, _: &Input| {
+        let _held = locks::hold("told", &*told, || told.lock().unwrap());
+        drop(_held);
+        let _other = forgotten.lock().unwrap_or_else(PoisonError::into_inner);
+        harness.points.hit("in the middle");
+    };
+    let mut program = program(&[(1, created(1)), (1, STEP)], act);
+    program.config.patience = Duration::from_millis(300);
+    let mut switched = false;
+    let chooser = move |choice: &Choice| {
+        let middle = choice.spot.place == Place::Point("in the middle".into());
+        usize::from(middle && !std::mem::replace(&mut switched, true))
+    };
+    let run = |runner: &Runner<'_>| runner.run(Box::new(chooser), Vec::new(), false);
+    let error = program.with(run).unwrap().unwrap_err();
+    for part in [
+        "maintenance did not come to another place",
+        "a lock that was not announced",
+        "application: in the call for sequence 0, last seen at `point in the middle`",
+        "holds no lock",
+    ] {
+        assert!(error.contains(part), "`{part}` is missing in: {error}");
+    }
+}
+
+#[test]
+fn a_panic_is_a_finding() {
+    let act = || -> Arc<Act> {
+        let calls = AtomicUsize::new(0);
+        Arc::new(move |harness: &Harness, input: &Input| {
+            if *input == STEP {
+                assert_ne!(
+                    calls.load(Ordering::Relaxed),
+                    1,
+                    "in the middle of something"
+                );
+            } else {
+                calls.store(1, Ordering::Relaxed);
+                harness.points.hit("place");
+                calls.store(0, Ordering::Relaxed);
+            }
+        })
+    };
+    let all = program_with(&[(1, created(1)), (1, STEP)], act).all();
+    let panicked = |r: &&Ran| matches!(&r.end, End::Panicked { task: Some(1), message, .. } if message.contains("in the middle"));
+    assert_eq!(all.iter().filter(panicked).count(), 1);
+}

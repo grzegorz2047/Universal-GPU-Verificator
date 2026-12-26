@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/*", "examples/attach-gpu-alloc", "examples/attach-regions"]
+members = ["crates/*", "examples/attach-gpu-alloc", "examples/attach-regions", "examples/order-mistakes"]
 
 [workspace.package]
 version = "0.1.0"

@@ -725,3 +725,36 @@ fn several_command_lists_are_open_for_a_queue() {
         assert!(missing.is_empty(), "{scenario:?}: {missing:?} in {found:?}");
     }
 }
+
+#[test]
+fn an_input_can_name_its_thread() {
+    let mut recording = sample();
+    let threads = [(0, 1), (4, 65_535)];
+    recording.inputs = recording.inputs.with_threads(threads.into());
+    let binary = recording.write_binary(Vec::new()).unwrap();
+    assert_eq!(Recording::read(&binary[..]).unwrap(), recording);
+    let text = recording.write_text(Vec::new()).unwrap();
+    assert_eq!(Recording::read(&text[..]).unwrap(), recording);
+    assert!(
+        String::from_utf8(text)
+            .unwrap()
+            .contains(r#""thread":65535"#)
+    );
+
+    // Outcomes have none, and 0 is none.
+    let head = r#"{"ugv":1,"unit_bytes":65536}"#;
+    for (line, why) in [
+        (r#"{"type":"maintenance","thread":0}"#, "from 1 to 65535"),
+        (
+            r#"{"type":"maintenance","thread":65536}"#,
+            "from 1 to 65535",
+        ),
+        (
+            r#"{"type":"step-done","examined":1,"thread":1}"#,
+            "unknown field",
+        ),
+    ] {
+        let error = Recording::read(format!("{head}\n{line}\n").as_bytes()).unwrap_err();
+        assert!(error.to_string().contains(why), "{error}");
+    }
+}

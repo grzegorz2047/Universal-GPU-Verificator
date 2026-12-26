@@ -145,7 +145,7 @@ fn in_rust() -> Vec<String> {
             memory,
             destroy,
             records_inputs,
-            reserved
+            announces_all_locks
         }
     );
     // The numbers without a constant in Rust stand here in words of the documentation.

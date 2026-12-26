@@ -111,6 +111,22 @@ pub trait Subject: Send + Sync {
         false
     }
 
+    /// Whether the code announces **all** its locks, also those of libraries that it calls.
+    /// See [`locks`](crate::locks).
+    ///
+    /// Then `ugv explore` can stop a thread at each lock, each call of the
+    /// [`Backend`](crate::Backend) and each named point. Otherwise, only at the named points and
+    /// between two calls into the code. It cannot see that a lock was forgotten: then nothing
+    /// moves any more, and it says so after 20 seconds.
+    ///
+    /// The order in which decisions take effect has to be the order in which they are reported.
+    /// So whatever a lock protects is reported before the lock is given back, and a place in
+    /// memory is not given to anybody else before [`Backend::unplace`](crate::Backend::unplace)
+    /// of the old placement has returned.
+    fn announces_all_locks(&self) -> bool {
+        false
+    }
+
     /// Current memory figures.
     fn memory(&self) -> MemoryReport;
 

@@ -85,7 +85,7 @@ int main(void)
     FIELD(ugv_target, memory);
     FIELD(ugv_target, destroy);
     FIELD(ugv_target, records_inputs);
-    FIELD(ugv_target, reserved);
+    FIELD(ugv_target, announces_all_locks);
     NUMBER(UGV_VERSION);
     NUMBER(UGV_OK);
     NUMBER(UGV_OUT_OF_MEMORY);

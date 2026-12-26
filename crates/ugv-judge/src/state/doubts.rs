@@ -1,7 +1,7 @@
 //! Uses in a recording, as [`play_back`](ugv_core::play_back) found them, and what the
 //! recording leaves open.
 
-use super::{About, Flying, Heap, State, Work};
+use super::{About, Flying, Heap, Reason, State, Work};
 use crate::points::Points;
 use crate::{Rule, Violation};
 use std::collections::{BTreeMap, BTreeSet};
@@ -260,7 +260,7 @@ impl State {
             )
         };
         let about = About::Range(heap, start, end);
-        let rule = Rule::ReuseAfterFence;
+        let rule = (Rule::ReuseAfterFence, "work uses a freed slot");
         match unclear {
             None if !self.doubts.blamed.contains(&slot) => {
                 self.blame_slots([slot]);
@@ -287,7 +287,8 @@ impl State {
             if running.is_empty() || self.doubts.reported(doubt.slot) {
                 continue;
             }
-            let (rule, about) = (Rule::ReuseAfterFence, About::Range(heap, start, end));
+            let rule = (Rule::ReuseAfterFence, "placed over used memory");
+            let about = About::Range(heap, start, end);
             let resource = doubt.resource;
             let queues: Vec<QueueId> = running.iter().map(|(queue, _)| *queue).collect();
             let case = self.unsettled(rule, &about, &running, Some(resource), || {
@@ -317,7 +318,8 @@ impl State {
             if running.is_empty() || self.doubts.reported(slot) {
                 continue;
             }
-            let (rule, about) = (Rule::ReuseAfterFence, About::Range(heap, start, end));
+            let rule = (Rule::ReuseAfterFence, "placed over used memory");
+            let about = About::Range(heap, start, end);
             let case = self.unsettled(rule, &about, &running, resource, || {
                 format!(
                     "{new} was placed at {start:#x}..{end:#x} of {heap}, but the code can \
@@ -335,7 +337,7 @@ impl State {
     /// another one. Returns the number of the case.
     pub(super) fn unsettled(
         &mut self,
-        rule: Rule,
+        (rule, kind): Reason,
         about: &About,
         queues: &[Work],
         resource: Option<ResourceId>,
@@ -347,7 +349,7 @@ impl State {
         // It needs the books while it is written.
         let mut findings = std::mem::take(&mut self.findings);
         let number = findings.open_case(rule, self.config.list_at_most, || {
-            self.violation(rule, about, queues, resource, message())
+            self.violation((rule, kind), about, queues, resource, message())
         });
         self.findings = findings;
         Some(number)

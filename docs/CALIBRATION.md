@@ -258,6 +258,13 @@ snapshot stood behind that input. With threads held up there, dead memory at a s
 differed now and then, by up to 0.94 MiB. The live run now asks again. Each of these has a
 test that fails without the fix.
 
+A fourth gap could only be seen by code that clears memory with a copy of its own. A step was
+recorded with one time, and the fences stood still from the first look of the step on. A fence
+that passed in between was seen by the live step. If no submission of the application ended
+with it, no record told the replay. Now it is the same moment, and the test
+`a_fence_that_passes_before_the_first_look_of_a_step_is_not_seen_by_the_step` puts a fence there
+each time.
+
 **What cannot be compared exactly**, also for code that records its inputs:
 
 * Code that clears memory with a copy of its own and gives the memory back before other work
@@ -267,6 +274,13 @@ test that fails without the fix.
 * Code that looks at fences outside of its maintenance steps. It can see a fence that finished
   after the recorded time of the input. This follows from the design and was not measured; no
   attached code does it and records its inputs.
+* Code in which two calls overlap in a way that matters. A replay makes one call after the
+  other, and a recording does not say how far each one was. Say that a submission waits for
+  everything that is signalled on the other queues, and the code gives its lock back between a
+  submission and its signal. If one is held up there, the next one does not wait for it, but in
+  the replay it does. The test `a_replay_does_not_repeat_submissions_that_overlap` shows it. The
+  test allocator `crates/ugv-c/tests/c/twin.c` is built so that it keeps its lock when this
+  comparison is made. `ugv explore` is made for such calls.
 * Code that asks how much memory is free. The answers are not recorded. No attached code does
   this either.
 * Code that reads the clock after it has recorded an input. The replay has the recorded time,

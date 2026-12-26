@@ -181,6 +181,11 @@ static void without_a_harness(const ugv_input *in)
     NONE(ugv_log_maintenance(none));
     NONE(ugv_fail(none, "a message"));
     CHECK(result == 7);
+    /* Locks need no harness. Without a run that decides who goes on, nothing happens. */
+    ugv_lock_wanted(&result, NULL, 0);
+    ugv_lock_trying(NULL, "\xff", 1);
+    ugv_lock_tried(NULL, NULL, 1, 1);
+    ugv_lock_released(&result);
 }
 
 /* The GPU refuses handles that it does not know. That is no reason to end the run. */

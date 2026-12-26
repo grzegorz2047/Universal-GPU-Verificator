@@ -6,7 +6,7 @@
  *
  * Rules for both sides:
  *
- * - Every call returns a status. A call with a null pointer, a structure of a wrong size, or a
+ * - Every call but the ones for locks returns a status. A call with a null pointer, a structure of a wrong size, or a
  *   number that this header does not have for a kind or a type returns UGV_INVALID and does
  *   nothing else, and the run fails with a message. Only if `harness` is null is there no run
  *   that could fail.
@@ -204,6 +204,33 @@ ugv_status ugv_log_input(const ugv_harness *harness, const ugv_input *input);
 /* The same for `maintain`. */
 ugv_status ugv_log_maintenance(const ugv_harness *harness);
 
+/* Locks, for the command `explore`. It lets only one thread run at a time and stops it at
+ * places like a lock or a call of the functions above, so it has to know who waits for what. If
+ * your code announces ALL its locks, also those of libraries that it calls, set
+ * `announces_all_locks` in ugv_target. docs/EXPLORE.md says what that means for your reports.
+ *
+ * These four need no harness: the run is found by the current thread. Outside of `explore` they do
+ * nothing. `lock` is its address, `name` is for the report, and `shared` is not 0 for a lock that
+ * several threads can have at the same time, like the reading side of a read and write lock.
+ *
+ *     ugv_lock_wanted(&m, "books", 0);       ugv_lock_trying(&m, "books", 0);
+ *     m.lock();                              const bool taken = m.try_lock();
+ *     ...                                    ugv_lock_tried(&m, "books", 0, taken);
+ *     m.unlock();
+ *     ugv_lock_released(&m);
+ *
+ * If threads wait for each other for good, that is a finding, and they do so until the process
+ * ends: ugv_lock_wanted does not return then. */
+
+/* This thread is about to wait for the lock. */
+void ugv_lock_wanted(const void *lock, const char *name, int shared);
+/* It is about to try to take the lock without waiting. */
+void ugv_lock_trying(const void *lock, const char *name, int shared);
+/* It has tried. `taken` is not 0 if it has the lock now. */
+void ugv_lock_tried(const void *lock, const char *name, int shared, int taken);
+/* It has given the lock back. */
+void ugv_lock_released(const void *lock);
+
 /* Ends the run with this message, which the report shows. */
 ugv_status ugv_fail(const ugv_harness *harness, const char *message);
 
@@ -301,7 +328,8 @@ typedef struct ugv_target {
     /* Not 0 if your code calls ugv_log_input for every input and ugv_log_maintenance for every
      * step, under its lock. The replay of a live run is then exact. */
     uint32_t records_inputs;
-    uint32_t reserved;
+    /* Not 0 if your code announces all its locks, see ugv_lock_wanted. */
+    uint32_t announces_all_locks;
 } ugv_target;
 
 /* Runs the command line for your code. The result is the exit status: 0 if nothing was found,

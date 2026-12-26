@@ -153,7 +153,7 @@ private:
         VkImageCreateInfo info = {};
         info.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
         {
-            std::lock_guard<std::mutex> lock(mutex_);
+            std::lock_guard<Mutex> lock(mutex_);
             ImageSize& size = sizes_[in.id];
             size.sType = kImageSizeType;
             size.bytes = in.bytes;
@@ -186,7 +186,7 @@ private:
 
     FakeDevice gpu_;
     Allocator allocator_;
-    std::mutex mutex_;
+    Mutex mutex_{"sizes"};
     /// The cache keeps pointers to these.
     std::map<TextureId, ImageSize> sizes_;
     TextureCache cache_;
@@ -264,5 +264,6 @@ int main(int argc, char** argv) {
     target.maintain = on_maintain;
     target.memory = on_memory;
     target.destroy = on_destroy;
+    target.announces_all_locks = 1;
     return ugv_main(argc, argv, &target);
 }

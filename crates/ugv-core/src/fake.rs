@@ -76,6 +76,8 @@ struct Queue {
     /// When the last work is finished.
     done_at: Nanos,
     latency: Nanos,
+    /// Instead of `latency`: submitted work is over at this time.
+    done_by: Option<Nanos>,
     signals: VecDeque<Signal>,
     reached: Option<Signal>,
 }
@@ -105,8 +107,6 @@ type QueuePlaces = Vec<(QueueId, u64)>;
 enum Sight {
     /// All until now.
     Now,
-    /// All until now, and later calls the same ones.
-    Fix,
     /// Those until then.
     Fixed(Nanos),
 }
@@ -226,6 +226,63 @@ impl FakeBackend {
         }
     }
 
+    /// Work submitted to `queue` from now on is over at this time, however late it is
+    /// submitted. Without a time, it takes the latency.
+    pub(crate) fn set_done_by(&self, queue: QueueId, at: Option<Nanos>) {
+        if let Some(q) = self.lock().queues.get_mut(queue.0 as usize) {
+            q.done_by = at;
+        }
+    }
+
+    /// The last work that `queue` was given.
+    pub(crate) fn last_point(&self, queue: QueueId) -> u64 {
+        let state = self.lock();
+        state
+            .queues
+            .get(queue.0 as usize)
+            .map_or(0, |q| q.last_point)
+    }
+
+    /// The values of the signals on `queue` that are still to come at the present time, in
+    /// order.
+    pub(crate) fn pending(&self, queue: QueueId) -> Vec<u64> {
+        let mut state = self.lock();
+        state.run_until(self.clock.now(), &self.journal);
+        let q = state.queues.get(queue.0 as usize);
+        q.map_or(Vec::new(), |q| q.signals.iter().map(|s| s.value).collect())
+    }
+
+    /// When a wait for `value` ends. None if it does not have to wait, or fails.
+    pub(crate) fn wait_ends(&self, queue: QueueId, value: u64) -> Option<Nanos> {
+        let mut state = self.lock();
+        state.run_until(self.clock.now(), &self.journal);
+        let q = state.queues.get(queue.0 as usize)?;
+        let still = q.signals.iter().find(|s| s.value >= value);
+        still.filter(|_| q.value() < value).map(|s| s.at)
+    }
+
+    /// Lets the next `count` signals on `queue` pass now, and before them whatever their work
+    /// had to wait for on other queues.
+    pub(crate) fn pass(&self, queue: QueueId, count: usize) {
+        let mut state = self.lock();
+        let now = self.clock.now();
+        let q = &state.queues[queue.0 as usize];
+        if let Some(signal) = count.checked_sub(1).and_then(|i| q.signals.get(i)) {
+            let finished = signal.finished.clone();
+            state.finish(now, &finished, &self.journal);
+        }
+    }
+
+    /// Lets everything on `queue` up to this work pass now, as far as it was signalled.
+    pub(crate) fn pass_until(&self, queue: QueueId, point: u64) {
+        let signals = {
+            let state = self.lock();
+            let q = &state.queues[queue.0 as usize];
+            q.signals.iter().take_while(|s| s.point <= point).count()
+        };
+        self.pass(queue, signals);
+    }
+
     /// Adds periods without memory.
     pub fn refuse_memory(&self, periods: impl IntoIterator<Item = MemoryRefusal>) {
         self.lock().refusals.extend(periods);
@@ -242,11 +299,21 @@ impl FakeBackend {
         self.lock().run_until(now, &self.journal);
     }
 
-    /// From the next call on, no further fence is reached until this is switched off or
-    /// the code waits for one. In a run in real time, a maintenance step then sees the
-    /// same fences at each of its looks, as in a replay, where a step takes no time.
-    pub(crate) fn fix_fences(&self, on: bool) {
-        self.lock().sight = if on { Sight::Fix } else { Sight::Now };
+    /// From now on, no further fence is reached until [`free_fences`](Self::free_fences) or
+    /// until the code waits for one. In a run in real time, a maintenance step then sees the
+    /// same fences at each of its looks, as in a replay, where a step takes no time. Returns
+    /// the time of the last fence that it can see, which has to be the recorded beginning of
+    /// the step: the replay lets it see all fences until then.
+    pub(crate) fn fix_fences(&self) -> Nanos {
+        let mut state = self.lock();
+        let now = self.clock.now();
+        state.sight = Sight::Fixed(now);
+        now
+    }
+
+    /// Time goes on for the fences.
+    pub(crate) fn free_fences(&self) {
+        self.lock().sight = Sight::Now;
     }
 
     /// From now on, time goes on while the code asks for fences without news. In a replay
@@ -352,10 +419,7 @@ impl State {
         q.ok_or(invalid("unknown queue"))
     }
 
-    fn sight(&mut self, now: Nanos) -> Nanos {
-        if let Sight::Fix = self.sight {
-            self.sight = Sight::Fixed(now);
-        }
+    fn sight(&self, now: Nanos) -> Nanos {
         match self.sight {
             Sight::Fixed(seen) => seen,
             _ => now,
@@ -369,18 +433,46 @@ impl State {
             let Some((_, i)) = next.min().filter(|(at, _)| *at <= now) else {
                 break;
             };
+            self.reach(i, journal);
+        }
+    }
+
+    /// Everything in `finished` is over at `now`. No signal later than those is reached.
+    fn finish(&mut self, now: Nanos, finished: &QueuePoints, journal: &Journal) {
+        // In the order in which they would have passed.
+        loop {
+            let next = (0u32..).zip(&self.queues).filter_map(|(i, q)| {
+                let signal = q.signals.front()?;
+                covers(finished, &signal.finished).then_some((signal.at, i))
+            });
+            let Some((_, i)) = next.min() else {
+                break;
+            };
             let q = &mut self.queues[i as usize];
-            if let Some(signal) = q.signals.pop_front() {
-                let op = BackendOp::FenceReached {
-                    queue: QueueId(i),
-                    value: signal.value,
-                    point: signal.point,
-                    at_ns: signal.at,
-                };
-                journal.add_at(signal.at, Observed::Op(op));
-                q.reached = Some(signal);
-                self.vain_looks = self.vain_looks.map(|_| 0);
+            if let Some(mut signal) = q.signals.pop_front() {
+                signal.at = now;
+                if q.signals.is_empty() && q.last_point == signal.point {
+                    q.done_at = now;
+                }
+                q.signals.push_front(signal);
             }
+            self.reach(i, journal);
+        }
+    }
+
+    /// The next signal of a queue passes.
+    fn reach(&mut self, queue: u32, journal: &Journal) {
+        let q = &mut self.queues[queue as usize];
+        if let Some(signal) = q.signals.pop_front() {
+            let op = BackendOp::FenceReached {
+                queue: QueueId(queue),
+                value: signal.value,
+                point: signal.point,
+                at_ns: signal.at,
+            };
+            journal.add_at(signal.at, Observed::Op(op));
+            q.reached = Some(signal);
+            self.vain_looks = self.vain_looks.map(|_| 0);
         }
     }
 
@@ -574,7 +666,8 @@ impl Backend for FakeBackend {
             {
                 return Err(invalid("work uses an unknown placement"));
             }
-            let latency = s.queue(queue)?.latency;
+            let q = s.queue(queue)?;
+            let latency = q.done_by.map_or(q.latency, |at| at.saturating_sub(now));
             let (point, after) = s.push(queue, now, latency)?;
             self.op(BackendOp::Submitted {
                 queue,

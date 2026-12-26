@@ -1,6 +1,7 @@
 use crate::{Access, BackendError, Call, Clock, Nanos, PlacementId};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
+use std::thread::{self, ThreadId};
 use ugv_trace::{HeapId, Input, ListId, Outcome, PoolId, QueueId, ResourceId};
 
 /// A position on every queue, by queue number. Position `n` means the `n`-th piece
@@ -10,7 +11,9 @@ pub type QueuePoints = Vec<u64>;
 
 /// Receives what the code under test decides.
 pub trait OutcomeSink: Send + Sync {
-    /// Reports a decision right after it took effect.
+    /// Reports a decision right after it took effect. If a lock protects the decision, report
+    /// it before giving the lock back. Otherwise another thread can report first what it did
+    /// because of the decision, and correct code is blamed.
     fn report(&self, outcome: Outcome);
 }
 
@@ -338,14 +341,18 @@ pub enum Stage {
     Finish,
 }
 
+/// One call of the harness into the code under test. They are numbered from 1, in the order in
+/// which they begin.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct CallId(pub u64);
+
 /// What an [`Observer`] can see.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Observed {
-    /// The code under test was called. Calls can nest when a thread switch is
-    /// forced: a maintenance step then runs while an input is handled, or inputs are
-    /// handled inside a maintenance step.
+    /// The code under test was called. Several calls can be open at the same time, on
+    /// different threads, and end in any order. [`Event::call`] says which one it is.
     Begin(Stage),
-    /// The call returned.
+    /// The call returned. The others go on.
     End(Stage),
     /// What the application did. It comes right after [`Begin`](Self::Begin), before
     /// the code under test learns of it.
@@ -357,7 +364,7 @@ pub enum Observed {
 }
 
 /// One observation.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Event {
     /// Position in the sequence of all observations, from 0.
     pub index: u64,
@@ -365,6 +372,10 @@ pub struct Event {
     pub at_ns: Nanos,
     /// The sequence number of the input that was handed over last.
     pub seq: u64,
+    /// The call that it belongs to: the last one that is open on the thread on which it
+    /// happened. None if there is no such call, as on a thread that the code under test has
+    /// started itself.
+    pub call: Option<CallId>,
     /// What happened.
     pub what: Observed,
 }
@@ -381,8 +392,34 @@ pub struct Journal {
     clock: Arc<dyn Clock>,
     observers: Vec<Arc<dyn Observer>>,
     seq: AtomicU64,
-    /// Index and time of the next event.
-    next: Mutex<(u64, Nanos)>,
+    next: Mutex<Next>,
+}
+
+/// What the journal needs for the next event.
+#[derive(Default)]
+struct Next {
+    index: u64,
+    at_ns: Nanos,
+    /// Number of calls so far.
+    calls: u64,
+    /// The calls that did not return yet, in the order in which they began.
+    open: Vec<(ThreadId, CallId)>,
+}
+
+impl Next {
+    /// Finds out to which call something belongs that happens on this thread.
+    fn call(&mut self, what: &Observed) -> Option<CallId> {
+        let thread = thread::current().id();
+        if let Observed::Begin(_) = what {
+            self.calls += 1;
+            self.open.push((thread, CallId(self.calls)));
+        }
+        let own = self.open.iter().rposition(|(on, _)| *on == thread)?;
+        if let Observed::End(_) = what {
+            return Some(self.open.remove(own).1);
+        }
+        Some(self.open[own].1)
+    }
 }
 
 impl Journal {
@@ -392,7 +429,7 @@ impl Journal {
             clock,
             observers,
             seq: AtomicU64::new(0),
-            next: Mutex::new((0, 0)),
+            next: Mutex::default(),
         }
     }
 
@@ -401,21 +438,24 @@ impl Journal {
         self.seq.store(seq, Ordering::SeqCst);
     }
 
-    /// Adds an event.
+    /// Adds an event. It belongs to the call that is open on this thread, so
+    /// [`Observed::Begin`] and [`Observed::End`] have to come from the thread that makes the
+    /// call.
     pub fn add(&self, what: Observed) {
         self.add_at(self.clock.now(), what);
     }
 
     pub(crate) fn add_at(&self, at_ns: Nanos, what: Observed) {
         let mut next = self.next.lock().unwrap_or_else(PoisonError::into_inner);
-        next.1 = next.1.max(at_ns);
+        next.at_ns = next.at_ns.max(at_ns);
         let event = Event {
-            index: next.0,
-            at_ns: next.1,
+            index: next.index,
+            at_ns: next.at_ns,
             seq: self.seq.load(Ordering::SeqCst),
+            call: next.call(&what),
             what,
         };
-        next.0 += 1;
+        next.index += 1;
         for observer in &self.observers {
             observer.observe(&event);
         }
@@ -423,7 +463,10 @@ impl Journal {
 
     /// Number of events so far.
     pub fn len(&self) -> u64 {
-        self.next.lock().unwrap_or_else(PoisonError::into_inner).0
+        self.next
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .index
     }
 
     /// True if nothing has happened yet.

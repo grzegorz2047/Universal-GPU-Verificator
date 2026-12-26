@@ -5,7 +5,8 @@
 // that, it comes back with its contents. Contents that nobody has written are cleared before
 // they are read.
 //
-// It knows nothing of `ugv`. What it needs from outside are two small interfaces.
+// It knows nothing of `ugv`. What it needs from outside are two small interfaces. Only its lock is
+// one that announces itself.
 #pragma once
 
 #include "vma.h"
@@ -13,7 +14,6 @@
 #include <cstdint>
 #include <map>
 #include <memory>
-#include <mutex>
 #include <utility>
 #include <vector>
 
@@ -168,7 +168,7 @@ private:
     Doomed take_finished();
     void destroy(const Doomed& doomed);
 
-    std::mutex mutex_;
+    Mutex mutex_{"cache"};
     const VmaAllocator allocator_;
     const VmaAllocationCreateFlags strategy_;
     Queues& gpu_;

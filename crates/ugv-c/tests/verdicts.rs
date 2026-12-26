@@ -29,6 +29,15 @@ fn twin_in_c() -> Option<&'static Path> {
     program.as_deref()
 }
 
+/// The same, but it keeps its lock for the whole of each call.
+fn twin_in_c_without_overlap() -> Option<PathBuf> {
+    let mut program = test_program("twin", Language::C11);
+    program.name = "twin-one-call".to_owned();
+    program.with_ugv = true;
+    program.defines.push("ONE_CALL_AT_A_TIME".to_owned());
+    compilers().first().map(|c| c.build(&program))
+}
+
 /// The file with a report, up to the measured times. Everything before is the result, and it
 /// has a digest of all that happened.
 fn result(path: &Path) -> String {
@@ -220,9 +229,39 @@ fn some_results_are_kept_for_a_comparison_between_systems() {
     std::fs::write(scratch("results").join("twin.json"), all).unwrap();
 }
 
+/// Calls that overlap are not for this: a replay cannot repeat them. That is
+/// `a_replay_does_not_repeat_submissions_that_overlap` in `ugv-cli`.
+/// Every order leads to the same steps in both, as they announce the same locks.
+#[test]
+fn explore_finds_the_same_in_c_as_in_rust() {
+    let Some(c) = twin_in_c() else {
+        return;
+    };
+    let jobs = [("streaming", "none"), ("shared-queues", "everything")];
+    let results = each(&jobs, |(workload, faults)| {
+        let args = [
+            "explore",
+            "--runs",
+            "1500",
+            "--seconds",
+            "600",
+            "--workload",
+        ];
+        let mut args = args.to_vec();
+        args.extend([workload, "--faults", faults]);
+        both(c, &format!("explore-{workload}"), &args)
+    });
+    for (status, result) in results {
+        assert_eq!(status, 0, "{result}");
+        assert!(result.contains("\"orders\": 1500"), "{result}");
+    }
+}
+
 #[test]
 fn the_allocator_in_c_passes_the_calibration_with_a_run_in_real_time() {
-    let Some(c) = twin_in_c() else { return };
+    let Some(c) = twin_in_c_without_overlap() else {
+        return;
+    };
     let args = [
         "calibrate",
         "--bug-seeds=6",

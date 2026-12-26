@@ -3,7 +3,7 @@
 use super::{About, Owner, Placed, Slot, State};
 use crate::{Rule, Violation};
 use std::collections::BTreeMap;
-use ugv_core::PlacementId;
+use ugv_core::{CallId, PlacementId};
 use ugv_trace::{Content, Input, ListId, QueueId};
 
 /// An open use of a resource.
@@ -25,19 +25,37 @@ type List = (QueueId, Option<ListId>);
 
 type Open = BTreeMap<Owner, Use>;
 
+/// The list that an input submits to this queue.
+fn submits(input: &Input, to: QueueId) -> Option<List> {
+    match *input {
+        Input::Submitted { queue, list, .. } if queue == to => Some((queue, list)),
+        _ => None,
+    }
+}
+
+/// An input in a call that is open.
+struct Heard {
+    call: CallId,
+    /// The index of the event.
+    index: u64,
+    input: Input,
+    owner: Option<Owner>,
+    /// In this call, something was submitted on the queue that the input names.
+    submitted: bool,
+    /// In this call, a submission was refused because of what is in it.
+    refused: bool,
+}
+
 #[derive(Default)]
 pub(super) struct Uses {
     /// What was recorded for each list since it was begun.
     open: BTreeMap<List, Open>,
     /// What was in lists that should have been submitted, but nothing reached the queue.
     late: BTreeMap<List, Open>,
-    /// Inputs in the calls that are open now, with the depth of the call, the index of
-    /// the event and the resource.
-    heard: Vec<(u32, u64, Input, Option<Owner>)>,
-    /// The last failed call, the last submission that was refused because of what is
-    /// in it, and the last submission of every queue, as indices.
+    /// Inputs in the calls that are open now.
+    heard: Vec<Heard>,
+    /// The last failed call and the last submission of every queue, as indices.
     failed_at: u64,
-    refused_at: u64,
     submitted_at: BTreeMap<QueueId, u64>,
 }
 
@@ -53,22 +71,26 @@ impl Uses {
         uses.any(|open| open.from <= number)
     }
 
-    pub fn call_failed(&mut self, index: u64, refused_submission: bool) {
+    /// The inputs that something can be about that happens in a call. If nobody knows in
+    /// which one, it can be about each.
+    fn heard_in(&mut self, call: Option<CallId>) -> impl Iterator<Item = &mut Heard> {
+        let heard = self.heard.iter_mut();
+        heard.filter(move |heard| call.is_none_or(|call| call == heard.call))
+    }
+
+    /// A call of the backend failed.
+    pub fn call_failed(&mut self, index: u64, refused_submission: bool, call: Option<CallId>) {
         self.failed_at = index;
         if refused_submission {
-            self.refused_at = index;
+            self.heard_in(call).for_each(|heard| heard.refused = true);
         }
     }
 
-    pub fn submitted(&mut self, queue: QueueId, index: u64) {
+    pub fn submitted(&mut self, queue: QueueId, index: u64, call: Option<CallId>) {
         self.submitted_at.insert(queue, index);
-    }
-
-    /// Whether the code is handling the submission of a list.
-    fn asked_for(&self, wanted: List) -> bool {
-        self.heard.iter().any(|(_, _, input, _)| {
-            matches!(*input, Input::Submitted { queue, list, .. } if (queue, list) == wanted)
-        })
+        for heard in self.heard_in(call) {
+            heard.submitted |= submits(&heard.input, queue).is_some();
+        }
     }
 }
 
@@ -84,18 +106,35 @@ impl State {
             _ => return,
         };
         if self.has(Content::Uses) {
-            let heard = (self.depth, self.index, *input, owner);
-            self.uses.heard.push(heard);
-            if self.depth == 0 {
-                self.uses_heard();
+            let call = self.asking();
+            let nowhere = CallId(0);
+            self.uses.heard.push(Heard {
+                call: call.unwrap_or(nowhere),
+                index: self.index,
+                input: *input,
+                owner,
+                submitted: false,
+                refused: false,
+            });
+            if call.is_none() {
+                self.uses_heard(nowhere);
             }
         }
     }
 
-    /// The innermost call returns.
-    pub(super) fn uses_heard(&mut self) {
-        let depth = self.depth;
-        while let Some((_, index, input, owner)) = self.uses.heard.pop_if(|(d, ..)| *d >= depth) {
+    /// A call returns, whatever other calls are still open.
+    pub(super) fn uses_heard(&mut self, call: CallId) {
+        let open = &mut self.uses.heard;
+        let heard: Vec<_> = open.extract_if(.., |heard| heard.call == call).collect();
+        for Heard {
+            index,
+            input,
+            owner,
+            submitted,
+            refused,
+            ..
+        } in heard
+        {
             match input {
                 Input::FirstUse { queue, list, .. } | Input::WholeUpload { queue, list, .. } => {
                     if let Some(owner) = owner {
@@ -104,12 +143,11 @@ impl State {
                 }
                 Input::Submitted { queue, list, .. } => {
                     let list = (queue, list);
-                    let last = self.uses.submitted_at.get(&queue).copied().unwrap_or(0);
                     // A submission that names a destroyed resource is refused.
-                    if last.max(self.uses.refused_at) > index {
+                    if submitted || refused {
                         self.blame_losses(list);
                     }
-                    if last > index {
+                    if submitted {
                         self.end_uses(list, true);
                     } else {
                         self.keep_uses(list);
@@ -243,11 +281,12 @@ impl State {
         let Some(p) = self.placements.get(&id) else {
             return meant;
         };
-        let asked = self.uses.heard.iter().any(
-            |(_, _, input, _)| matches!(input, Input::Submitted { queue: q, .. } if *q == queue),
-        );
+        // While the code handles the submission of some lists, it is one of these.
+        let heard = self.uses.heard.iter();
+        let heard = heard.filter(|heard| self.call.is_none_or(|call| call == heard.call));
+        let asked: Vec<List> = heard.filter_map(|h| submits(&h.input, queue)).collect();
         let open = self.uses.open.iter();
-        let open = open.filter(|(list, _)| !asked || self.uses.asked_for(**list));
+        let open = open.filter(|(list, _)| asked.is_empty() || asked.contains(list));
         let lists = open.chain(&self.uses.late);
         let lists = lists.filter(|((q, _), _)| *q == queue);
         // Mostly, `p` belongs to one resource. But a buffer can hold many.
@@ -297,7 +336,7 @@ impl State {
                  recorded for {queue} and not submitted yet uses it"
             );
             let about = About::Range(heap, start, end);
-            let rule = Rule::ReuseAfterFence;
+            let rule = (Rule::ReuseAfterFence, "freed while recorded");
             let violation = self.violation(rule, &about, &[(queue, 0)], Some(resource), message);
             let uses = self.uses.open.get_mut(&list);
             if let Some(open) = uses.and_then(|uses| uses.get_mut(&owner)) {

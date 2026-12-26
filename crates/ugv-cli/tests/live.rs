@@ -1,9 +1,17 @@
-//! Runs in real time in which the code under test fails.
+//! Runs in real time: code that fails, and fences that pass at a bad moment.
 
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::sleep;
+use std::time::Duration;
 use ugv_cli::{Checker, LiveRun, RuleSettings, Target};
-use ugv_core::{Factory, Harness, MemoryReport, Subject};
-use ugv_trace::Input;
+use ugv_core::{Factory, Harness, MemoryReport, Subject, Work};
 use ugv_trace::synth::{Streaming, streaming};
+use ugv_trace::{
+    HeapId, Input, InputTrace, Kind, Memory, Outcome, PoolId, QueueId, Recorded, ResourceDesc,
+    ResourceId, Settings, SubmissionId, UseKind,
+};
 
 /// The function of the subject that panics.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -68,5 +76,377 @@ fn a_panic_in_a_live_run_is_an_error_with_its_message() {
         let error = LiveRun::of_script(&checker, &script).unwrap_err();
         let expected = format!("the code under test panicked: the books are wrong in {place:?}");
         assert_eq!(error.to_string(), expected);
+    }
+}
+
+const MS: u64 = 1_000_000;
+
+/// It clears memory with a copy of its own for each use, and "frees" the resource in the
+/// first step that sees the end of that copy. No submission of the application tells a
+/// recording when this work was over.
+struct Clears {
+    harness: Harness,
+    heap: HeapId,
+    records: bool,
+    /// Each resource whose copy may still run. The fence value after it is its number.
+    running: Mutex<VecDeque<ResourceId>>,
+}
+
+impl Clears {
+    fn record(&self, input: &Input) {
+        if self.records {
+            self.harness.inputs.record(input);
+        }
+    }
+}
+
+impl Subject for Clears {
+    fn input(&self, input: &Input) {
+        let mut running = self.running.lock().unwrap();
+        self.record(input);
+        if let Input::FirstUse { id, .. } = *input {
+            let backend = &self.harness.backend;
+            // Takes 7 ms, so it ends 2 ms after the next step has begun.
+            backend
+                .copy_zeros(QueueId(0), self.heap, 0, 111 << 20)
+                .unwrap();
+            backend.signal(QueueId(0), id.0).unwrap();
+            running.push_back(id);
+        }
+    }
+
+    fn maintain(&self) {
+        let mut running = self.running.lock().unwrap();
+        self.record(&Input::Maintenance);
+        // Busy with something else, which the clock of a replay does not know. The fence passes
+        // now.
+        #[allow(clippy::disallowed_methods)]
+        sleep(Duration::from_millis(4));
+        let reached = self.harness.backend.completed(QueueId(0)).unwrap();
+        while running.front().is_some_and(|id| id.0 <= reached) {
+            let resource = running.pop_front().unwrap();
+            self.harness
+                .outcomes
+                .report(Outcome::ResourceEnded { resource });
+        }
+    }
+
+    fn memory(&self) -> MemoryReport {
+        MemoryReport::default()
+    }
+
+    fn finish(&self) {}
+
+    fn records_inputs(&self) -> bool {
+        self.records
+    }
+}
+
+struct ClearsTarget {
+    records: bool,
+}
+
+impl Target for ClearsTarget {
+    fn name(&self) -> &str {
+        "clears"
+    }
+    fn configs(&self) -> Vec<String> {
+        vec!["default".to_owned()]
+    }
+    fn factory(&self, _: &str, _: Option<&str>) -> Result<Box<Factory<'static>>, String> {
+        let records = self.records;
+        Ok(Box::new(move |harness: Harness| {
+            let heap = harness.backend.create_heap(PoolId(0), 128 << 20).unwrap();
+            Box::new(Clears {
+                harness,
+                heap,
+                records,
+                running: Mutex::default(),
+            })
+        }))
+    }
+}
+
+/// A step begins every 10 ms. A resource is made and used in the middle between two of them. The
+/// only submission comes at the end.
+fn one_use_between_two_steps() -> InputTrace {
+    let mut records = Vec::new();
+    let mut add = |at_ns, what| {
+        let seq = records.len() as u64;
+        records.push(Recorded { seq, at_ns, what });
+    };
+    let (queue, list) = (QueueId(0), None);
+    for n in 1..40 {
+        let (id, at_ns) = (ResourceId(n), n * 10 * MS + 5 * MS);
+        let desc = small_buffer();
+        add(at_ns, Input::ResourceCreated { id, desc });
+        let kind = UseKind::View;
+        add(
+            at_ns,
+            Input::FirstUse {
+                id,
+                queue,
+                kind,
+                list,
+            },
+        );
+    }
+    let submission = SubmissionId(1);
+    add(
+        405 * MS,
+        Input::Submitted {
+            queue,
+            submission,
+            list,
+        },
+    );
+    InputTrace::new(Settings::default(), records, 0)
+}
+
+/// A replay begins a step at its recorded time. So the live step must not see a fence that
+/// passed after this time, also if the code looks later.
+#[test]
+fn a_fence_that_passes_before_the_first_look_of_a_step_is_not_seen_by_the_step() {
+    let rules = RuleSettings::default();
+    for records in [true, false] {
+        let target = ClearsTarget { records };
+        let checker = Checker::new(&target, "default", None, &rules).unwrap();
+        let run = LiveRun::of_script(&checker, &one_use_between_two_steps()).unwrap();
+        let compared = run.compare(&checker, 0).unwrap();
+        assert!(compared.decisions > 20, "{compared:?}");
+        assert_eq!(
+            [compared.same_decisions, compared.replayed_decisions],
+            [compared.decisions; 2],
+            "records its inputs: {records}{}",
+            compared.text()
+        );
+    }
+}
+
+/// Whoever reads a difference has to see which fences each run had seen.
+#[test]
+fn a_difference_shows_the_fences_around_it() {
+    let rules = RuleSettings::default();
+    let target = ClearsTarget { records: true };
+    let checker = Checker::new(&target, "default", None, &rules).unwrap();
+    let mut run = LiveRun::of_script(&checker, &one_use_between_two_steps()).unwrap();
+    // Without one of the uses, the replay leaves a resource out.
+    let inputs = &run.recording.inputs;
+    let mut records = inputs.records().to_vec();
+    let is_use = |i: &usize| matches!(records[*i].what, Input::FirstUse { .. });
+    let middle = (0..records.len()).filter(is_use).nth(20).unwrap();
+    records.remove(middle);
+    run.recording.inputs = InputTrace::new(inputs.settings().clone(), records, 0);
+    let compared = run.compare(&checker, 0).unwrap();
+    let difference = compared.difference.expect("a use is missing");
+    for fences in [&difference.live_fences, &difference.replayed_fences] {
+        // Two that were seen before it, and the next one.
+        assert_eq!(fences.len(), 3, "{difference}");
+        assert!(
+            fences.iter().all(|f| f.contains("FenceReached")),
+            "{difference}"
+        );
+        assert!(fences[2].starts_with('+'), "{difference}");
+    }
+    assert!(
+        difference
+            .to_string()
+            .contains("the fences around it in the live run")
+    );
+}
+
+/// The last value signalled on each queue, and what waits for a fence: resource, queue, value.
+#[derive(Default)]
+struct Books {
+    signaled: [u64; 2],
+    /// Submissions to queue 0.
+    submitted: u64,
+    waiting: Vec<(ResourceId, QueueId, u64)>,
+}
+
+/// Each submission waits for all that is signalled on the other queue, and gives its lock back
+/// between the submission and its signal. In real time, each one to queue 1 comes exactly there
+/// in the one to queue 0.
+struct Overlaps {
+    harness: Harness,
+    replayed: Arc<AtomicBool>,
+    books: Mutex<Books>,
+    changed: Condvar,
+}
+
+impl Subject for Overlaps {
+    fn input(&self, input: &Input) {
+        let live = !self.replayed.load(Ordering::SeqCst);
+        let mut books = self.books.lock().unwrap();
+        if live
+            && matches!(
+                input,
+                Input::Submitted {
+                    queue: QueueId(1),
+                    ..
+                }
+            )
+        {
+            let first = |b: &mut Books| b.submitted <= b.signaled[1];
+            books = self.changed.wait_while(books, first).unwrap();
+        }
+        self.harness.inputs.record(input);
+        let Input::Submitted {
+            queue, submission, ..
+        } = *input
+        else {
+            return;
+        };
+        let backend = &self.harness.backend;
+        let (own, other) = (queue.0 as usize, QueueId(1 - queue.0));
+        backend
+            .queue_wait(queue, other, books.signaled[1 - own])
+            .unwrap();
+        backend.submit(queue, &Work::default()).unwrap();
+        if live && own == 0 {
+            books.submitted += 1;
+            self.changed.notify_all();
+            let other = |b: &mut Books| b.signaled[1] < b.submitted;
+            books = self.changed.wait_while(books, other).unwrap();
+        }
+        books.signaled[own] += 1;
+        let value = books.signaled[own];
+        backend.signal(queue, value).unwrap();
+        books.waiting.push((ResourceId(submission.0), queue, value));
+        self.changed.notify_all();
+    }
+
+    fn maintain(&self) {
+        let mut books = self.books.lock().unwrap();
+        self.harness.inputs.record(&Input::Maintenance);
+        let reached = [0, 1].map(|q| self.harness.backend.completed(QueueId(q)).unwrap());
+        books.waiting.retain(|&(resource, queue, value)| {
+            let waits = value > reached[queue.0 as usize];
+            if !waits {
+                self.harness
+                    .outcomes
+                    .report(Outcome::ResourceEnded { resource });
+            }
+            waits
+        });
+    }
+
+    fn memory(&self) -> MemoryReport {
+        MemoryReport::default()
+    }
+
+    fn finish(&self) {}
+
+    fn records_inputs(&self) -> bool {
+        true
+    }
+}
+
+struct OverlapsTarget(Arc<AtomicBool>);
+
+impl Target for OverlapsTarget {
+    fn name(&self) -> &str {
+        "overlaps"
+    }
+    fn configs(&self) -> Vec<String> {
+        vec!["default".to_owned()]
+    }
+    fn factory(&self, _: &str, _: Option<&str>) -> Result<Box<Factory<'static>>, String> {
+        let replayed = self.0.clone();
+        Ok(Box::new(move |harness: Harness| {
+            Box::new(Overlaps {
+                harness,
+                replayed: replayed.clone(),
+                books: Mutex::default(),
+                changed: Condvar::new(),
+            })
+        }))
+    }
+}
+
+/// The limit that `docs/CALIBRATION.md` names: the replay makes one call after the other, so in
+/// it the second submission waits for the first, and its fence comes later.
+#[test]
+fn a_replay_does_not_repeat_submissions_that_overlap() {
+    let replayed = Arc::new(AtomicBool::new(false));
+    let target = OverlapsTarget(replayed.clone());
+    let rules = RuleSettings::default();
+    let checker = Checker::new(&target, "default", None, &rules).unwrap();
+    let run = LiveRun::of_script(&checker, &two_submissions_at_a_time()).unwrap();
+    replayed.store(true, Ordering::SeqCst);
+    let compared = run.compare(&checker, 0).unwrap();
+    let least = compared.decisions.min(compared.replayed_decisions);
+    assert!(compared.same_decisions < least, "{}", compared.text());
+    let text = compared.text();
+    assert!(
+        text.contains("the fences around it in the live run"),
+        "{text}"
+    );
+}
+
+/// Every 30 ms, a submission to queue 0 that takes 15 ms, and then one to queue 1 that takes 1 ms.
+fn two_submissions_at_a_time() -> InputTrace {
+    let list = None;
+    let id = ResourceId(1);
+    let mut all = vec![
+        (
+            0,
+            Input::ResourceCreated {
+                id,
+                desc: small_buffer(),
+            },
+        ),
+        (
+            0,
+            Input::FirstUse {
+                id,
+                queue: QueueId(0),
+                kind: UseKind::View,
+                list,
+            },
+        ),
+    ];
+    for n in 0..5 {
+        for (queue, length) in [(QueueId(0), 15), (QueueId(1), 1)] {
+            let submission = SubmissionId(2 * n + u64::from(queue.0) + 1);
+            let at = (30 * n + 5) * MS + u64::from(queue.0) * MS;
+            all.push((
+                at,
+                Input::Submitted {
+                    queue,
+                    submission,
+                    list,
+                },
+            ));
+            let delay_ns = length * MS;
+            all.push((
+                at + delay_ns,
+                Input::FenceCompleted {
+                    queue,
+                    submission,
+                    delay_ns,
+                },
+            ));
+        }
+    }
+    all.sort_by_key(|(at, _)| *at);
+    let records = (0..)
+        .zip(all)
+        .map(|(seq, (at_ns, what))| Recorded { seq, at_ns, what });
+    InputTrace::new(Settings::default(), records.collect(), 0)
+}
+
+fn small_buffer() -> ResourceDesc {
+    ResourceDesc {
+        bytes: 1 << 16,
+        alignment: 1 << 16,
+        kind: Kind::Buffer,
+        memory: Memory::Placed,
+        pool: PoolId(0),
+        width: 0,
+        height: 0,
+        depth: 0,
+        mips: 0,
+        format: 0,
     }
 }

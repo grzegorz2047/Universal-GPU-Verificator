@@ -395,6 +395,15 @@ fn unpair(word: u64) -> (u32, u32) {
     (word as u32, (word >> 32) as u32)
 }
 
+/// The thread that made an input, from 1, or 0.
+pub(crate) fn thread_of(words: &Words) -> u16 {
+    (words[2] >> 16) as u16
+}
+
+pub(crate) fn set_thread(words: &mut Words, thread: u16) {
+    words[2] |= u64::from(thread) << 16;
+}
+
 /// Types below are inputs, from here on outcomes, both reserved for `ugv`.
 pub(crate) const FIRST_OUTCOME: u16 = 0x100;
 /// Types from here on belong to projects.
@@ -558,7 +567,8 @@ pub(crate) fn encode_outcome(seq: u64, at_ns: u64, outcome: &Outcome) -> Words {
 pub(crate) fn decode(words: &Words) -> Result<Record, &'static str> {
     let [_, _, header, a, b, c, d, e] = *words;
     let kind = header as u16;
-    if (header >> 16) as u16 != 0 {
+    // Only an input that is known here can name its thread.
+    if thread_of(words) != 0 && !(1..=14).contains(&kind) {
         return Err("reserved bits are set");
     }
     let small = (header >> 32) as u32;

@@ -8,8 +8,8 @@ use crate::{IgnoredName, JudgeConfig, Rule, Status, Verdict, Violation};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use ugv_core::{
-    Access, AccessKind, BackendError, BackendOp, Call, Earlier, Event, Misnamed, Nanos, Observed,
-    PlacementId, Stage, StaleCause,
+    Access, AccessKind, BackendError, BackendOp, Call, CallId, Earlier, Event, Misnamed, Nanos,
+    Observed, PlacementId, Stage, StaleCause,
 };
 use ugv_trace::{Content, HeapId, Outcome, QueueId, ResourceId, Snapshot};
 
@@ -252,8 +252,11 @@ pub(crate) struct State {
     in_calls: Nanos,
     called_at: Nanos,
     returned_at: Nanos,
-    /// Number of open calls.
-    depth: u32,
+    /// The calls that did not return yet, in the order in which they began. They can end in
+    /// any order.
+    open: Vec<CallId>,
+    /// The call that the current event belongs to, if it is known.
+    call: Option<CallId>,
     latest: Trail,
     queues: BTreeMap<QueueId, Queue>,
     /// All work that the code can know to be finished.
@@ -314,6 +317,9 @@ fn ordered(known: &Points, queue: QueueId, after: &[u64], (other, point): Work) 
     other == queue || points::at(after, other) >= point || known.get(other) >= point
 }
 
+/// The rule, and the [`kind`](crate::Violation::kind) of the violation.
+type Reason = (Rule, &'static str);
+
 impl State {
     pub fn new(config: JudgeConfig) -> Self {
         Self {
@@ -326,7 +332,8 @@ impl State {
         self.at = event.at_ns;
         self.seq = event.seq;
         self.index = event.index;
-        if self.depth == 0 {
+        self.call = event.call.filter(|call| self.open.contains(call));
+        if self.open.is_empty() {
             self.now = self.now.max(self.at.saturating_sub(self.in_calls));
             self.look_at_deadlines();
         }
@@ -337,18 +344,21 @@ impl State {
                     // Nothing that is recorded will be submitted any more.
                     self.uses = Uses::default();
                 }
-                if self.depth == 0 {
+                if self.open.is_empty() {
                     self.settle();
                     self.called_at = self.at;
                 }
-                self.depth += 1;
+                self.open.extend(event.call);
             }
-            Observed::End(stage) if self.depth > 0 => {
-                self.pins_heard();
-                self.uses_heard();
+            Observed::End(stage) => {
+                let Some(call) = self.call else {
+                    return;
+                };
+                self.pins_heard(call);
+                self.uses_heard(call);
                 self.finishing &= *stage != Stage::Finish;
-                self.depth -= 1;
-                if self.depth == 0 {
+                self.open.retain(|open| *open != call);
+                if self.open.is_empty() {
                     self.in_calls += self.at.saturating_sub(self.called_at);
                     self.returned_at = self.at;
                     self.settle();
@@ -361,7 +371,7 @@ impl State {
                 self.input(input, event);
                 self.hear_of_use(input);
             }
-            Observed::End(_) | Observed::Outcome(Outcome::StepDone { .. }) => {}
+            Observed::Outcome(Outcome::StepDone { .. }) => {}
             Observed::Op(op) => {
                 let note = trail::shorten(event);
                 self.latest.push(&note);
@@ -391,6 +401,9 @@ impl State {
                     "nothing to compare, and the recording is cut off or lost records, so what is \
                      left at its end says nothing"
                 }
+                Rule::BooksBalance if !self.open.is_empty() => {
+                    "a call was open whenever there was something to compare"
+                }
                 Rule::BooksBalance => "the code reports neither heaps nor slots nor memory figures",
                 Rule::BoundedWork => "needs runs with many waiting resources",
                 Rule::Custom(_) => "not a built-in rule",
@@ -408,6 +421,12 @@ impl State {
             lost_slots_named: self.lost_slots_named,
             first_lost_slots_named: self.first_lost_slots_named.clone(),
         }
+    }
+
+    /// The call in which the code hears of the current input: its own, or else the last one
+    /// that began. None if no call is open.
+    fn asking(&self) -> Option<CallId> {
+        self.call.or(self.open.last().copied())
     }
 
     fn has(&self, content: Content) -> bool {
@@ -450,7 +469,7 @@ impl State {
     /// Reports a violation. `queues` are those involved.
     fn broken(
         &mut self,
-        rule: Rule,
+        (rule, kind): Reason,
         about: About,
         queues: &[Work],
         resource: Option<ResourceId>,
@@ -459,7 +478,7 @@ impl State {
         if self.missing(rule).is_some() || !self.findings.count(rule, self.config.list_at_most) {
             return;
         }
-        let violation = self.violation(rule, &about, queues, resource, message());
+        let violation = self.violation((rule, kind), &about, queues, resource, message());
         let position = self.findings.list(violation);
         if let (None, About::Range(heap, start, end)) = (resource, about) {
             self.changed.unnamed.push((position, heap, start, end));
@@ -469,7 +488,7 @@ impl State {
     /// Describes what is wrong now, with the events that led to it.
     fn violation(
         &self,
-        rule: Rule,
+        (rule, kind): Reason,
         about: &About,
         queues: &[Work],
         resource: Option<ResourceId>,
@@ -487,6 +506,7 @@ impl State {
         };
         Violation {
             rule,
+            kind,
             seq: self.seq,
             at_ns: self.at,
             resource,
@@ -530,7 +550,7 @@ impl State {
                 ref accesses,
                 ref after,
             } => {
-                self.uses.submitted(queue, self.index);
+                self.uses.submitted(queue, self.index, self.call);
                 self.queues.entry(queue).or_default().submitted = point;
                 for access in accesses {
                     self.used(queue, point, *access, after, note);
@@ -664,12 +684,18 @@ impl State {
                 call, error, why, ..
             } => {
                 let refused = call == Call::Submit && error == BackendError::Invalid;
-                self.uses.call_failed(self.index, refused);
+                self.uses.call_failed(self.index, refused, self.call);
                 if matches!(error, BackendError::Invalid | BackendError::NotSignaled) {
-                    self.broken(Rule::BooksBalance, About::Everything, &[], None, || {
-                        let colon = if why.is_empty() { "" } else { ": " };
-                        format!("the call {call:?} was refused, {error}{colon}{why}")
-                    });
+                    self.broken(
+                        (Rule::BooksBalance, "call refused"),
+                        About::Everything,
+                        &[],
+                        None,
+                        || {
+                            let colon = if why.is_empty() { "" } else { ": " };
+                            format!("the call {call:?} was refused, {error}{colon}{why}")
+                        },
+                    );
                 }
             }
         }
@@ -686,7 +712,7 @@ impl State {
         self.changed.heaps.insert(heap);
         if !running.is_empty() && !self.config.may_free_in_flight {
             self.broken(
-                Rule::ReuseAfterFence,
+                (Rule::ReuseAfterFence, "heap destroyed during its zeroing"),
                 About::Heap(heap),
                 &running,
                 None,
@@ -778,7 +804,7 @@ impl State {
                 .partition(|(.., uses)| !sure(&uses.beyond(&self.known)).is_empty());
             self.blame_slots(blamed.into_iter().map(|(id, ..)| id));
             self.broken(
-                Rule::ReuseAfterFence,
+                (Rule::ReuseAfterFence, "placed over used memory"),
                 About::Range(heap, start, end),
                 &running,
                 resource,
@@ -809,7 +835,13 @@ impl State {
         let known = |&(h, s, e): &(HeapId, u64, u64)| h == heap && s < end && start < e;
         if !self.changed.overlaps.iter().any(known) {
             let about = About::Range(heap, start, end);
-            self.broken(Rule::BooksBalance, about, &[], resource, message);
+            self.broken(
+                (Rule::BooksBalance, "two things in one place"),
+                about,
+                &[],
+                resource,
+                message,
+            );
         }
         self.changed.overlaps.push((heap, start, end));
     }
@@ -853,7 +885,7 @@ impl State {
             return;
         }
         self.broken(
-            Rule::ReuseAfterFence,
+            (Rule::ReuseAfterFence, "destroyed while in use"),
             About::Range(heap, start, end),
             &running,
             resource,
@@ -933,13 +965,19 @@ impl State {
         let copies: Vec<Work> = running.iter().collect();
         let mut queues = copies.clone();
         queues.push((queue, point));
-        self.broken(Rule::ReuseAfterFence, about, &queues, resource, || {
-            format!(
-                "{queue} #{point} writes {id} while the zeroing of its memory at {} may still \
+        self.broken(
+            (Rule::ReuseAfterFence, "written during its zeroing"),
+            about,
+            &queues,
+            resource,
+            || {
+                format!(
+                    "{queue} #{point} writes {id} while the zeroing of its memory at {} may still \
                  run and erase the new contents",
-                list(&copies)
-            )
-        });
+                    list(&copies)
+                )
+            },
+        );
     }
 
     fn zeros_copied(
@@ -1003,13 +1041,19 @@ impl State {
         h.flying.evict(start, end);
         let resource = resource.or_else(|| h.resource_at(start, end));
         let about = About::Range(heap, start, end);
-        self.broken(Rule::ReuseAfterFence, about, &running, resource, || {
-            format!(
-                "{queue} #{point} zeroes {start:#x}..{end:#x} of {heap}, but does not wait for \
+        self.broken(
+            (Rule::ReuseAfterFence, "zeroed while in use"),
+            about,
+            &running,
+            resource,
+            || {
+                format!(
+                    "{queue} #{point} zeroes {start:#x}..{end:#x} of {heap}, but does not wait for \
                  the work at {}, which uses this memory",
-                list(&running)
-            )
-        });
+                    list(&running)
+                )
+            },
+        );
     }
 
     /// `writer` does not wait for `other`, which reads or writes the same memory.
@@ -1039,7 +1083,7 @@ impl State {
             Earlier::Reads => "read",
             Earlier::Writes => "write",
         };
-        self.broken(Rule::ReuseAfterFence, about, &queues, resource, || {
+        self.broken((Rule::ReuseAfterFence, "written while in use"), about, &queues, resource, || {
             format!(
                 "{} writes {name} while {} may still {does} it; {queue} has to wait for the fence \
                  of {} first",
@@ -1063,9 +1107,10 @@ impl State {
         }
         let (queue, point) = reader;
         let mut queues = vec![reader];
-        let why = match cause {
+        let (kind, why) = match cause {
             StaleCause::OldContents { written_by } => {
-                format!("still holds what {written_by} wrote")
+                let why = format!("still holds what {written_by} wrote");
+                ("old contents read", why)
             }
             StaleCause::NotVisible {
                 queue: writer,
@@ -1074,12 +1119,18 @@ impl State {
                 if writer != queue {
                     queues.push((writer, point));
                 }
-                format!("is written by {writer} #{point}, for which {queue} does not wait")
+                let why =
+                    format!("is written by {writer} #{point}, for which {queue} does not wait");
+                ("read without waiting for the write", why)
             }
         };
-        self.broken(Rule::CleanBeforeRead, about, &queues, resource, || {
-            format!("{queue} #{point} reads {id}, but its memory at {offset:#x} {why}")
-        });
+        self.broken(
+            (Rule::CleanBeforeRead, kind),
+            about,
+            &queues,
+            resource,
+            || format!("{queue} #{point} reads {id}, but its memory at {offset:#x} {why}"),
+        );
     }
 
     fn outcome(&mut self, outcome: &Outcome, note: &Arc<Event>) {
@@ -1103,9 +1154,13 @@ impl State {
                 let Some(h) = self.heaps.get_mut(&heap) else {
                     if !self.forgiven_heaps.remove(&heap) {
                         let about = About::Everything;
-                        self.broken(Rule::BooksBalance, about, &[], None, || {
-                            format!("{heap} was reported destroyed, but does not exist")
-                        });
+                        self.broken(
+                            (Rule::BooksBalance, "unknown heap destroyed"),
+                            about,
+                            &[],
+                            None,
+                            || format!("{heap} was reported destroyed, but does not exist"),
+                        );
                     }
                     return;
                 };
@@ -1114,7 +1169,7 @@ impl State {
                 self.heap_reported(heap);
                 if let Some(before) = before.filter(|b| *b != bytes) {
                     let about = About::Heap(heap);
-                    self.broken(Rule::BooksBalance, about, &[], None, || {
+                    self.broken((Rule::BooksBalance, "heap size differs"), about, &[], None, || {
                         format!(
                             "{heap} was reported with {before} bytes, but destroyed with {bytes}"
                         )
@@ -1135,7 +1190,9 @@ impl State {
             } => self.slot_freed(resource, heap, offset, bytes, note),
             Outcome::ResourceEnded { resource } => self.ended(resource, note),
             Outcome::ResourceRevived { resource } => self.revived(resource, note),
-            Outcome::Snapshot(ref figures) if self.depth == 0 && self.has(Content::Snapshots) => {
+            Outcome::Snapshot(ref figures)
+                if self.open.is_empty() && self.has(Content::Snapshots) =>
+            {
                 self.settle();
                 self.compare_figures(figures);
             }
@@ -1245,11 +1302,15 @@ impl State {
         }
         let about = About::Range(heap, start, end);
         if missing {
-            self.broken(Rule::BooksBalance, about, &[], Some(resource), || {
-                format!("{resource} got a slot in {heap}, which does not exist")
-            });
+            self.broken(
+                (Rule::BooksBalance, "slot in no heap"),
+                about,
+                &[],
+                Some(resource),
+                || format!("{resource} got a slot in {heap}, which does not exist"),
+            );
         } else if let Some(size) = heap_bytes.filter(|size| start.saturating_add(bytes) > *size) {
-            self.broken(Rule::BooksBalance, about, &[], Some(resource), || {
+            self.broken((Rule::BooksBalance, "slot outside the heap"), about, &[], Some(resource), || {
                 format!(
                     "{resource} got {start:#x}..{end:#x} of {heap}, which has only {size:#x} bytes"
                 )
@@ -1278,12 +1339,18 @@ impl State {
             return;
         }
         let Some((end, slot)) = h.slots.remove(start) else {
-            self.broken(Rule::BooksBalance, about, &[], Some(resource), || {
-                format!(
-                    "{resource} freed a slot at {start:#x} of {heap}, where none is allocated \
+            self.broken(
+                (Rule::BooksBalance, "freed twice"),
+                about,
+                &[],
+                Some(resource),
+                || {
+                    format!(
+                        "{resource} freed a slot at {start:#x} of {heap}, where none is allocated \
                      (freed twice?)"
-                )
-            });
+                    )
+                },
+            );
             return;
         };
         self.forget(&slot, heap, start);
@@ -1296,7 +1363,7 @@ impl State {
         if owner == resource && reserved == bytes {
             self.check(Rule::BooksBalance);
         } else {
-            self.broken(Rule::BooksBalance, about, &[], Some(resource), || {
+            self.broken((Rule::BooksBalance, "freed with another size"), about, &[], Some(resource), || {
                 format!(
                     "{resource} freed {bytes} bytes at {start:#x} of {heap}, but {reserved} bytes \
                      were allocated there for {owner}"
@@ -1411,7 +1478,7 @@ impl State {
         let (heap, start, end) = (p.heap, p.start, p.end);
         if !fits {
             let about = About::Range(heap, start, end);
-            self.broken(Rule::BooksBalance, about, &[], Some(resource), || {
+            self.broken((Rule::BooksBalance, "placed outside the slot"), about, &[], Some(resource), || {
                 format!(
                     "{id} takes {start:#x}..{end:#x} of {heap}, which is not inside the slot of \
                      {resource} ({s:#x}..{e:#x})"
@@ -1439,9 +1506,17 @@ impl State {
             resource = p.resource;
         }
         let about = About::Range(heap, start, end);
-        self.broken(Rule::BooksBalance, about, &[], resource, || {
-            format!("the slot at {start:#x}..{end:#x} of {heap} was freed, but {id} is still there")
-        });
+        self.broken(
+            (Rule::BooksBalance, "freed, but still placed"),
+            about,
+            &[],
+            resource,
+            || {
+                format!(
+                    "the slot at {start:#x}..{end:#x} of {heap} was freed, but {id} is still there"
+                )
+            },
+        );
     }
 
     fn settle_heap(&mut self, heap: HeapId) {
@@ -1467,13 +1542,19 @@ impl State {
                     None => "no such heap".to_owned(),
                 };
                 let about = About::Heap(heap);
-                self.broken(Rule::BooksBalance, about, &[], None, || {
-                    format!(
-                        "{heap}: the code reported {}, the backend has {}",
-                        size(reported),
-                        size(real)
-                    )
-                });
+                self.broken(
+                    (Rule::BooksBalance, "heap reports differ"),
+                    about,
+                    &[],
+                    None,
+                    || {
+                        format!(
+                            "{heap}: the code reported {}, the backend has {}",
+                            size(reported),
+                            size(real)
+                        )
+                    },
+                );
             }
         }
         if !gone {
@@ -1481,9 +1562,13 @@ impl State {
         }
         if slots > 0 {
             let about = About::Heap(heap);
-            self.broken(Rule::BooksBalance, about, &[], first, || {
-                format!("{heap} was destroyed while {slots} slots were allocated in it")
-            });
+            self.broken(
+                (Rule::BooksBalance, "heap destroyed with slots"),
+                about,
+                &[],
+                first,
+                || format!("{heap} was destroyed while {slots} slots were allocated in it"),
+            );
         }
         if let Some(h) = self.heaps.remove(&heap) {
             for (start, _, slot) in h.slots.iter() {
@@ -1539,9 +1624,13 @@ impl State {
             self.check(Rule::BooksBalance);
         } else if news {
             let about = About::Everything;
-            self.broken(Rule::BooksBalance, about, &[], None, || {
-                format!("the memory figures say {}", wrong.join(" and "))
-            });
+            self.broken(
+                (Rule::BooksBalance, "memory figures differ"),
+                about,
+                &[],
+                None,
+                || format!("the memory figures say {}", wrong.join(" and ")),
+            );
         }
     }
 
@@ -1561,7 +1650,7 @@ impl State {
         let left = self.heaps.iter().find(|(_, h)| h.real.is_some());
         let left = left.map_or(About::Everything, |(id, _)| About::Heap(*id));
         let (resource, about) = first.map_or((None, left), |(r, about)| (Some(r), about));
-        self.broken(Rule::BooksBalance, about, &[], resource, || {
+        self.broken((Rule::BooksBalance, "left after shutdown"), about, &[], resource, || {
             format!(
                 "after shutdown, {heaps} heaps, {placements} placed resources and {slots} slots \
                  are left"

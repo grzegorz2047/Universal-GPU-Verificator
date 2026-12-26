@@ -362,7 +362,7 @@ fn run_through_c(args: &[&str]) -> i32 {
         memory: Some(memory),
         destroy: Some(destroy),
         records_inputs: 0,
-        reserved: 0,
+        announces_all_locks: 0,
     };
     let args = for_c(args.iter().copied());
     // SAFETY: everything is valid until it returns.

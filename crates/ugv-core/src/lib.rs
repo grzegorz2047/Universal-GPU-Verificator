@@ -23,10 +23,12 @@
 
 mod backend;
 mod clock;
+pub mod explore;
 mod fake;
 mod faults;
 mod journal;
 pub mod live;
+pub mod locks;
 mod playback;
 mod replay;
 mod subject;
@@ -37,8 +39,8 @@ pub use clock::{Clock, Nanos, VirtualClock};
 pub use fake::FakeBackend;
 pub use faults::{Call, FailCall, FaultPlan, LateFence, MemoryRefusal, Profile, Switch};
 pub use journal::{
-    BackendOp, Earlier, Event, Journal, MemoryNow, Misnamed, Observed, Observer, OutcomeSink,
-    QueuePoints, Stage, StaleCause, Unclear,
+    BackendOp, CallId, Earlier, Event, Journal, MemoryNow, Misnamed, Observed, Observer,
+    OutcomeSink, QueuePoints, Stage, StaleCause, Unclear,
 };
 pub use playback::play_back;
 pub use replay::{HeapRequest, ReplayConfig, ReplayError, ReplaySummary, panic_message, replay};
