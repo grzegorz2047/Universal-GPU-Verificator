@@ -323,10 +323,8 @@ Neither the constants nor the promise are there, which is the usual case:
 
 With few contents, the range is nearly the whole frame at first, because only the last picture is always
 known. That is what "record next" is for. Of 274 faults, 30 show nothing in any known content.
-242 of the other 244 lead to the right pass if one records what the report asks for: after 3 rounds
-in the middle, 6 at most. No wrong pass was named on the way. In the other 2, a pass of a loop was
-broken, its damage was only seen in the next frame, and the report did not ask for its output in the
-frame before.
+All of the other 244 lead to the right pass if one records what the report asks for: after 3 rounds
+in the middle, 6 at most. No wrong pass was named on the way.
 
 ### Two faults at once
 

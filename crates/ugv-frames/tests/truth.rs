@@ -458,6 +458,7 @@ fn record_next(seeds: std::ops::Range<u64>) {
             println!("    {seed}: {} {} {fault:?}", pass + 1, PASSES[pass]);
         }
         assert!(!wrong, "a wrong pass was named");
+        assert!(round.is_some(), "it does not say what to record next");
     }
     let nothing = times.remove(&Some(usize::MAX)).unwrap_or(0);
     println!("Faults of which no known output shows anything: {nothing}");
@@ -465,14 +466,18 @@ fn record_next(seeds: std::ops::Range<u64>) {
 }
 
 /// Chosen by the caller, as in `SEEDS=0..3`, to look for better tolerances. The seeds that count
-/// begin at 3000.
+/// begin at 3000, as earlier ones have shown mistakes that were corrected.
 fn seeds(count: u64) -> std::ops::Range<u64> {
+    seeds_from(3000, count)
+}
+
+fn seeds_from(first: u64, count: u64) -> std::ops::Range<u64> {
     let given = std::env::var("SEEDS").ok();
     let given = given.map(|text| {
         let (from, to) = text.split_once("..").expect("SEEDS=0..3");
         from.parse().unwrap()..to.parse().unwrap()
     });
-    given.unwrap_or(3000..3000 + count)
+    given.unwrap_or(first..first + count)
 }
 
 fn tables(scenes: u64) {
@@ -553,7 +558,7 @@ fn both_of_two_faults_are_named() {
 
 #[test]
 fn recording_what_the_report_asks_for_leads_to_the_pass() {
-    record_next(seeds(1));
+    record_next(seeds_from(4000, 1));
 }
 
 // The same with more seeds. The numbers in docs/FRAMES.md come from these.
@@ -591,7 +596,8 @@ fn full_two_faults() {
 #[test]
 #[ignore = "takes minutes"]
 fn full_record_next() {
-    record_next(seeds(5));
+    // Those from 3000 have shown a mistake with loops, which was corrected.
+    record_next(seeds_from(4000, 5));
 }
 
 /// Shows how far correct pairs are apart, to choose the tolerances.

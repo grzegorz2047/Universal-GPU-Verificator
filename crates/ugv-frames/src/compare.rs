@@ -968,15 +968,26 @@ impl Judge<'_, '_> {
             }
         }
         next.truncate(NEXT);
+        let first = self.frame.first;
+        // What a loop got from the last frame can have gone wrong there.
+        let known = |n: usize| {
+            let passes = self.frame.nodes[n].b.iter();
+            let mut writes =
+                passes.flat_map(|b| (0..self.frame.pass(1, *b).writes.len()).map(move |i| (*b, i)));
+            writes.all(|write| {
+                let state = self.frame.contents.get(&write);
+                state.is_some_and(|state| state.ratio().is_some())
+            })
+        };
         let open = |nodes: &[usize]| -> Vec<usize> {
-            let unknown = |n: &&usize| **n != bad && !self.facts(**n).good();
+            let unknown = |n: &&usize| match **n >= first {
+                true => **n != bad && !self.facts(**n).good(),
+                false => !known(**n),
+            };
             nodes.iter().filter(unknown).copied().collect()
         };
         // If it is known through which input the damage came, whoever wrote that comes first.
-        let direct = facts
-            .inputs
-            .iter()
-            .filter(|input| input.state.differs() && !input.earlier);
+        let direct = facts.inputs.iter().filter(|input| input.state.differs());
         let mut direct = open(
             &direct
                 .flat_map(|input| input.from.clone())
