@@ -278,6 +278,70 @@ fn a_binary_file_that_is_cut_off_says_what_is_missing() {
     assert!(read(damaged).unwrap_err().contains("the footer"));
 }
 
+/// Only a recording without its end has to be asked for gaps, and both forms give the same
+/// answer, because both have the sequence numbers.
+#[test]
+fn what_is_missing_is_the_same_in_both_forms() {
+    let good = binary(&sample());
+    let records = sample().records().len();
+    let start = good.len() - 64 * (records + 1);
+    let block = |at: &usize| &good[start + 64 * at..start + 64 * (at + 1)];
+    // The records at these places, without an end. They have only even sequence numbers.
+    let cut = |places: &[usize]| {
+        let blocks: Vec<&[u8]> = places.iter().map(block).collect();
+        read([&good[..start], &blocks.concat()].concat()).unwrap()
+    };
+    let all: Vec<usize> = (0..records).collect();
+    for (places, missing) in [
+        (&all[..], records as u64 - 1),
+        (&[0, 1, 2], 2),
+        // Before the first one, and where whole blocks are gone.
+        (&[3], 6),
+        (&[1, 2, 10], 18),
+        // A file has them in the order in which they were written.
+        (&[10, 1, 2], 18),
+        (&[0], 0),
+        (&[], 0),
+    ] {
+        let recording = cut(places);
+        assert!(!recording.complete);
+        assert_eq!(recording.missing, missing, "{places:?}");
+        let from_text = read(text(&recording)).unwrap();
+        assert_eq!(from_text.missing, missing, "{places:?} as text");
+        assert_eq!(from_text, recording);
+        let from_binary = read(binary(&from_text)).unwrap();
+        assert_eq!(from_binary, recording, "{places:?} as text and back");
+        assert_eq!(text(&from_binary), text(&recording));
+    }
+
+    // With an end, the recording says itself how many were dropped, whatever its numbers are.
+    for bytes in [good.clone(), text(&sample()).into_bytes()] {
+        let whole = read(bytes).unwrap();
+        assert!(whole.complete);
+        assert_eq!((whole.missing, whole.inputs.dropped()), (0, 3));
+    }
+    // Without gaps, nothing is missing.
+    let synth = binary(&Recording::of_inputs(streaming(Streaming::quick(1))));
+    let without_end = read(&synth[..synth.len() - 64]).unwrap();
+    let from_text = read(text(&without_end)).unwrap();
+    assert_eq!((without_end.missing, from_text.missing), (0, 0));
+
+    // The same for a text that a program has written. Without a number, a record has the next.
+    for (numbers, missing) in [
+        (&["", "", ""][..], 0),
+        (&["", "\"seq\":5,", ""], 4),
+        (&["\"seq\":2,"], 2),
+        // The largest number that there is.
+        (&["\"seq\":18446744073709551615,"], u64::MAX - 1),
+    ] {
+        let line = |number: &&str| format!("{{{number}\"type\":\"released\",\"id\":1}}\n");
+        let lines: String = numbers.iter().map(line).collect();
+        let recording = read(format!("{{\"ugv\":1}}\n{lines}")).unwrap();
+        assert_eq!(recording.missing, missing, "{numbers:?}");
+        assert_eq!(read(binary(&recording)).unwrap(), recording);
+    }
+}
+
 #[test]
 fn zeros_after_a_loss_of_power_are_left_out() {
     let good = binary(&sample());
