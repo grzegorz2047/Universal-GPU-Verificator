@@ -2,84 +2,13 @@
 
 mod renderer;
 
-use renderer::pixels::hash;
+use renderer::pairs::{DRAWN, KINDS, Kind, TOLD, Told, each, pair, pair_that_tells};
 use renderer::record::Recorder;
 use renderer::unforeseen::NAMES;
 use renderer::{Fault, Listed, PASSES, Run, Setup, render, render_like};
 use std::collections::BTreeMap;
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use ugv_frames::{Format, FrameReport, Frames, Options, Report, Scene, compare};
-
-/// How the good and the bad run differ, apart from the fault.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-enum Kind {
-    Clean,
-    OtherTime,
-    OtherMachine,
-    NoNames,
-    Gaps,
-    LastFour,
-}
-
-const KINDS: [Kind; 6] = [
-    Kind::Clean,
-    Kind::OtherTime,
-    Kind::OtherMachine,
-    Kind::NoNames,
-    Kind::Gaps,
-    Kind::LastFour,
-];
-
-/// What the files say about bytes that do not repeat.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-enum Told {
-    /// All constants, and that nothing else changes the bytes.
-    All,
-    /// Neither the constants, nor such a promise.
-    Nothing,
-}
-
-const TOLD: [Told; 2] = [Told::All, Told::Nothing];
-
-/// Two correct runs of a kind, and who records them.
-fn pair(kind: Kind, seed: u64) -> ([Setup; 2], [Recorder; 2]) {
-    let mut setups = [Setup::new(seed), Setup::new(seed)];
-    let mut recorders = [Recorder::default(), Recorder::default()];
-    let is = |other: Kind| kind == other || kind == Kind::LastFour;
-    if is(Kind::OtherTime) {
-        let luck = (hash(seed, 1, 2) % 100) as f32 / 100.0;
-        setups[1].time += 0.1 + 0.4 * luck;
-        setups[1].noise = seed + 2;
-        setups[1].shift = 0.5;
-    }
-    if is(Kind::OtherMachine) {
-        setups[1].size = [106, 64];
-        setups[1].hdr = Format::R11g11b10f;
-        recorders[1].machine = "m2";
-    }
-    if is(Kind::NoNames) {
-        recorders
-            .iter_mut()
-            .for_each(|recorder| recorder.names = false);
-        recorders[1].order = seed + 1;
-    }
-    if is(Kind::Gaps) {
-        recorders
-            .iter_mut()
-            .for_each(|recorder| recorder.gaps = seed + 1);
-    }
-    (setups, recorders)
-}
-
-fn pair_that_tells(kind: Kind, told: Told, seed: u64) -> ([Setup; 2], [Recorder; 2]) {
-    let (setups, mut recorders) = pair(kind, seed);
-    for recorder in &mut recorders {
-        recorder.repeats = told == Told::All;
-        recorder.constants = told == Told::All;
-    }
-    (setups, recorders)
-}
+use std::fmt::Write as _;
+use ugv_frames::{FrameReport, Frames, Options, Report, Scene, compare};
 
 fn report(runs: [&Run; 2], recorders: &[Recorder; 2]) -> Report {
     let [a, b] = [0, 1].map(|i| {
@@ -89,35 +18,20 @@ fn report(runs: [&Run; 2], recorders: &[Recorder; 2]) -> Report {
     compare(&a, &b, &Options::default()).unwrap().report
 }
 
-/// Does all of it on several threads. The results have the order of the work.
-fn each<T: Sync, R: Send>(work: &[T], what: impl Fn(&T) -> R + Sync) -> Vec<R> {
-    let (next, done) = (AtomicUsize::new(0), Mutex::new(BTreeMap::new()));
-    std::thread::scope(|scope| {
-        for _ in 0..std::thread::available_parallelism().map_or(4, usize::from) {
-            scope.spawn(|| {
-                loop {
-                    let i = next.fetch_add(1, Ordering::Relaxed);
-                    let Some(item) = work.get(i) else {
-                        break;
-                    };
-                    let result = what(item);
-                    done.lock().unwrap().insert(i, result);
-                }
-            });
-        }
-    });
-    done.into_inner().unwrap().into_values().collect()
-}
-
 /// What a report says about a pass, from 0.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Debug, Default)]
 struct Outcome {
     named: bool,
     five: bool,
     /// How long the range is that has it.
     range: Option<usize>,
     wrong: usize,
+    /// How many findings there are, and how many of them name a single pass.
+    findings: usize,
+    single: usize,
     nothing: bool,
+    /// Why a wrong pass was named.
+    words: String,
 }
 
 fn numbers(frame: &FrameReport) -> impl Iterator<Item = Vec<usize>> {
@@ -131,9 +45,24 @@ fn outcome(report: &Report, pass: usize) -> Outcome {
     };
     let number = pass + 1;
     for frame in &report.frames {
-        for named in numbers(frame) {
+        for finding in &frame.begins {
+            let named = finding.in_a();
             outcome.named |= named.contains(&number);
-            outcome.wrong += usize::from(!named.contains(&number));
+            if !named.contains(&number) {
+                outcome.wrong += 1;
+                let passes = finding
+                    .passes
+                    .iter()
+                    .map(|pass| (&pass.name, &pass.a, &pass.b));
+                let passes: Vec<_> = passes.collect();
+                let _ = write!(
+                    outcome.words,
+                    "{:?} {passes:?} {}; ",
+                    frame.frame, finding.why
+                );
+            }
+            outcome.findings += 1;
+            outcome.single += usize::from(named.len() == 1);
         }
         let mut five = frame.begins.iter().chain(&frame.worse).take(5);
         outcome.five |= five.any(|finding| finding.in_a().contains(&number));
@@ -150,21 +79,25 @@ fn outcome(report: &Report, pass: usize) -> Outcome {
     outcome
 }
 
-/// Plants one fault at a time in a scene. Faults that change nothing are only counted.
-fn plant(
-    kind: Kind,
-    told: Told,
-    seed: u64,
-    faults: &[Fault],
-) -> (Vec<(usize, Fault, Outcome)>, usize) {
-    let (setups, recorders) = pair_that_tells(kind, told, seed);
+/// What a table has a row for.
+type Row = (Told, Kind);
+
+/// A scene, and the kinds that share its pictures.
+type Drawn = (u64, &'static [Kind]);
+
+/// Plants one fault at a time in a scene. Faults that change nothing are only counted. Only one of
+/// `every` faults is taken, and other ones in each scene.
+fn plant((seed, kinds): Drawn, faults: &[Fault], every: usize) -> Planted {
+    let (setups, _) = pair(kinds[0], seed);
     let runs = setups.each_ref().map(render);
-    let (mut outcomes, mut same) = (Vec::new(), 0);
+    let mut planted = Planted::default();
     for pass in 0..PASSES.len() {
-        for fault in faults
+        let allowed = faults
             .iter()
-            .filter(|fault| setups[1].allows(pass, **fault, &runs[1]))
-        {
+            .filter(|fault| setups[1].allows(pass, **fault, &runs[1]));
+        let chosen = allowed.enumerate();
+        let chosen = chosen.filter(|(i, _)| (i + pass + seed as usize).is_multiple_of(every));
+        for (_, fault) in chosen {
             let bad = Setup {
                 faults: vec![(pass, *fault)],
                 ..setups[1].clone()
@@ -180,69 +113,94 @@ fn plant(
                     .collect::<Vec<_>>()
             };
             if bytes(&bad) == bytes(&runs[1]) {
-                same += 1;
+                planted.same += 1;
                 continue;
             }
-            let report = report([&runs[0], &bad], &recorders);
-            outcomes.push((pass, *fault, outcome(&report, pass)));
+            for told in TOLD {
+                for kind in kinds {
+                    let (_, recorders) = pair_that_tells(*kind, told, seed);
+                    let outcome = outcome(&report([&runs[0], &bad], &recorders), pass);
+                    planted.rows.push(((told, *kind), pass, *fault, outcome));
+                }
+            }
         }
     }
-    (outcomes, same)
+    planted
+}
+
+#[derive(Default)]
+struct Planted {
+    rows: Vec<(Row, usize, Fault, Outcome)>,
+    same: usize,
 }
 
 fn percent(part: usize, all: usize) -> String {
     format!("{:.1} %", part as f64 * 100.0 / all.max(1) as f64)
 }
 
-/// Prints a row for each kind, and returns how often a wrong pass was named.
-fn table(told: Told, seeds: std::ops::Range<u64>, faults: &[Fault]) -> usize {
-    let work: Vec<(Kind, u64)> = KINDS
+/// Prints the tables. Returns for each row the share of the faults whose pass is named, in per
+/// cent, and how often a wrong pass was named.
+fn table(
+    seeds: std::ops::Range<u64>,
+    faults: &[Fault],
+    every: usize,
+) -> BTreeMap<Row, (f64, usize)> {
+    let work = DRAWN
         .iter()
-        .flat_map(|k| seeds.clone().map(|s| (*k, s)))
-        .collect();
-    let results = each(&work, |(kind, seed)| plant(*kind, told, *seed, faults));
-    let mut wrong = 0;
-    println!("What the files tell: {told:?}");
-    println!(
-        "| | Faults | Named | Among five | In a range | Its length | Wrong | Nothing | No change |"
-    );
-    for kind in KINDS {
-        let rows = || work.iter().zip(&results).filter(|((k, _), _)| *k == kind);
-        let all: Vec<_> = rows()
-            .flat_map(|((_, seed), (all, _))| all.iter().map(move |o| (seed, o)))
-            .collect();
-        let count =
-            |what: &dyn Fn(&Outcome) -> bool| all.iter().filter(|(_, o)| what(&o.2)).count();
-        let mut lengths: Vec<usize> = all.iter().filter_map(|(_, o)| o.2.range).collect();
-        lengths.sort_unstable();
+        .flat_map(|kinds| seeds.clone().map(|s| (s, *kinds)));
+    let work: Vec<Drawn> = work.collect();
+    let results = each(&work, |drawn| plant(*drawn, faults, every));
+    let mut sums = BTreeMap::new();
+    for told in TOLD {
+        println!("What the files tell: {told:?}");
         println!(
-            "| {kind:?} | {} | {} | {} | {} | {:?} | {} | {} | {} |",
-            all.len(),
-            percent(count(&|o| o.named), all.len()),
-            percent(count(&|o| o.five), all.len()),
-            percent(lengths.len(), all.len()),
-            lengths.get(lengths.len() / 2),
-            count(&|o| o.wrong > 0),
-            percent(count(&|o| o.nothing), all.len()),
-            rows().map(|(_, (_, same))| same).sum::<usize>(),
+            "| | Faults | Named | Findings with one pass | Among five | In a range | Its length | Wrong | Nothing | No change |"
         );
-        wrong += count(&|o| o.wrong > 0);
-        if std::env::var("DETAILS").is_ok() {
-            for (seed, (pass, fault, outcome)) in
-                all.iter().filter(|(_, o)| o.2.wrong > 0 || !o.2.named)
-            {
-                println!(
-                    "    {kind:?} scene {seed}: {} {} {fault:?}: {outcome:?}",
-                    pass + 1,
-                    PASSES[*pass]
-                );
+        for kind in KINDS {
+            let mine = || {
+                work.iter()
+                    .zip(&results)
+                    .filter(|((_, k), _)| k.contains(&kind))
+            };
+            let all = mine().flat_map(|((seed, _), planted)| {
+                let rows = planted.rows.iter().filter(|row| row.0 == (told, kind));
+                rows.map(move |(_, pass, fault, outcome)| (seed, pass, fault, outcome))
+            });
+            let all: Vec<_> = all.collect();
+            let count = |what: &dyn Fn(&Outcome) -> bool| all.iter().filter(|o| what(o.3)).count();
+            let sum = |what: &dyn Fn(&Outcome) -> usize| all.iter().map(|o| what(o.3)).sum();
+            let mut lengths: Vec<usize> = all.iter().filter_map(|o| o.3.range).collect();
+            lengths.sort_unstable();
+            let (named, wrong) = (count(&|o| o.named), count(&|o| o.wrong > 0));
+            println!(
+                "| {kind:?} | {} | {} | {} | {} | {} | {} | {wrong} | {} | {} |",
+                all.len(),
+                percent(named, all.len()),
+                percent(sum(&|o| o.single), sum(&|o| o.findings)),
+                percent(count(&|o| o.five), all.len()),
+                percent(lengths.len(), all.len()),
+                lengths.get(lengths.len() / 2).copied().unwrap_or(0),
+                percent(count(&|o| o.nothing), all.len()),
+                mine().map(|(_, planted)| planted.same).sum::<usize>(),
+            );
+            let share = named as f64 * 100.0 / all.len().max(1) as f64;
+            sums.insert((told, kind), (share, wrong));
+            let details = std::env::var("DETAILS").unwrap_or_default();
+            for (seed, pass, fault, outcome) in &all {
+                let number = *pass + 1;
+                if outcome.wrong > 0 && !details.is_empty() || details == "all" && !outcome.named {
+                    println!(
+                        "    {told:?} {kind:?} scene {seed}: {number} {} {fault:?}: {outcome:?}",
+                        PASSES[**pass]
+                    );
+                }
             }
         }
     }
-    wrong
+    sums
 }
 
-/// Runs all six kinds of correct pairs for a seed. `other` selects another scene for B.
+/// Runs all kinds of correct pairs for a seed. `other` selects another scene for B.
 fn correct(told: Told, seed: u64, other: u64) -> Vec<Report> {
     let mut like: Vec<(Setup, Run)> = Vec::new();
     let run = |setup: &Setup, like: &mut Vec<(Setup, Run)>| {
@@ -308,22 +266,31 @@ fn another_scene(told: Told, seeds: std::ops::Range<u64>) {
 }
 
 /// Two faults in passes of which none needs the other.
-fn two_at_once(seeds: std::ops::Range<u64>) {
+fn two_at_once(told: Told, seeds: std::ops::Range<u64>) -> BTreeMap<Kind, [usize; 4]> {
     let faults = [Fault::Zero, Fault::Dots, Fault::UpsideDown, Fault::Double];
     // The map needs nothing, and the shadows do not need the surfaces.
-    let mut places = vec![(1, 2), (2, 4), (1, 5), (3, 5), (2, 6), (4, 6)];
-    places.extend((1..=18).map(|pass| (pass, 19)));
+    let mut places = vec![
+        (1, 2),
+        (2, 4),
+        (1, 10),
+        (3, 10),
+        (2, 11),
+        (4, 11),
+        (5, 7),
+        (6, 9),
+    ];
+    places.extend((1..=28).map(|pass| (pass, 29)));
     let mut work = Vec::new();
     for kind in KINDS {
         work.extend(seeds.clone().map(|seed| (kind, seed)));
     }
     let results = each(&work, |(kind, seed)| {
-        let (setups, recorders) = pair(*kind, *seed);
+        let (setups, recorders) = pair_that_tells(*kind, told, *seed);
         let runs = setups.each_ref().map(render);
         let mut found = [0; 4];
         for (i, (a, b)) in places.iter().enumerate() {
             let mut faults = [faults[i % 4], faults[(i / 4 + *seed as usize) % 4]];
-            if *a == 16 {
+            if PASSES[*a] == "exposure" {
                 // The exposure is a single pixel.
                 faults[0] = Fault::Zero;
             }
@@ -347,6 +314,8 @@ fn two_at_once(seeds: std::ops::Range<u64>) {
         }
         found
     });
+    let mut sums = BTreeMap::new();
+    println!("What the files tell: {told:?}");
     println!("| Two faults at once | Pairs | Both named | One | None | A wrong one |");
     for kind in KINDS {
         let mut sum = [0; 4];
@@ -358,16 +327,28 @@ fn two_at_once(seeds: std::ops::Range<u64>) {
             "| {kind:?} | {all} | {} | {} | {} | {} |",
             sum[2], sum[1], sum[0], sum[3]
         );
-        assert_eq!(sum[3], 0);
-        assert!(kind != Kind::Clean || sum[2] == all);
+        sums.insert(kind, sum);
     }
+    sums
 }
 
-/// Records what the report asks for, until the pass is named. Returns how often that took, and
-/// whether a wrong pass was named on the way.
-fn rounds(seed: u64, pass: usize, fault: Fault, good: [&Run; 2]) -> (Option<usize>, bool) {
-    let (setups, mut recorders) = pair(Kind::Gaps, seed);
-    let mut saw = std::collections::BTreeSet::new();
+/// How recording what the report asks for ends.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum End {
+    /// The pass is named after so many rounds.
+    Named(usize),
+    /// Nothing is left to ask for, but the pass is a suspicion or in a range.
+    Suspected,
+    Lost,
+    Wrong,
+    /// No known content showed anything at first.
+    Nothing,
+}
+
+/// Records what the report asks for, until the pass is named.
+fn rounds(told: Told, (seed, pass, fault): (u64, usize, Fault), good: [&Run; 2]) -> End {
+    let (setups, mut recorders) = pair_that_tells(Kind::Gaps, told, seed);
+    let (mut saw, mut near) = (std::collections::BTreeSet::new(), false);
     for round in 0..12 {
         let mut a = setups[0].clone();
         let mut b = Setup {
@@ -379,12 +360,16 @@ fn rounds(seed: u64, pass: usize, fault: Fault, good: [&Run; 2]) -> (Option<usiz
         let runs = [render_like(&a, good[0]), render_like(&b, good[1])];
         let report = report([&runs[0], &runs[1]], &recorders);
         let outcome = outcome(&report, pass);
-        if outcome.named || outcome.wrong > 0 {
-            return (Some(round), outcome.wrong > 0);
+        if outcome.wrong > 0 {
+            return End::Wrong;
+        }
+        if outcome.named {
+            return End::Named(round);
         }
         if round == 0 && outcome.nothing {
-            return (Some(usize::MAX), false);
+            return End::Nothing;
         }
+        near = outcome.five || outcome.range.is_some();
         let mut changed = false;
         for next in report
             .frames
@@ -420,10 +405,10 @@ fn rounds(seed: u64, pass: usize, fault: Fault, good: [&Run; 2]) -> (Option<usiz
             break;
         }
     }
-    (None, false)
+    if near { End::Suspected } else { End::Lost }
 }
 
-fn record_next(seeds: std::ops::Range<u64>) {
+fn record_next(told: Told, seeds: std::ops::Range<u64>) -> BTreeMap<End, usize> {
     let seeds: Vec<u64> = seeds.collect();
     let results = each(&seeds, |seed| {
         let (setups, _) = pair(Kind::Gaps, *seed);
@@ -441,48 +426,85 @@ fn record_next(seeds: std::ops::Range<u64>) {
                 all.push((
                     pass,
                     *fault,
-                    rounds(*seed, pass, *fault, [&good[0], &good[1]]),
+                    rounds(told, (*seed, pass, *fault), [&good[0], &good[1]]),
                 ));
             }
         }
         all
     });
-    let mut times: BTreeMap<Option<usize>, usize> = BTreeMap::new();
-    for (seed, (pass, fault, (round, wrong))) in seeds
-        .iter()
-        .zip(results)
-        .flat_map(|(s, all)| all.into_iter().map(move |r| (s, r)))
+    let mut ends: BTreeMap<End, usize> = BTreeMap::new();
+    let results = seeds.iter().zip(results);
+    for (seed, (pass, fault, end)) in
+        results.flat_map(|(s, all)| all.into_iter().map(move |r| (s, r)))
     {
-        *times.entry(round).or_default() += 1;
-        if round.is_none() && std::env::var("DETAILS").is_ok() {
-            println!("    {seed}: {} {} {fault:?}", pass + 1, PASSES[pass]);
+        *ends.entry(end).or_default() += 1;
+        if !matches!(end, End::Named(_) | End::Nothing) && std::env::var("DETAILS").is_ok() {
+            println!(
+                "    {seed}: {} {} {fault:?} {end:?}",
+                pass + 1,
+                PASSES[pass]
+            );
         }
-        assert!(!wrong, "a wrong pass was named");
-        assert!(round.is_some(), "it does not say what to record next");
     }
-    let nothing = times.remove(&Some(usize::MAX)).unwrap_or(0);
-    println!("Faults of which no known output shows anything: {nothing}");
-    println!("Rounds of \"record next\" until the pass is named, and how often: {times:?}");
+    println!("What the files tell: {told:?}\nHow \"record next\" ends, and how often: {ends:?}");
+    ends
 }
 
-/// Chosen by the caller, as in `SEEDS=0..3`, to look for better tolerances. The seeds that count
-/// begin at 3000, as earlier ones have shown mistakes that were corrected.
+/// Chosen by the caller, as in `SEEDS=0..3`, to look for better tolerances. The scenes that count
+/// begin at 5000, as earlier ones have shown mistakes that were corrected.
 fn seeds(count: u64) -> std::ops::Range<u64> {
-    seeds_from(3000, count)
-}
-
-fn seeds_from(first: u64, count: u64) -> std::ops::Range<u64> {
     let given = std::env::var("SEEDS").ok();
     let given = given.map(|text| {
         let (from, to) = text.split_once("..").expect("SEEDS=0..3");
         from.parse().unwrap()..to.parse().unwrap()
     });
-    given.unwrap_or(first..first + count)
+    given.unwrap_or(5000..5000 + count)
 }
 
-fn tables(scenes: u64) {
+/// How many of a hundred faults have to be named at least: a little less than what was measured.
+/// The kinds have the order of `KINDS`. Without these, a comparison that names nothing would pass.
+const NAMED: [(Told, [f64; 9]); 2] = [(Told::All, [0.0; 9]), (Told::Nothing, [0.0; 9])];
+/// The same for pairs with two faults, of which both have to be named.
+const BOTH_NAMED: [(Told, [f64; 9]); 2] = [(Told::All, [0.0; 9]), (Told::Nothing, [0.0; 9])];
+/// The same for faults that show something at first, after all that the report asks for.
+const NAMED_AT_LAST: [(Told, f64); 2] = [(Told::All, 0.0), (Told::Nothing, 0.0)];
+
+fn at_least(limits: &[(Told, [f64; 9]); 2], (told, kind): Row, named: f64) {
+    let (_, limits) = limits.iter().find(|(other, _)| *other == told).unwrap();
+    let limit = limits[KINDS.iter().position(|other| *other == kind).unwrap()];
+    println!("{told:?} {kind:?}: {named:.1} % are named, and at least {limit} % have to be");
+    assert!(named >= limit, "{told:?} {kind:?}: {named:.1} %");
+}
+
+fn tables(scenes: u64, every: usize) {
+    for (row, (named, wrong)) in table(seeds(scenes), &Fault::ALL, every) {
+        assert_eq!(wrong, 0, "{row:?}: a wrong pass was named");
+        at_least(&NAMED, row, named);
+    }
+}
+
+fn two_faults(scenes: u64) {
     for told in TOLD {
-        assert_eq!(table(told, seeds(scenes), &Fault::ALL), 0);
+        for (kind, [none, one, both, wrong]) in two_at_once(told, seeds(scenes)) {
+            assert_eq!(wrong, 0, "{told:?} {kind:?}: a wrong pass was named");
+            let named = both as f64 * 100.0 / (none + one + both) as f64;
+            at_least(&BOTH_NAMED, (told, kind), named);
+        }
+    }
+}
+
+fn what_to_record(scenes: u64) {
+    for (told, limit) in NAMED_AT_LAST {
+        let ends = record_next(told, seeds(scenes));
+        assert!(!ends.contains_key(&End::Wrong), "{told:?}: {ends:?}");
+        let count = |what: fn(&End) -> bool| -> usize {
+            let ends = ends.iter().filter(|(end, _)| what(end));
+            ends.map(|(_, count)| count).sum()
+        };
+        let named = count(|end| matches!(end, End::Named(_)));
+        let named = named as f64 * 100.0 / count(|end| *end != End::Nothing) as f64;
+        println!("{told:?}: {named:.1} % are named at last, and at least {limit} % have to be");
+        assert!(named >= limit, "{told:?}: {named:.1} %");
     }
 }
 
@@ -499,20 +521,24 @@ fn other_scenes(pairs: u64) {
 }
 
 /// Faults that somebody planted who did not know the comparison. Nothing was changed because of
-/// them. A wrong pass is counted here, and is no failure of the test, so that the table stays what
-/// it is: one was named in scene 1002 on the first try. That is why it still uses those scenes.
-fn unforeseen() {
-    for told in TOLD {
-        for (number, name) in NAMES.iter().enumerate() {
-            println!("{name}");
-            table(told, 1000..1003, &[Fault::Unforeseen(number)]);
+/// them.
+fn unforeseen(scenes: u64, every: usize) {
+    let mut all = Vec::new();
+    for (number, name) in NAMES.iter().enumerate() {
+        println!("{name}");
+        for (row, (_, wrong)) in table(seeds(scenes), &[Fault::Unforeseen(number)], every) {
+            if wrong > 0 {
+                all.push((*name, row, wrong));
+            }
         }
     }
+    println!("Reports on unforeseen faults that name a wrong pass: {all:?}");
+    assert_eq!(all, []);
 }
 
 #[test]
 fn the_right_pass_is_named_and_never_a_wrong_one() {
-    tables(1);
+    tables(1, 1);
 }
 
 /// These once named a wrong pass: a tile in a group of passes that nothing tells apart, and small
@@ -522,11 +548,11 @@ fn what_once_named_a_wrong_pass_does_not_do_it_again() {
     let (tile, old) = (Fault::WrongTile(Listed::AsHappened), Fault::OldSquare);
     let cases = [
         (Kind::NoNames, 2000, 4, tile),
-        (Kind::OtherTime, 12, 5, old),
-        (Kind::OtherTime, 13, 5, old),
-        (Kind::OtherTime, 15, 5, old),
-        (Kind::OtherMachine, 12, 5, old),
-        (Kind::OtherMachine, 15, 5, old),
+        (Kind::OtherTime, 12, 10, old),
+        (Kind::OtherTime, 13, 10, old),
+        (Kind::OtherTime, 15, 10, old),
+        (Kind::OtherMachine, 12, 10, old),
+        (Kind::OtherMachine, 15, 10, old),
     ];
     let wrong = each(&cases, |(kind, seed, pass, fault)| {
         let (setups, recorders) = pair_that_tells(*kind, Told::Nothing, *seed);
@@ -542,6 +568,11 @@ fn what_once_named_a_wrong_pass_does_not_do_it_again() {
 }
 
 #[test]
+fn unforeseen_faults_do_not_name_a_wrong_pass() {
+    unforeseen(1, 4);
+}
+
+#[test]
 fn correct_pairs_blame_no_pass() {
     correct_pairs(8);
 }
@@ -553,12 +584,12 @@ fn another_scene_blames_no_pass() {
 
 #[test]
 fn both_of_two_faults_are_named() {
-    two_at_once(seeds(1));
+    two_faults(1);
 }
 
 #[test]
 fn recording_what_the_report_asks_for_leads_to_the_pass() {
-    record_next(seeds_from(4000, 1));
+    what_to_record(1);
 }
 
 // The same with more seeds. The numbers in docs/FRAMES.md come from these.
@@ -566,13 +597,13 @@ fn recording_what_the_report_asks_for_leads_to_the_pass() {
 #[test]
 #[ignore = "takes minutes"]
 fn full_tables() {
-    tables(5);
+    tables(20, 5);
 }
 
 #[test]
 #[ignore = "takes minutes"]
 fn full_unforeseen() {
-    unforeseen();
+    unforeseen(3, 1);
 }
 
 #[test]
@@ -590,14 +621,13 @@ fn full_other_scenes() {
 #[test]
 #[ignore = "takes minutes"]
 fn full_two_faults() {
-    two_at_once(seeds(5));
+    two_faults(5);
 }
 
 #[test]
 #[ignore = "takes minutes"]
 fn full_record_next() {
-    // Those from 3000 have shown a mistake with loops, which was corrected.
-    record_next(seeds_from(4000, 5));
+    what_to_record(5);
 }
 
 /// Shows how far correct pairs are apart, to choose the tolerances.

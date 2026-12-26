@@ -1,7 +1,7 @@
 //! What two frames say about each pass, side by side.
 
 use crate::diff::{Diff, Located, State, Tolerance, compare as difference};
-use crate::matching::{Node, Slot, relative, slot};
+use crate::matching::{Node, Place, Slot, place, slot};
 use crate::read::{Constant, Frames, Inputs, Kind, Part, Pass, Read, Source, Write};
 use crate::report::PassNames;
 use std::collections::{BTreeMap, BTreeSet};
@@ -13,18 +13,40 @@ pub(crate) const NOTHING: &str = "nothing";
 pub(crate) struct Input {
     pub slot: String,
     pub texture: String,
-    /// The nodes that wrote it.
+    /// The nodes that wrote it, in this frame or in an earlier one.
     pub from: Vec<usize>,
+    /// If all of it was left by earlier frames that were compared: the nodes of this frame that
+    /// leave the same for the next one. A loop finds its own last turn with that.
+    pub back: BTreeSet<usize>,
+    /// What comes from outside: its number in B, and how it differs.
+    pub outside: Vec<(usize, State)>,
+    /// All of it was written by passes that were compared.
+    pub by_passes: bool,
     pub state: State,
     pub possible: bool,
-    /// It was left by an earlier frame.
-    pub earlier: bool,
     /// B gets something else there than A, although all of it is known. That is a mistake of this
     /// pass, or of a pass that is missing.
     pub wired: Option<Wired>,
     pub doubt: Option<String>,
     /// The state is that of what the pass saw, and not of what was written.
     pub seen: bool,
+    /// Both files say what the pass saw.
+    pub told: bool,
+}
+
+/// What a read or the old content of a write depends on, and which part of which texture it is.
+#[derive(Clone, Copy)]
+struct Asked<'a> {
+    inputs: &'a Inputs,
+    part: Option<(usize, &'a Part)>,
+}
+
+/// What came out for the sources of an input.
+struct Found {
+    state: State,
+    wired: Option<Wired>,
+    doubt: Option<String>,
+    outside: Vec<(usize, State)>,
 }
 
 impl Input {
@@ -48,6 +70,8 @@ pub(crate) struct Output {
     pub state: State,
     /// It was written to another place of the texture.
     pub moved: Option<String>,
+    /// Nobody knows whether it was written to the same place.
+    pub unclear: bool,
 }
 
 /// All that is known about a node.
@@ -90,7 +114,9 @@ impl Facts {
 
     /// Whether all outputs are known and none differs.
     pub fn good(&self) -> bool {
-        let good = |output: &Output| output.state.ratio().is_some() && !output.state.differs();
+        let good = |output: &Output| {
+            output.state.ratio().is_some() && !output.state.differs() && !output.unclear
+        };
         !self.outputs.is_empty() && self.outputs.iter().all(good) && !self.moved()
     }
 }
@@ -112,6 +138,8 @@ pub(crate) struct Frame<'a> {
     pub first: usize,
     /// How each content in B differs from its counterpart, for nodes with several passes.
     pub contents: BTreeMap<(usize, usize), State>,
+    /// The two frames do not have the same number.
+    pub other_number: bool,
 }
 
 pub(crate) fn show(value: &Constant) -> String {
@@ -177,6 +205,11 @@ impl<'a> Frame<'a> {
             .unwrap_or_else(|| format!("texture {}", texture.handle))
     }
 
+    /// The name of something that comes from outside in B.
+    pub fn outside_name(&self, number: usize) -> String {
+        self.texture(1, self.sides[1].outside[number].texture)
+    }
+
     fn located(&self, side: usize, source: Source) -> Located<'a> {
         let frames = self.sides[side];
         let (texture, part, content) = match source {
@@ -198,11 +231,20 @@ impl<'a> Frame<'a> {
     }
 
     fn compare(&self, a: Located<'_>, b: Located<'_>) -> State {
-        match difference(a, b, self.tolerance) {
+        self.strict(difference(a, b, self.tolerance))
+    }
+
+    /// What a comparison means if every byte counts. The last frame may have been judged without.
+    fn strict(&self, state: State) -> State {
+        match state {
             State::Unseen(diff) if self.exact && diff.equal_bytes == Some(false) => {
                 State::Differs(diff)
             }
-            State::Bytes if self.exact => State::Differs(Diff::default()),
+            State::Few(diff) if self.exact && diff.equal_bytes == Some(false) => {
+                State::Differs(diff)
+            }
+            // Every byte counts, and nobody has compared them.
+            State::Unseen(diff) if self.exact && diff.equal_bytes.is_none() => State::Few(diff),
             state => state,
         }
     }
@@ -259,11 +301,52 @@ impl<'a> Frame<'a> {
         self.compare(self.located(0, a), self.located(1, b))
     }
 
+    /// The texture and the part of it that has this content.
+    fn part(&self, side: usize, source: Source) -> (usize, &'a Part) {
+        let frames = self.sides[side];
+        match source {
+            Source::Pass(pass, write) => {
+                let write = &frames.passes[pass].writes[write];
+                (write.texture, &write.part)
+            }
+            Source::Outside(outside) => {
+                let outside = &frames.outside[outside];
+                (outside.texture, &outside.part)
+            }
+        }
+    }
+
+    /// Compares two parts. A frame with another number may be the turn of another part.
+    fn places(&self, a: (usize, &Part), b: (usize, &Part)) -> Place {
+        match place(self.sides, a, b) {
+            Place::Elsewhere if self.other_number => Place::Unclear,
+            place => place,
+        }
+    }
+
+    fn same_place(&self, a: Source, b: Source) -> bool {
+        self.places(self.part(0, a), self.part(1, b)) == Place::Same
+    }
+
+    /// Like [`Self::direct`], but only if both are the same part of their textures.
+    fn direct_there(&self, a: Source, b: Source) -> State {
+        if self.same_place(a, b) {
+            self.direct(a, b)
+        } else {
+            State::Unknown
+        }
+    }
+
     fn node(&self, side: usize, source: Source) -> Option<usize> {
         match source {
             Source::Pass(pass, _) => self.node_of[side][pass],
             Source::Outside(_) => None,
         }
+    }
+
+    fn by_passes(&self, side: usize, inputs: &Inputs) -> bool {
+        let mut sources = inputs.sources.iter();
+        inputs.described && sources.all(|source| self.node(side, *source).is_some())
     }
 
     /// Who wrote it, for the report.
@@ -290,22 +373,121 @@ impl<'a> Frame<'a> {
         match b {
             Source::Pass(pass, write) => {
                 let known = self.contents.get(&(pass, write)).cloned();
-                known.unwrap_or(State::Unknown)
+                known.map_or(State::Unknown, |state| self.strict(state))
             }
             Source::Outside(_) => {
                 let all = 0..self.sides[0].outside.len();
-                let states = all.map(|a| self.direct(Source::Outside(a), b));
+                let states = all.map(|a| self.direct_there(Source::Outside(a), b));
                 let best = states.min_by(|x, y| x.rank().partial_cmp(&y.rank()).expect("no NaN"));
                 best.filter(State::clean).unwrap_or(State::Unknown)
             }
         }
     }
 
+    /// Whether what one side has there is known, and like on the other side.
+    fn is_good(&self, side: usize, source: Source) -> bool {
+        let clean = |b: Source| self.own(b).clean();
+        match (side, source) {
+            (1, _) => clean(source),
+            (_, Source::Pass(pass, write)) => {
+                let node = self.node(0, source).map(|node| &self.nodes[node]);
+                let pair = node.and_then(Node::pair).filter(|(a, _)| *a == pass);
+                pair.is_some_and(|(_, b)| clean(Source::Pass(b, write)))
+            }
+            (_, Source::Outside(_)) => {
+                let mut all = (0..self.sides[1].outside.len()).map(Source::Outside);
+                all.any(|b| self.direct_there(source, b).clean())
+            }
+        }
+    }
+
+    /// Whether a pass that only one side has gets what is read directly on the other side.
+    /// Otherwise the reader has just taken something else.
+    fn stands_between(&self, node: usize, a: Source, b: Source) -> bool {
+        let side = usize::from(self.nodes[node].a.is_empty());
+        let other = [b, a][side];
+        let same = |source: &Source| match (*source, other) {
+            (Source::Pass(_, i), Source::Pass(_, j)) => {
+                i == j && self.node(side, *source) == self.node(1 - side, other)
+            }
+            (Source::Outside(_), Source::Outside(_)) => {
+                let [x, y] = [[*source, other], [other, *source]][side];
+                self.direct_there(x, y).clean()
+            }
+            _ => false,
+        };
+        self.nodes[node].side(side).iter().any(|pass| {
+            let pass = self.pass(side, *pass);
+            let old = pass.writes.iter().map(|write| &write.old);
+            let mut inputs = pass.reads.iter().map(|read| &read.inputs).chain(old);
+            inputs.any(|inputs| inputs.sources.iter().any(same))
+        })
+    }
+
+    /// Whether everything that a pass gets is known and good. Only one side has this pass.
+    fn gets_good(&self, node: usize) -> bool {
+        let side = usize::from(self.nodes[node].a.is_empty());
+        self.nodes[node].side(side).iter().all(|pass| {
+            let pass = self.pass(side, *pass);
+            let old = pass.writes.iter().filter(|write| write.keeps_old);
+            let reads = pass.reads.iter().filter(|read| read.texture.is_some());
+            let mut inputs = reads.map(|read| &read.inputs).chain(old.map(|w| &w.old));
+            pass.complete
+                && inputs.all(|inputs| {
+                    inputs.described
+                        && inputs.overwritten.is_none()
+                        && inputs.sources.iter().all(|s| self.is_good(side, *s))
+                })
+        })
+    }
+
+    /// Whether both sides ask for the same texture, and only the pass that wrote it last is
+    /// another one. Then who reads it is not to blame.
+    fn same_texture(&self, a: Asked<'_>, b: Asked<'_>, lost: &[Source], rest: &[Source]) -> bool {
+        let (Some(x), Some(y)) = (a.part, b.part) else {
+            return false;
+        };
+        if self.places(x, y) != Place::Same {
+            return false;
+        }
+        let texture = [x.0, y.0];
+        let one = lost.len() + rest.len();
+        if a.inputs.sources.len() + b.inputs.sources.len() > one {
+            return true;
+        }
+        // The other side has the pass, too, and there it writes what is read here.
+        let writes = |side: usize, source: &Source| {
+            let node = self.node(side, *source).map(|node| &self.nodes[node]);
+            let passes = node.map(|node| node.side(1 - side)).unwrap_or_default();
+            let same = |pass: &usize| match *source {
+                Source::Pass(_, i) => self.pass(1 - side, *pass).writes.get(i),
+                Source::Outside(_) => None,
+            };
+            let mut writes = passes.iter().filter_map(same);
+            writes.any(|write| write.texture == texture[1 - side])
+        };
+        lost.iter().any(|x| writes(0, x)) || rest.iter().any(|y| writes(1, y))
+    }
+
+    fn origins(&self, side: usize, sources: &[Source]) -> String {
+        let names = sources.iter().map(|source| self.origin(side, *source));
+        let names: Vec<String> = names.collect();
+        if names.is_empty() {
+            "nothing more".to_owned()
+        } else {
+            names.join(" and ")
+        }
+    }
+
     /// Compares what a pass gets in both frames.
-    fn sources(&self, a: &Inputs, b: &Inputs) -> (State, Option<Wired>, Option<String>) {
-        let mut state = State::Equal;
-        let (mut wired, mut doubt) = (None, None);
-        let mut rest: Vec<Source> = b.sources.clone();
+    fn sources(&self, a: Asked<'_>, b: Asked<'_>) -> Found {
+        let mut found = Found {
+            state: State::Equal,
+            wired: None,
+            doubt: None,
+            outside: Vec::new(),
+        };
+        let mut rest: Vec<Source> = b.inputs.sources.clone();
         let mut lost = Vec::new();
         let same = |a: Source, b: Source| match (a, b) {
             (Source::Pass(_, i), Source::Pass(_, j)) => {
@@ -314,93 +496,151 @@ impl<'a> Frame<'a> {
             (Source::Outside(_), Source::Outside(_)) => true,
             _ => false,
         };
-        for x in &a.sources {
-            let Some(at) = rest.iter().position(|y| same(*x, *y)) else {
+        for x in &a.inputs.sources {
+            let there = |y: &Source| same(*x, *y) && self.same_place(*x, *y);
+            let at = rest.iter().position(there);
+            let Some(at) = at.or_else(|| rest.iter().position(|y| same(*x, *y))) else {
                 lost.push(*x);
                 continue;
             };
             let y = rest.remove(at);
             let single = |node: usize| self.nodes[node].pair().is_some();
-            let one = match self.node(0, *x) {
-                Some(node) if !single(node) => self.own(y),
-                _ => self.direct(*x, y),
-            };
-            state = state.worse(one);
-        }
-        // What is left was written by other passes. That matters only if the content differs.
-        if let ([x], [y]) = (lost.as_slice(), rest.as_slice()) {
-            let direct = self.direct(*x, *y);
-            if direct.clean() {
-                return (state.worse(direct), None, None);
-            }
-        }
-        if !lost.is_empty() || !rest.is_empty() {
-            let certain = |side: usize, source: &Source| match self.node(side, *source) {
-                Some(node) => self.nodes[node].certain,
-                None => matches!(source, Source::Outside(_)),
-            };
-            if lost.iter().all(|x| certain(0, x)) && rest.iter().all(|y| certain(1, y)) {
-                let alone = |side: usize, sources: &[Source]| {
-                    let nodes = sources.iter().filter_map(|source| self.node(side, *source));
-                    let mut alone =
-                        nodes.filter(|node| self.nodes[*node].side(1 - side).is_empty());
-                    alone.next()
-                };
-                let instead = alone(0, &lost).or_else(|| alone(1, &rest));
-                for y in &rest {
-                    if instead.is_none() || self.node(1, *y) != instead {
-                        state = state.worse(self.own(*y));
+            let one = match (self.node(0, *x), y) {
+                (Some(node), _) if single(node) => self.own(y),
+                (Some(_), _) => {
+                    // Nothing tells the passes of a group apart, but here both are read in the
+                    // same way. If they are not alike, two of them may be exchanged.
+                    let (direct, own) = (self.direct_there(*x, y), self.own(y));
+                    if direct.clean() || !own.clean() {
+                        own
+                    } else {
+                        found.doubt = Some(
+                            "it was written by one of several passes that nothing tells apart, \
+                             and perhaps by another one than in A"
+                                .to_owned(),
+                        );
+                        State::Unknown
                     }
                 }
-                let list = |side: usize, sources: &[Source]| {
-                    let names = sources.iter().map(|source| self.origin(side, *source));
-                    let names: Vec<String> = names.collect();
-                    if names.is_empty() {
-                        "nothing more".to_owned()
-                    } else {
-                        names.join(" and ")
-                    }
-                };
-                let text = format!("in A it reads {}, in B {}", list(0, &lost), list(1, &rest));
-                wired = Some(Wired { text, instead });
-            } else {
-                state = State::Unknown;
-                doubt = Some("it is not certain that both sides read the same there".to_owned());
-            }
+                (None, Source::Outside(number)) => {
+                    let state = self.direct_there(*x, y);
+                    found.outside.push((number, state.clone()));
+                    state
+                }
+                (None, _) => State::Unknown,
+            };
+            found.state = found.state.worse(one);
         }
-        match (a.overwritten, b.overwritten) {
-            (None, Some(pass)) => {
-                let pass = self.pass(1, pass);
-                let name = pass
-                    .name
-                    .as_ref()
-                    .map_or(String::new(), |name| format!(" \"{name}\""));
+        // What is left was written by other passes. That matters only if the content differs.
+        let direct = match (lost.as_slice(), rest.as_slice()) {
+            ([], []) => State::Equal,
+            ([x], [y]) => self.direct_there(*x, *y),
+            _ => State::Unknown,
+        };
+        if direct.clean() {
+            found.state = found.state.worse(direct);
+        } else {
+            self.others(a, b, (&lost, &rest), &direct, &mut found);
+        }
+        match (a.inputs.overwritten, b.inputs.overwritten) {
+            (None, Some(source)) => {
+                let who = match source {
+                    Source::Pass(pass, _) => {
+                        let pass = self.pass(1, pass);
+                        let name = pass
+                            .name
+                            .as_ref()
+                            .map_or(String::new(), |name| format!(" \"{name}\""));
+                        format!("pass {}{name}", pass.number)
+                    }
+                    Source::Outside(_) => "something from outside".to_owned(),
+                };
+                let texture = self.texture(1, self.part(1, source).0);
                 let text = format!(
-                    "in B, pass {}{name} wrote another texture into the same memory before this \
-                     pass read it",
-                    pass.number
+                    "in B, {who} wrote another texture, {texture}, into the same memory before \
+                     this pass read it"
                 );
-                wired = Some(Wired {
-                    text,
-                    instead: None,
-                });
+                match &mut found.wired {
+                    Some(wired) => wired.text = format!("{text}; {}", wired.text),
+                    None => {
+                        found.wired = Some(Wired {
+                            text,
+                            instead: None,
+                        });
+                    }
+                }
             }
             (Some(_), _) => {
-                state = State::Unknown;
-                doubt = Some("the memory was overwritten before it was read, in A, too".to_owned());
+                found.state = State::Unknown;
+                found.doubt =
+                    Some("the memory was overwritten before it was read, in A, too".to_owned());
             }
             (None, None) => {}
         }
-        if !a.described || !b.described {
-            state = state.worse(State::Unknown);
-            let side = match (a.described, b.described) {
+        if !a.inputs.described || !b.inputs.described {
+            found.state = found.state.worse(State::Unknown);
+            let side = match (a.inputs.described, b.inputs.described) {
                 (false, false) => "on both sides",
                 (false, true) => "in A",
                 _ => "in B",
             };
-            doubt = Some(format!("nobody says who wrote it {side}"));
+            found.doubt = Some(format!("nobody says who wrote it {side}"));
         }
-        (state, wired, doubt)
+        found
+    }
+
+    /// Judges sources that belong to other passes than on the other side, and whose content is
+    /// not known to be the same.
+    fn others(
+        &self,
+        a: Asked<'_>,
+        b: Asked<'_>,
+        (lost, rest): (&[Source], &[Source]),
+        direct: &State,
+        found: &mut Found,
+    ) {
+        let certain = |side: usize, source: &Source| match self.node(side, *source) {
+            Some(node) => self.nodes[node].certain,
+            None => matches!(source, Source::Outside(_)),
+        };
+        let mut doubt = |text: String| {
+            found.state = found.state.clone().worse(State::Unknown);
+            found.doubt = Some(text);
+        };
+        if !lost.iter().all(|x| certain(0, x)) || !rest.iter().all(|y| certain(1, y)) {
+            return doubt("it is not certain that both sides read the same there".to_owned());
+        }
+        let alone = |side: usize, sources: &[Source]| {
+            let nodes = sources.iter().filter_map(|source| self.node(side, *source));
+            let mut alone = nodes.filter(|node| self.nodes[*node].side(1 - side).is_empty());
+            alone.next()
+        };
+        let instead = alone(0, lost).or_else(|| alone(1, rest));
+        let texts = [self.origins(0, lost), self.origins(1, rest)];
+        let text = format!("in A it reads {}, in B {}", texts[0], texts[1]);
+        if let Some(node) = instead {
+            // The pass that only one side has is the reason only if it got the right content, and
+            // left another one than there is on the other side.
+            let between = match (lost, rest) {
+                ([x], [y]) => self.stands_between(node, *x, *y),
+                _ => false,
+            };
+            if !direct.differs() || !between || !self.gets_good(node) {
+                return doubt(format!(
+                    "{text}. Only one side has one of these passes, and nobody knows whether that \
+                     changed anything"
+                ));
+            }
+        } else if self.same_texture(a, b, lost, rest) {
+            return doubt(format!(
+                "both sides read the same texture, but another pass wrote it last: {text}"
+            ));
+        } else {
+            for y in rest {
+                found.state = found.state.clone().worse(self.own(*y));
+            }
+        }
+        found.wired = Some(Wired { text, instead });
     }
 
     /// Which reads of two passes belong together. The second list has those that are only on one
@@ -441,7 +681,7 @@ impl<'a> Frame<'a> {
         (pairs, singles)
     }
 
-    fn input(&self, slot: String, a: &'a Read, b: &'a Read) -> Input {
+    fn input(&self, slot: String, a: &'a Read, b: &'a Read, writers: &Writers) -> Input {
         let texture = |side: usize, read: &Read| read.texture.map(|t| self.texture(side, t));
         let name = texture(0, a)
             .or_else(|| texture(1, b))
@@ -450,74 +690,66 @@ impl<'a> Frame<'a> {
             slot,
             texture: name,
             from: Vec::new(),
+            by_passes: self.by_passes(0, &a.inputs) && self.by_passes(1, &b.inputs),
+            back: self.left_for_next([Some(a), Some(b)], writers),
+            outside: Vec::new(),
             state: State::Unknown,
             possible: a.possible || b.possible,
-            earlier: a.last_frame || b.last_frame,
+            told: a.content.is_some() && b.content.is_some(),
             wired: None,
             doubt: None,
             seen: false,
         };
         for (side, read) in [(0, a), (1, b)] {
-            input.from.extend(
-                read.inputs
-                    .sources
-                    .iter()
-                    .filter_map(|s| self.node(side, *s)),
-            );
+            let sources = read.inputs.sources.iter();
+            input
+                .from
+                .extend(sources.filter_map(|s| self.node(side, *s)));
         }
-        let old = input.from.iter().any(|node| *node < self.first);
-        input.earlier |= old;
+        let wired = |text: String| {
+            Some(Wired {
+                text,
+                instead: None,
+            })
+        };
         match (a.texture, b.texture) {
             (None, None) => input.state = State::Equal,
             (Some(_), None) => {
                 input.state = State::Equal;
-                let text = format!("{} is empty in B, but not in A", input.place());
-                input.wired = Some(Wired {
-                    text,
-                    instead: None,
-                });
+                input.wired = wired(format!("{} is empty in B, but not in A", input.place()));
             }
             (None, Some(_)) => {
-                input.state = b
-                    .inputs
-                    .sources
-                    .iter()
-                    .fold(State::Equal, |s, y| s.worse(self.own(*y)));
-                let text = format!("{} is empty in A, but not in B", input.place());
-                input.wired = Some(Wired {
-                    text,
-                    instead: None,
-                });
+                let sources = b.inputs.sources.iter();
+                input.state = sources.fold(State::Equal, |s, y| s.worse(self.own(*y)));
+                if !b.inputs.described {
+                    input.state = State::Unknown;
+                    input.doubt = Some("nobody says who wrote it in B".to_owned());
+                }
+                input.wired = wired(format!("{} is empty in A, but not in B", input.place()));
             }
             (Some(x), Some(y)) => {
-                (input.state, input.wired, input.doubt) = self.sources(&a.inputs, &b.inputs);
-                // What the pass saw there counts more than what was written.
-                if let (Some(_), Some(_)) = (&a.content, &b.content) {
-                    let located = |side: usize, texture: usize, read: &'a Read| {
-                        let texture = &self.sides[side].textures[texture];
-                        Located {
-                            content: read.content.as_ref(),
-                            size: read.part.area(texture.size).map(|[_, _, w, h]| [w, h]),
-                            format: texture.format.as_deref(),
-                        }
-                    };
-                    let seen = self.compare(located(0, x, a), located(1, y, b));
-                    if !matches!(seen, State::Unknown) {
-                        input.doubt = None;
-                        if seen.clean() {
-                            input.wired = None;
-                        }
-                        let text = "it saw something else there than what was written, so another \
-                                    texture is bound, or the content was overwritten";
-                        if input.wired.is_none() && seen.differs() && input.state.clean() {
-                            input.wired = Some(Wired {
-                                text: format!("{}: {text}", input.place()),
-                                instead: None,
-                            });
-                        } else if input.wired.is_none() {
-                            input.state = seen;
-                            input.seen = true;
-                        }
+                let asked = |texture: usize, read: &'a Read| Asked {
+                    inputs: &read.inputs,
+                    part: Some((texture, &read.part)),
+                };
+                let found = self.sources(asked(x, a), asked(y, b));
+                (input.state, input.wired, input.doubt) = (found.state, found.wired, found.doubt);
+                input.outside = found.outside;
+                match self.places((x, &a.part), (y, &b.part)) {
+                    Place::Same => self.saw((x, a), (y, b), &mut input),
+                    Place::Elsewhere if input.wired.is_none() => {
+                        let words = [
+                            self.part_words(0, x, &a.part),
+                            self.part_words(1, y, &b.part),
+                        ];
+                        input.wired =
+                            wired(format!("it reads {} in A, but {} in B", words[0], words[1]));
+                    }
+                    Place::Elsewhere => {}
+                    Place::Unclear => {
+                        input.state = input.state.worse(State::Unknown);
+                        input.doubt =
+                            Some("nobody knows whether both sides read the same part".to_owned());
                     }
                 }
             }
@@ -525,45 +757,123 @@ impl<'a> Frame<'a> {
         input
     }
 
-    /// Whether a write goes to another place of the texture than in A.
-    fn moved(&self, a: &Pass, b: &Pass, i: usize) -> Option<String> {
-        let place = |side: usize, pass: &Pass| {
-            let write = &pass.writes[i];
-            relative(self.sides[side], write.texture, &write.part)
+    /// What a pass saw counts more than what was written.
+    fn saw(&self, a: (usize, &'a Read), b: (usize, &'a Read), input: &mut Input) {
+        let located = |side: usize, (texture, read): (usize, &'a Read)| {
+            let texture = &self.sides[side].textures[texture];
+            Located {
+                content: read.content.as_ref(),
+                size: read.part.area(texture.size).map(|[_, _, w, h]| [w, h]),
+                format: texture.format.as_deref(),
+            }
         };
-        let (x, y) = (place(0, a)?, place(1, b)?);
-        if x == y {
+        let seen = self.compare(located(0, a), located(1, b));
+        if matches!(seen, State::Unknown | State::Few(_)) {
+            return;
+        }
+        // What was written is only good for the part that is read if the bytes are equal, or if it
+        // is the same part. A small part of a large texture can be wrong, and the whole of it
+        // within the tolerance.
+        let whole = [(0, a), (1, b)].iter().all(|(side, (texture, read))| {
+            let sources = &read.inputs.sources;
+            let same = |source: &Source| *self.part(*side, *source).1 == read.part;
+            sources.len() == 1 && self.part(*side, sources[0]).0 == *texture && same(&sources[0])
+        });
+        let good = matches!(input.state, State::Equal) || whole && input.state.clean();
+        input.doubt = None;
+        if seen.clean() {
+            input.wired = None;
+        }
+        if input.wired.is_some() {
+            return;
+        }
+        if seen.differs() && good {
+            input.wired = Some(Wired {
+                text: format!(
+                    "{}: it saw something else there than what was written, so another texture is \
+                     bound, or the content was overwritten",
+                    input.place()
+                ),
+                instead: None,
+            });
+        } else {
+            input.state = seen;
+            input.seen = true;
+        }
+    }
+
+    /// The nodes that leave for the next frame what these reads got from earlier ones. Nothing if
+    /// something in them is not from an earlier frame that was compared.
+    fn left_for_next(&self, reads: [Option<&Read>; 2], writers: &Writers) -> BTreeSet<usize> {
+        let mut all = BTreeSet::new();
+        for (side, read) in reads.into_iter().enumerate() {
+            let Some((texture, read)) = read.and_then(|read| Some((read.texture?, read))) else {
+                continue;
+            };
+            match self.last_turn(side, (texture, &read.part), &read.inputs, writers) {
+                Some(back) => all.extend(back),
+                None => return BTreeSet::new(),
+            }
+        }
+        all
+    }
+
+    fn last_turn(
+        &self,
+        side: usize,
+        part: (usize, &Part),
+        inputs: &Inputs,
+        writers: &Writers,
+    ) -> Option<Vec<usize>> {
+        let old = |source: &Source| self.node(side, *source).is_some_and(|n| n < self.first);
+        if !inputs.described || inputs.sources.is_empty() || !inputs.sources.iter().all(old) {
             return None;
         }
-        let words = [self.place(0, &a.writes[i]), self.place(1, &b.writes[i])];
-        Some(format!(
-            "it writes {} in A, but {} in B",
-            words[0], words[1]
-        ))
+        let back = writers.back(self, side, part, &inputs.sources);
+        (!back.is_empty()).then(|| {
+            back.into_iter()
+                .filter_map(|p| self.node_of[side][p])
+                .collect()
+        })
+    }
+
+    /// Whether a write goes to another place of the texture than in A.
+    fn moved(&self, a: &Pass, b: &Pass, i: usize) -> (Option<String>, bool) {
+        let (x, y) = (&a.writes[i], &b.writes[i]);
+        match self.places((x.texture, &x.part), (y.texture, &y.part)) {
+            Place::Same => (None, false),
+            Place::Unclear => (None, true),
+            Place::Elsewhere => {
+                let words = [self.place(0, x), self.place(1, y)];
+                let text = format!("it writes {} in A, but {} in B", words[0], words[1]);
+                (Some(text), false)
+            }
+        }
     }
 
     /// Where a write goes, in words.
     fn place(&self, side: usize, write: &Write) -> String {
+        self.part_words(side, write.texture, &write.part)
+    }
+
+    fn part_words(&self, side: usize, texture: usize, part: &Part) -> String {
         let mut words = Vec::new();
-        words.extend(write.part.mip.map(|mip| format!("mip {mip}")));
-        words.extend(write.part.layer.map(|layer| format!("layer {layer}")));
-        words.extend(
-            write
-                .part
-                .rect
-                .map(|[x, y, w, h]| format!("{w}x{h} at {x}, {y}")),
-        );
+        words.extend(part.mip.map(|mip| format!("mip {mip}")));
+        words.extend(part.layer.map(|layer| format!("layer {layer}")));
+        let rect = part.rect;
+        words.extend(rect.map(|[x, y, w, h]| format!("{w}x{h} at {x}, {y}")));
         let part = if words.is_empty() {
             "all".to_owned()
         } else {
             words.join(", ")
         };
-        format!("{part} of {}", self.texture(side, write.texture))
+        format!("{part} of {}", self.texture(side, texture))
     }
 
-    /// If most of the parts of a texture are in other places in B, its tiles are arranged in
-    /// another way there. Then the places say nothing.
-    pub fn arranged(&self, outputs: &mut [Vec<Output>]) {
+    /// If most of the parts of a texture are in other places in B, its tiles may be arranged in
+    /// another way there. Then nobody can tell whether one is in the wrong place. Afterwards,
+    /// all that is known about the outputs is written down for the passes that read them.
+    pub fn arranged(&mut self, outputs: &mut [Vec<Output>]) {
         let mut textures: BTreeMap<usize, [usize; 2]> = BTreeMap::new();
         let texture = |node: usize| {
             let a = self.nodes[self.first + node].a.first()?;
@@ -579,8 +889,35 @@ impl<'a> Frame<'a> {
             }
         }
         for (node, outputs) in outputs.iter_mut().enumerate() {
-            if texture(node).is_some_and(|texture| textures[&texture][1] > textures[&texture][0]) {
-                outputs.iter_mut().for_each(|output| output.moved = None);
+            let counts = texture(node).and_then(|texture| textures.get(&texture));
+            if counts.is_some_and(|[same, moved]| moved > same) {
+                for output in outputs {
+                    output.unclear |= output.moved.take().is_some();
+                }
+            }
+        }
+        for (node, outputs) in outputs.iter().enumerate() {
+            let passes = self.nodes[self.first + node].b.clone();
+            let writes = passes.iter().flat_map(|b| {
+                let writes = 0..self.pass(1, *b).writes.len();
+                writes.map(move |i| (*b, i))
+            });
+            let writes: Vec<_> = writes.collect();
+            let moved = outputs.iter().any(|output| output.moved.is_some());
+            let unclear = outputs.iter().any(|output| output.unclear);
+            for write in writes.into_iter().filter(|_| moved || unclear) {
+                let Some(state) = self.contents.get_mut(&write) else {
+                    continue;
+                };
+                if moved {
+                    // Whoever reads it gets something else, whatever this content is.
+                    *state = State::Differs(Diff {
+                        ratio: f64::INFINITY,
+                        ..Diff::default()
+                    });
+                } else if !state.differs() {
+                    *state = State::Unknown;
+                }
             }
         }
     }
@@ -600,15 +937,18 @@ impl<'a> Frame<'a> {
                     texture: format!("output {i}, which only one side has"),
                     state: State::Unknown,
                     moved: None,
+                    unclear: false,
                 });
                 continue;
             };
             let state = self.direct(Source::Pass(a, i), Source::Pass(b, i));
             self.contents.insert((b, i), state.clone());
+            let (moved, unclear) = self.moved(x, y, i);
             outputs.push(Output {
                 texture: self.texture(0, p.texture),
                 state,
-                moved: self.moved(x, y, i),
+                moved,
+                unclear,
             });
         }
         outputs
@@ -627,7 +967,7 @@ impl<'a> Frame<'a> {
             facts.complete = [x.complete, y.complete];
             let (pairs, singles) = self.slots(x, y);
             for (slot, a, b) in pairs {
-                facts.inputs.push(self.input(words(&slot), a, b));
+                facts.inputs.push(self.input(words(&slot), a, b, writers));
             }
             for (side, slot, read) in singles {
                 let (name, slot) = (["A", "B"][side], words(&slot));
@@ -642,30 +982,27 @@ impl<'a> Frame<'a> {
                         .iter()
                         .filter_map(|s| self.node(side, *s))
                         .collect(),
+                    back: BTreeSet::new(),
+                    outside: Vec::new(),
+                    by_passes: false,
                     slot,
                     state: State::Unknown,
                     possible: read.possible,
+                    told: false,
                     seen: false,
-                    earlier: read.last_frame,
                     wired: None,
                 });
             }
             for (p, q) in x.writes.iter().zip(&y.writes) {
                 if p.keeps_old || q.keeps_old {
-                    facts.inputs.push(self.old(p.texture, &p.old, &q.old));
+                    facts.inputs.push(self.old(p, q, writers));
                 }
             }
         } else {
-            self.group(node, number, &mut facts);
+            self.group(node, number, writers, &mut facts);
         }
         for input in &facts.inputs {
-            from.extend(
-                input
-                    .from
-                    .iter()
-                    .copied()
-                    .filter(|n| *n >= self.first && !input.earlier),
-            );
+            from.extend(input.from.iter().copied().filter(|n| *n >= self.first));
         }
         from.remove(&number);
         facts.before = from;
@@ -673,17 +1010,18 @@ impl<'a> Frame<'a> {
             for pass in node.side(side) {
                 let pass = self.pass(side, *pass);
                 let old = pass.writes.iter().filter(|write| write.keeps_old);
-                let old = old.map(|write| (write.texture, &write.old, false));
+                let old = old.map(|write| ((write.texture, &write.part), &write.old, false));
                 let reads = pass.reads.iter();
-                let reads = reads.filter_map(|r| Some((r.texture?, &r.inputs, r.last_frame)));
-                for (texture, inputs, marked) in reads.chain(old) {
+                let reads =
+                    reads.filter_map(|r| Some(((r.texture?, &r.part), &r.inputs, r.last_frame)));
+                for (part, inputs, marked) in reads.chain(old) {
                     let earlier = inputs.sources.iter().filter(|source| {
                         self.node(side, **source)
                             .is_some_and(|node| node < self.first)
                     });
                     let earlier: Vec<Source> = earlier.copied().collect();
                     if marked || !earlier.is_empty() {
-                        let back = writers.back(self, side, texture, &earlier);
+                        let back = writers.back(self, side, part, &earlier);
                         facts
                             .back
                             .extend(back.into_iter().filter_map(|p| self.node_of[side][p]));
@@ -694,32 +1032,48 @@ impl<'a> Frame<'a> {
         facts
     }
 
-    fn old(&self, texture: usize, a: &Inputs, b: &Inputs) -> Input {
-        let nodes = [(0, a), (1, b)].into_iter().flat_map(|(side, inputs)| {
-            inputs
-                .sources
-                .iter()
-                .filter_map(move |s| self.node(side, *s))
+    fn old(&self, a: &Write, b: &Write, writers: &Writers) -> Input {
+        let sides = [(0, a), (1, b)];
+        let nodes = sides.into_iter().flat_map(|(side, write)| {
+            let sources = write.old.sources.iter();
+            sources.filter_map(move |s| self.node(side, *s))
         });
-        let from: Vec<usize> = nodes.collect();
-        let (state, wired, doubt) = self.sources(a, b);
+        fn asked(write: &Write) -> Asked<'_> {
+            Asked {
+                inputs: &write.old,
+                part: Some((write.texture, &write.part)),
+            }
+        }
+        let found = self.sources(asked(a), asked(b));
+        let turns = sides.map(|(side, write)| {
+            self.last_turn(side, (write.texture, &write.part), &write.old, writers)
+        });
+        let back = match turns {
+            [Some(p), Some(q)] => p.into_iter().chain(q).collect(),
+            _ => BTreeSet::new(),
+        };
         Input {
             slot: "old content".to_owned(),
-            texture: self.texture(0, texture),
-            earlier: from.iter().any(|node| *node < self.first),
-            from,
-            state,
+            texture: self.texture(0, a.texture),
+            from: nodes.collect(),
+            by_passes: self.by_passes(0, &a.old) && self.by_passes(1, &b.old),
+            back,
+            outside: found.outside,
+            state: found.state,
             possible: false,
             seen: false,
-            wired,
-            doubt,
+            told: false,
+            wired: found.wired,
+            doubt: found.doubt,
         }
     }
 
     /// Facts for several passes that nothing tells apart, or for one without a counterpart.
-    fn group(&self, node: &Node, number: usize, facts: &mut Facts) {
+    fn group(&self, node: &Node, number: usize, writers: &Writers, facts: &mut Facts) {
         let mut inputs = [Inputs::default(), Inputs::default()];
         let mut possible = false;
+        // What all of them got from the last frame, as long as there is nothing else.
+        let mut back = Some(BTreeSet::new());
         facts.complete = [true; 2];
         for (side, inputs) in inputs.iter_mut().enumerate() {
             inputs.described = true;
@@ -728,8 +1082,14 @@ impl<'a> Frame<'a> {
                 facts.complete[side] &= pass.complete;
                 let reads = pass.reads.iter().filter(|read| read.texture.is_some());
                 possible |= reads.clone().any(|read| read.possible);
-                let old = pass.writes.iter().filter(|w| w.keeps_old).map(|w| &w.old);
-                for from in reads.map(|read| &read.inputs).chain(old) {
+                let reads = reads.filter_map(|r| Some(((r.texture?, &r.part), &r.inputs)));
+                let old = pass.writes.iter().filter(|w| w.keeps_old);
+                let old = old.map(|w| ((w.texture, &w.part), &w.old));
+                for (part, from) in reads.chain(old) {
+                    match (&mut back, self.last_turn(side, part, from, writers)) {
+                        (Some(back), Some(more)) => back.extend(more),
+                        _ => back = None,
+                    }
                     inputs.described &= from.described;
                     inputs.overwritten = inputs.overwritten.or(from.overwritten);
                     for source in &from.sources {
@@ -751,52 +1111,53 @@ impl<'a> Frame<'a> {
         });
         let from: Vec<usize> = from.filter_map(|(side, s)| self.node(side, s)).collect();
         let alone = node.a.is_empty() || node.b.is_empty();
-        let (state, wired, doubt) = if alone {
-            (
-                State::Unknown,
-                None,
-                Some("only one side has this pass".to_owned()),
-            )
+        let found = if alone {
+            Found {
+                state: State::Unknown,
+                wired: None,
+                doubt: Some("only one side has this pass".to_owned()),
+                outside: Vec::new(),
+            }
         } else {
-            self.sources(&inputs[0], &inputs[1])
+            let asked = |side: usize| Asked {
+                inputs: &inputs[side],
+                part: None,
+            };
+            self.sources(asked(0), asked(1))
         };
         facts.inputs.push(Input {
             slot: "all inputs".to_owned(),
             texture: "what the passes read".to_owned(),
-            earlier: from.iter().any(|node| *node < self.first),
             from,
-            state,
+            by_passes: [0, 1]
+                .iter()
+                .all(|side| self.by_passes(*side, &inputs[*side])),
+            back: back.unwrap_or_default(),
+            outside: found.outside,
+            state: found.state,
             possible,
             seen: false,
-            wired,
-            doubt,
+            told: false,
+            wired: found.wired,
+            doubt: found.doubt,
         });
     }
 
-    /// How many of several passes write to other places than in A, in whatever order.
-    fn group_moved(&self, node: &Node) -> Option<(usize, String)> {
-        let places = |side: usize| {
-            let writes = node
-                .side(side)
-                .iter()
-                .flat_map(|pass| &self.pass(side, *pass).writes);
-            let places = writes.map(|w| {
-                Some((
-                    relative(self.sides[side], w.texture, &w.part)?,
-                    self.place(side, w),
-                ))
-            });
-            let mut places = places.collect::<Option<Vec<_>>>()?;
-            places.sort();
-            Some(places)
+    /// How many of several passes write to other places than in A, in whatever order. If nobody
+    /// can tell, there are no words.
+    fn group_moved(&self, node: &Node) -> (usize, Option<String>) {
+        let places = |side: usize| -> Vec<&'a Write> {
+            let passes = node.side(side).iter();
+            passes.flat_map(|p| &self.pass(side, *p).writes).collect()
         };
-        let (mut a, mut b) = (places(0)?, places(1)?);
+        let (mut a, mut b) = (places(0), places(1));
         if a.len() != b.len() {
-            return None;
+            return (0, None);
         }
+        let place = |x: &Write, y: &Write| self.places((x.texture, &x.part), (y.texture, &y.part));
         // What is left if the same places are taken away on both sides.
         a.retain(
-            |(place, _)| match b.iter().position(|(other, _)| other == place) {
+            |x| match b.iter().position(|y| place(x, y) == Place::Same) {
                 Some(at) => {
                     b.remove(at);
                     false
@@ -804,26 +1165,37 @@ impl<'a> Frame<'a> {
                 None => true,
             },
         );
-        let list = |places: &[(Vec<i64>, String)]| {
-            let words: Vec<&str> = places
-                .iter()
-                .take(3)
-                .map(|(_, words)| words.as_str())
-                .collect();
-            words.join(" and ")
+        if a.iter()
+            .any(|x| b.iter().any(|y| place(x, y) == Place::Unclear))
+        {
+            return (a.len(), None);
+        }
+        let list = |side: usize, writes: &[&Write]| {
+            let words = writes.iter().take(3).map(|write| self.place(side, write));
+            words.collect::<Vec<_>>().join(" and ")
         };
-        (!a.is_empty()).then(|| {
-            let (from, to) = (list(&a), list(&b));
-            (
-                a.len(),
-                format!("one of them writes {from} in A, but {to} in B"),
-            )
-        })
+        let words = || {
+            let (from, to) = (list(0, &a), list(1, &b));
+            format!("one of them writes {from} in A, but {to} in B")
+        };
+        (a.len(), (!a.is_empty()).then(words))
+    }
+
+    /// Whether the content differs from all that it can belong to. In a group, nobody knows which
+    /// one of A that is, and those that cannot be compared may be the right one.
+    fn differs_from_all(&self, node: &Node, b: Source, write: usize) -> bool {
+        let there = |a: &usize| {
+            let source = Source::Pass(*a, write);
+            let has = write < self.pass(0, *a).writes.len();
+            (has && self.same_place(source, b)).then_some(source)
+        };
+        let mut can = node.a.iter().filter_map(there);
+        can.all(|a| self.direct(a, b).ratio().is_some())
     }
 
     /// Each content of B goes with the one of A that is most like it.
     fn group_outputs(&mut self, node: &Node, outputs: &mut Vec<Output>) {
-        let moved = self.group_moved(node);
+        let (count, moved) = self.group_moved(node);
         let mut free = node.a.clone();
         for b in &node.b {
             let writes = self.pass(1, *b).writes.len();
@@ -839,22 +1211,40 @@ impl<'a> Frame<'a> {
                     .map(State::rank)
                     .fold((0, 0.0), |x, y| if y > x { y } else { x })
             };
-            let all = free.iter().enumerate().map(|(at, a)| (at, states(*a)));
-            let best = all
-                .min_by(|(_, x), (_, y)| worst(x).partial_cmp(&worst(y)).expect("no ratio is NaN"));
+            // Another place is another content.
+            let elsewhere = |a: usize| {
+                let writes = 0..writes.min(self.pass(0, a).writes.len());
+                let mut both = writes.map(|i| (Source::Pass(a, i), Source::Pass(*b, i)));
+                both.any(|(a, b)| !self.same_place(a, b))
+            };
+            let all = free
+                .iter()
+                .enumerate()
+                .map(|(at, a)| (at, elsewhere(*a), states(*a)));
+            let best = all.min_by(|(_, p, x), (_, q, y)| {
+                let order = worst(x).partial_cmp(&worst(y)).expect("no ratio is NaN");
+                p.cmp(q).then(order)
+            });
+            let best = best.map(|(at, _, states)| (at, states));
             let Some((at, states)) = best else {
                 continue;
             };
             let a = free.remove(at);
             for (i, state) in states.into_iter().enumerate() {
+                let state = match state {
+                    State::Differs(diff)
+                        if !self.differs_from_all(node, Source::Pass(*b, i), i) =>
+                    {
+                        State::Few(diff)
+                    }
+                    state => state,
+                };
                 self.contents.insert((*b, i), state.clone());
                 outputs.push(Output {
                     texture: self.texture(0, self.pass(0, a).writes[i].texture),
                     state,
-                    moved: moved
-                        .as_ref()
-                        .filter(|(count, _)| outputs.len() < *count)
-                        .map(|(_, words)| words.clone()),
+                    moved: moved.clone().filter(|_| outputs.len() < count),
+                    unclear: count > 0 && moved.is_none(),
                 });
             }
         }
@@ -872,7 +1262,7 @@ fn words(slot: &Slot) -> String {
 
 /// Which passes of this frame write each texture.
 pub(crate) struct Writers {
-    of: [BTreeMap<usize, Vec<usize>>; 2],
+    of: [BTreeMap<usize, Vec<(usize, Part)>>; 2],
     /// The passes of this frame with the same name, program and kind.
     same: [BTreeMap<Key, Vec<usize>>; 2],
 }
@@ -893,7 +1283,8 @@ impl Writers {
             for number in passes[side] {
                 let pass = &sides[side].passes[*number];
                 for write in &pass.writes {
-                    all.of[side].entry(write.texture).or_default().push(*number);
+                    let writers = all.of[side].entry(write.texture).or_default();
+                    writers.push((*number, write.part));
                 }
                 all.same[side].entry(key(pass)).or_default().push(*number);
             }
@@ -906,11 +1297,12 @@ impl Writers {
         &self,
         frame: &Frame<'_>,
         side: usize,
-        texture: usize,
+        (texture, part): (usize, &Part),
         sources: &[Source],
     ) -> Vec<usize> {
         if let Some(writers) = self.of[side].get(&texture) {
-            return writers.clone();
+            let same = writers.iter().filter(|(_, other)| other.overlaps(part));
+            return same.map(|(pass, _)| *pass).collect();
         }
         // Two textures may take turns. Then the pass that wrote it does the same in this frame.
         let passes = &frame.sides[side].passes;

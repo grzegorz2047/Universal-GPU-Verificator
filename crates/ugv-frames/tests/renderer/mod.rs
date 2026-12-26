@@ -4,6 +4,7 @@
 //! It uses only `+ - * /` and `sqrt`, so that every platform computes the same bytes.
 #![allow(dead_code, clippy::cast_lossless)]
 
+pub mod pairs;
 pub mod pixels;
 pub mod record;
 pub mod unforeseen;
@@ -101,7 +102,9 @@ impl Setup {
         match fault {
             Fault::Nan => float,
             Fault::Swapped => format.channels() > 2,
-            Fault::WrongTile(_) => (1..=TILES).contains(&pass) || pass == 7,
+            Fault::WrongTile(_) => {
+                ["shadow", "far shadow", "face", "light"].contains(&PASSES[pass])
+            }
             Fault::WrongRead(_) => other_texture(&reads, &writes).is_some(),
             Fault::SharedMemory => sharing(&run.passes, pass).is_some(),
             _ => true,
@@ -164,6 +167,13 @@ pub struct Scene {
     lights: Vec<Light>,
     eye: Vec3,
     aim: Vec3,
+}
+
+const MIPS: usize = 4;
+
+/// Where a mip begins, if the mips lie below each other. `height` is that of the first one.
+fn mip_top(height: usize, mip: usize) -> usize {
+    (0..mip).map(|mip| height >> mip).sum()
 }
 
 /// The lights see this far to each side.
@@ -248,8 +258,18 @@ pub const SMOOTH: usize = 12;
 pub const MAP: usize = 13;
 pub const LDR: usize = 14;
 pub const PICTURE: usize = 15;
+/// An atlas of which each frame draws only one tile.
+pub const FAR: usize = 16;
+/// An array of four layers.
+pub const SKY: usize = 17;
+/// Four mips.
+pub const CHAIN: usize = 18;
+pub const LAST_DEPTH: usize = 19;
 
-const NAMES: [&str; 16] = [
+/// What a frame gets from the one before it.
+pub const KEPT: [usize; 4] = [EXPOSURE, HISTORY, FAR, LAST_DEPTH];
+
+const NAMES: [&str; 20] = [
     "geometry",
     "floor",
     "shadow atlas",
@@ -266,19 +286,32 @@ const NAMES: [&str; 16] = [
     "map",
     "toned",
     "picture",
+    "far atlas",
+    "sky",
+    "chain",
+    "last depth",
 ];
 
 /// The names of the passes of a frame, in their order.
-pub const PASSES: [&str; 22] = [
+pub const PASSES: [&str; 32] = [
     "clear shadows",
     "shadow",
     "shadow",
     "shadow",
     "shadow",
+    "far shadow",
+    "face",
+    "face",
+    "face",
+    "face",
     "surfaces",
     "occlusion",
     "light",
     "fog",
+    "down",
+    "down",
+    "down",
+    "down",
     "bright",
     "blur",
     "blur",
@@ -289,6 +322,7 @@ pub const PASSES: [&str; 22] = [
     "exposure",
     "smooth",
     "keep",
+    "keep depth",
     "map",
     "tone",
     "final",
@@ -297,6 +331,8 @@ pub const PASSES: [&str; 22] = [
 /// Everything that a run left: the textures and the passes, in the order of their submission.
 pub struct Run {
     pub textures: Vec<Texture>,
+    /// What [`KEPT`] had before the first frame that is recorded.
+    pub before: Vec<Arc<Image>>,
     pub passes: Vec<Pass>,
 }
 
@@ -322,8 +358,10 @@ struct Spec<'a> {
     /// These reads get what the last frame left.
     last_frame: &'a [usize],
     writes: &'a [usize],
-    /// The tile of the atlas that it writes.
+    /// The tile, the layer or the mip that it writes.
     tile: Option<usize>,
+    /// These reads get only one part of the texture.
+    parts: &'a [(usize, usize)],
     replaces: bool,
     blends: bool,
     constants: Vec<(&'static str, serde_json::Value)>,
@@ -337,6 +375,7 @@ impl Default for Spec<'_> {
             last_frame: &[],
             writes: &[],
             tile: None,
+            parts: &[],
             replaces: true,
             blends: false,
             constants: Vec::new(),
@@ -376,9 +415,42 @@ fn draw(setup: &Setup, like: Option<&Run>) -> Run {
         (Format::Rgba8, [48, 48]),
         (Format::Rgba8, [w, h]),
         (Format::Rgba8, [w, h]),
+        (Format::R32f, [64, 64]),
+        (Format::Rgba16f, [24, 24 * TILES]),
+        // The mips lie below each other.
+        (Format::R11g11b10f, [w / 2, mip_top(h / 2, MIPS)]),
+        (Format::R32f, [w, h]),
     ];
     let mut offset = 0;
-    let textures = NAMES.iter().zip(formats).map(|(name, (format, [w, h]))| {
+    let numbered = NAMES.iter().zip(formats).enumerate();
+    let textures = numbered.map(|(i, (name, (format, [w, h])))| {
+        let size = match i {
+            SKY => [w, h / TILES],
+            CHAIN => half,
+            _ => [w, h],
+        };
+        let parts = match i {
+            ATLAS | FAR => (0..TILES)
+                .map(|tile| {
+                    let (w, h) = (w / 2, h / 2);
+                    let area = [tile % 2 * w, tile / 2 * h, w, h];
+                    (area, serde_json::json!({"rect": area}))
+                })
+                .collect(),
+            SKY => (0..TILES)
+                .map(|layer| {
+                    let area = [0, layer * size[1], w, size[1]];
+                    (area, serde_json::json!({"layer": layer}))
+                })
+                .collect(),
+            CHAIN => (0..MIPS)
+                .map(|mip| {
+                    let area = [0, mip_top(size[1], mip), size[0] >> mip, size[1] >> mip];
+                    (area, serde_json::json!({"mip": mip}))
+                })
+                .collect(),
+            _ => Vec::new(),
+        };
         let bytes = (w * h * format.bytes()) as u64;
         offset += bytes;
         Texture {
@@ -386,8 +458,11 @@ fn draw(setup: &Setup, like: Option<&Run>) -> Run {
             image: Arc::new(Image::new(format, w, h)),
             offset: offset - bytes,
             bytes,
+            size,
+            parts,
         }
     });
+    let mut before = Vec::new();
     let mut renderer = Renderer {
         setup,
         like,
@@ -417,6 +492,7 @@ fn draw(setup: &Setup, like: Option<&Run>) -> Run {
         // The first frame is from another place, so that old contents are really old.
         if frame == 1 {
             renderer.scene = Scene::new(setup.scene);
+            before = KEPT.map(|t| renderer.textures[t].image.clone()).to_vec();
         }
         (renderer.frame, renderer.number) = (frame, 0);
         renderer.frame();
@@ -428,6 +504,7 @@ fn draw(setup: &Setup, like: Option<&Run>) -> Run {
         }
     }
     Run {
+        before,
         textures: renderer.textures,
         passes: renderer.passes,
     }
@@ -475,7 +552,19 @@ impl Renderer<'_> {
         }
         let mut images: Vec<Arc<Image>> = reads
             .iter()
-            .map(|t| self.textures[*t].image.clone())
+            .enumerate()
+            .map(|(i, t)| {
+                // Who reads a wrong texture gets all of it.
+                let part = spec
+                    .parts
+                    .iter()
+                    .find(|(read, _)| *read == i && *t == spec.reads[i]);
+                let texture = &self.textures[*t];
+                match part {
+                    Some((_, part)) => texture.image.part(texture.parts[*part].0).into(),
+                    None => texture.image.clone(),
+                }
+            })
             .collect();
         if self.fault(|fault| fault == Fault::SharedMemory).is_some() {
             let shared = self.sharing_now(spec.reads);
@@ -490,6 +579,11 @@ impl Renderer<'_> {
             .map(|(i, (texture, image))| ReadRecord {
                 slot: i,
                 listed: *texture,
+                part: spec
+                    .parts
+                    .iter()
+                    .find(|(read, _)| *read == i && *texture == spec.reads[i])
+                    .map(|(_, part)| *part),
                 last_frame: spec.last_frame.contains(&spec.reads[i]),
                 content: saw.then(|| image.measure(image.all())),
             });
@@ -500,15 +594,16 @@ impl Renderer<'_> {
         for (output, texture) in spec.writes.iter().enumerate() {
             let old = &*self.textures[*texture].image;
             let mut tile = spec.tile;
-            let area = |tile: Option<usize>| tile.map_or(old.all(), |tile| old.tile(tile));
-            let mut intended = area(tile);
+            let parts = &self.textures[*texture].parts;
+            let area = |tile: Option<usize>| tile.map_or(old.all(), |tile| parts[tile].0);
+            let mut intended = tile;
             if let (Some(t), Some(Fault::WrongTile(listed))) = (
                 tile,
                 self.fault(|fault| matches!(fault, Fault::WrongTile(_))),
             ) {
                 tile = Some((t + 1) % TILES);
                 if listed == Listed::AsHappened {
-                    intended = area(tile);
+                    intended = tile;
                 }
             }
             let [left, top, w, h] = area(tile);
@@ -530,10 +625,10 @@ impl Renderer<'_> {
             let new = Arc::new(new);
             writes.push(WriteRecord {
                 texture: *texture,
-                part: spec.tile.map(|_| intended),
+                part: intended,
                 replaces: spec.replaces,
                 blends: spec.blends,
-                content: (self.frame > 0).then(|| new.measure(intended)),
+                content: (self.frame > 0).then(|| new.measure(area(intended))),
                 bytes: new.hash(),
                 image: new.clone(),
             });
@@ -661,6 +756,46 @@ impl Renderer<'_> {
                 },
             );
         }
+        let far = &scene.lights[self.frame as usize % TILES];
+        self.pass(
+            Spec {
+                reads: &[GEOMETRY],
+                writes: &[FAR],
+                tile: Some(self.frame as usize % TILES),
+                constants: vec![
+                    ("towards", serde_json::json!(far.towards)),
+                    ("time", time.into()),
+                ],
+                ..Spec::default()
+            },
+            |images, _, x, y| {
+                let u = (x as f32 + 0.5) / 16.0 - 1.0;
+                let v = (y as f32 + 0.5) / 16.0 - 1.0;
+                let across = add(scale(far.right, u * 14.0), scale(far.up, v * 14.0));
+                let from = add(across, scale(far.towards, 20.0));
+                let hit = scene.hit(time, from, scale(far.towards, -1.0));
+                let size = images[0].sample(0.99, 0.5)[3];
+                [hit.map_or(1.0, |(t, ..)| (t * size / 40.0).min(1.0)); 4]
+            },
+        );
+        for (i, light) in scene.lights.iter().enumerate().take(TILES) {
+            self.pass(
+                Spec {
+                    reads: &[GEOMETRY],
+                    writes: &[SKY],
+                    tile: Some(i),
+                    constants: vec![("colour", serde_json::json!(light.colour))],
+                    ..Spec::default()
+                },
+                |images, _, x, y| {
+                    let (u, v) = ((x as f32 + 0.5) / 24.0, (y as f32 + 0.5) / 24.0);
+                    let near = (u - 0.3 - 0.1 * i as f32) * (u - 0.3) + (v - 0.5) * (v - 0.5);
+                    let glow = images[0].sample(0.99, 0.5)[3] * 0.2 / (0.1 + near);
+                    let [r, g, b] = light.colour;
+                    [r * glow, g * glow * (1.0 - 0.5 * v), b * (0.2 + v), 1.0]
+                },
+            );
+        }
         self.pass(
             Spec {
                 reads: &[GEOMETRY, TILE_COLOURS],
@@ -735,7 +870,7 @@ impl Renderer<'_> {
         let tiles: Vec<usize> = (0..TILES).map(|i| (i + listed) % TILES).collect();
         self.pass(
             Spec {
-                reads: &[DEPTH, NORMAL, ALBEDO, OCCLUSION, ATLAS],
+                reads: &[DEPTH, NORMAL, ALBEDO, OCCLUSION, ATLAS, FAR, SKY],
                 writes: &[HDR],
                 constants: vec![
                     ("tiles", serde_json::json!(tiles)),
@@ -772,6 +907,16 @@ impl Renderer<'_> {
                     let lit = !shaded;
                     let light = if lit { facing * open } else { 0.0 };
                     sum = add(sum, scale(scene.lights[i].colour, light));
+                    let a = dot(at, scene.lights[i].right) / 28.0 + 0.5;
+                    let b = dot(at, scene.lights[i].up) / 28.0 + 0.5;
+                    let a = inside(a) + 0.5 * (i % 2) as f32;
+                    let b = inside(b) + 0.5 * (i / 2) as f32;
+                    let deep = images[5].sample(a, b)[0] < far - 0.02;
+                    let sky = |c: f32| (c * 0.5 + 0.5).clamp(0.02, 0.98);
+                    let v = (i as f32 + sky(normal[1])) / TILES as f32;
+                    let [r, g, b, _] = images[6].sample(sky(normal[0]), v);
+                    let part = if deep { 0.03 } else { 0.06 };
+                    sum = add(sum, scale([r, g, b], part * open));
                 }
                 [r * sum[0], g * sum[1], b * sum[2], 1.0]
             },
@@ -797,6 +942,28 @@ impl Renderer<'_> {
                 }
             },
         );
+        for i in 0..MIPS {
+            let (from, parts): (usize, &[(usize, usize)]) = match i {
+                0 => (HDR, &[]),
+                _ => (CHAIN, &[(0, i - 1)]),
+            };
+            let size = [(w / 2) >> i, (h / 2) >> i];
+            self.pass(
+                Spec {
+                    kind: Kind::Dispatch,
+                    reads: &[from],
+                    parts,
+                    writes: &[CHAIN],
+                    tile: Some(i),
+                    ..Spec::default()
+                },
+                |images, _, x, y| {
+                    let u = (x as f32 + 0.5) / size[0] as f32;
+                    let v = (y as f32 + 0.5) / size[1] as f32;
+                    images[0].smooth(u, v)
+                },
+            );
+        }
         let half = |x: usize, y: usize| {
             let image = &[w / 2, h / 2];
             (
@@ -853,7 +1020,8 @@ impl Renderer<'_> {
         self.pass(
             Spec {
                 kind: Kind::Dispatch,
-                reads: &[HDR, EXPOSURE],
+                reads: &[CHAIN, EXPOSURE],
+                parts: &[(0, MIPS - 1)],
                 last_frame: &[EXPOSURE],
                 writes: &[EXPOSURE],
                 ..Spec::default()
@@ -872,15 +1040,18 @@ impl Renderer<'_> {
         );
         self.pass(
             Spec {
-                reads: &[HDR, HISTORY],
-                last_frame: &[HISTORY],
+                reads: &[HDR, HISTORY, LAST_DEPTH, DEPTH],
+                last_frame: &[HISTORY, LAST_DEPTH],
                 writes: &[SMOOTH],
                 ..Spec::default()
             },
             |images, _, x, y| {
                 let (u, v) = uv(x, y);
                 let (new, old) = (images[0].sample(u, v), images[1].sample(u, v));
-                [0, 1, 2, 3].map(|i| new[i] * 0.4 + old[i] * 0.6)
+                // What was at another distance is not the same thing.
+                let moved = images[2].sample(u, v)[0] - images[3].sample(u, v)[0];
+                let keep = if moved * moved < 0.0025 { 0.6 } else { 0.2 };
+                [0, 1, 2, 3].map(|i| new[i] * (1.0 - keep) + old[i] * keep)
             },
         );
         self.pass(
@@ -888,6 +1059,18 @@ impl Renderer<'_> {
                 kind: Kind::Copy,
                 reads: &[SMOOTH],
                 writes: &[HISTORY],
+                ..Spec::default()
+            },
+            |images, _, x, y| {
+                let (u, v) = uv(x, y);
+                images[0].sample(u, v)
+            },
+        );
+        self.pass(
+            Spec {
+                kind: Kind::Copy,
+                reads: &[DEPTH],
+                writes: &[LAST_DEPTH],
                 ..Spec::default()
             },
             |images, _, x, y| {
@@ -920,7 +1103,7 @@ impl Renderer<'_> {
         );
         self.pass(
             Spec {
-                reads: &[SMOOTH, BLOOM_A, EXPOSURE],
+                reads: &[SMOOTH, BLOOM_A, EXPOSURE, CHAIN],
                 writes: &[LDR],
                 ..Spec::default()
             },
@@ -928,7 +1111,12 @@ impl Renderer<'_> {
                 let (u, v) = uv(x, y);
                 let (light, glow) = (images[0].sample(u, v), images[1].smooth(u, v));
                 let exposure = images[2].sample(0.5, 0.5)[0];
-                let c = [0, 1, 2].map(|i| (light[i] + glow[i] * 0.6) * exposure);
+                // The second mip lies below the first one.
+                let (top, low) = (mip_top(h / 2, 1), mip_top(h / 2, MIPS));
+                let v = (top as f32 + (v * (h / 4) as f32).max(0.6)) / low as f32;
+                let wide = images[3].sample(u * 0.49, v);
+                let c = [0, 1, 2].map(|i| light[i] + glow[i] * 0.6 + wide[i] * 0.1);
+                let c = c.map(|c| c * exposure);
                 [
                     c[0] / (1.0 + c[0]),
                     c[1] / (1.0 + c[1]),
@@ -1005,6 +1193,7 @@ fn other_texture(reads: &[usize], writes: &[usize]) -> Option<usize> {
         BLOOM_B => BLOOM_A,
         SMOOTH => HDR,
         LDR => ALBEDO,
+        CHAIN => BLOOM_A,
         _ => return None,
     };
     let other = if writes.contains(&other) {

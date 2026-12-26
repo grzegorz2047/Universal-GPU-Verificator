@@ -51,7 +51,7 @@ fn the_reason_is_shown_as_far_as_the_file_has_it() {
     let mut shared = plain.clone();
     shared.0[3]["offset"] = 8192.into();
     let shared = why(&shared);
-    assert!(shared.contains("wrote another texture into the same memory"));
+    assert!(shared.contains("wrote another texture, depth, into the same memory"));
 }
 
 #[test]
@@ -195,8 +195,8 @@ fn a_wrong_tile_is_noticed_in_a_group() {
         let report = report(&good, bad);
         report.frames[0].begins.iter().map(Finding::in_a).collect()
     };
-    // Tile 3 is written over tile 0, and who reads the atlas is not to blame.
-    assert_eq!(named(&tiles([0, 1, 2, 0], 5.0)), [[8]]);
+    // Tile 3 is written over tile 0, or the other way round. Who reads the atlas is not to blame.
+    assert_eq!(named(&tiles([0, 1, 2, 0], 5.0)), [[5, 8]]);
     // Another order of the tiles is no fault.
     let other: [[usize; 0]; 0] = [];
     assert_eq!(named(&tiles([1, 2, 3, 0], 0.5)), other);
@@ -359,17 +359,13 @@ fn the_tolerance_can_be_changed_but_never_covers_nan() {
     assert!(options.tolerance.set("mean=-1").is_err());
 }
 
-/// A frame with many independent passes, and some that run one program.
+/// A frame with many independent passes, and some that run one program. Pass 354 of B is wrong.
 fn large(bad: bool) -> File {
     let mut file = File::new().texture("in", None).outside("in", 1.0);
     for i in 0..5000 {
         let (texture, before) = (format!("t{i}"), format!("t{}", i - i % 50));
         let read = if i % 50 == 0 { "in" } else { &before };
-        let value = if bad && i / 50 == 7 && i % 50 >= 3 && i % 50 < 4 {
-            9.0
-        } else {
-            0.5
-        };
+        let value = if bad && i == 353 { 9.0 } else { 0.5 };
         file = file
             .texture(&texture, Some(i * 16384))
             .pass(1, "x", &[read], &texture, value);
@@ -390,5 +386,9 @@ fn many_passes_take_seconds_and_give_the_same_text_again() {
     };
     let first = text();
     assert!(first.0.contains("5000 in A, 5000 in B"));
+    let report = compare(&good, &bad, &Options::default()).unwrap().report;
+    let begins: Vec<_> = report.frames[0].begins.iter().map(Finding::in_a).collect();
+    // Seven passes run this program, one after the other, and nothing else tells them apart.
+    assert_eq!(begins, [[354, 1054, 1754, 2454, 3154, 3854, 4554]]);
     assert!(first == text());
 }

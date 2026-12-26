@@ -5,8 +5,8 @@ use crate::facts::{Facts, Frame, Input, NOTHING, Writers, same_built, show};
 use crate::matching::matching;
 use crate::read::{Frames, Kind, Pass};
 use crate::report::{
-    Compared, Comparison, Finding, FrameReport, MatchReport, Next, Options, PassNames, Range,
-    Report, Scene, SideReport, What,
+    Compared, Comparison, Finding, FrameReport, MatchReport, Next, Options, Outside, PassNames,
+    Range, Report, Scene, SideReport, What,
 };
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -97,6 +97,7 @@ pub fn compare(a: &Frames, b: &Frames, options: &Options) -> Result<Comparison, 
         exact: false,
         first: 0,
         contents: BTreeMap::new(),
+        other_number: pairs[0][0] != pairs[0][1],
     };
     let (mut reports, mut began) = (Vec::new(), BTreeSet::new());
     let (mut matched, mut all) = (0, 0);
@@ -265,6 +266,7 @@ fn judge(
         report.contents.extend(all.written(first + i));
     }
     report.known = report.contents.len();
+    report.outside = all.outside();
     report.other_shape = all.shapes();
     for (unit, verdict) in all.units.iter().zip(&verdicts) {
         let clear = unit.nodes.iter().all(|n| all.kind(*n) == Kind::Clear);
@@ -278,7 +280,11 @@ fn judge(
             .all(|n| all.facts(*n).complete == [true; 2]);
         let before = || unit.nodes.iter().flat_map(|n| &all.facts(*n).before);
         let mut before = before().filter(|n| !unit.nodes.contains(n));
-        let good = before.all(|n| all.facts(*n).good());
+        let good = before.all(|n| {
+            // A small difference that a pass makes larger is no other beginning.
+            let trouble = all.trouble[all.unit_of[n - first]].0;
+            all.facts(*n).good() && trouble <= QUIET
+        });
         if !clear && known && complete && good && !verdict.explained {
             report.beginnings[0] += 1;
             report.beginnings[1] += usize::from(verdict.bad);
@@ -328,23 +334,23 @@ impl Judge<'_, '_> {
         self.frame.pass(side, node.side(side)[0]).kind
     }
 
-    /// The inputs that come from outside of a unit, and those that it got from its own last turn.
-    fn entering(&self, unit: &Unit) -> (Vec<&Input>, Vec<&Input>) {
-        let (mut from_outside, mut own) = (Vec::new(), Vec::new());
-        for node in &unit.nodes {
-            let facts = self.facts(*node);
-            let turns = unit.turns && facts.back.iter().any(|n| unit.nodes.contains(n));
-            for input in &facts.inputs {
-                let inside =
-                    !input.from.is_empty() && input.from.iter().all(|n| unit.nodes.contains(n));
-                if input.earlier && turns {
-                    own.push(input);
-                } else if !inside {
-                    from_outside.push(input);
-                }
-            }
-        }
-        (from_outside, own)
+    /// The inputs of a unit that do not come from the unit itself in this frame.
+    fn entering(&self, unit: &Unit) -> Vec<&Input> {
+        let inputs = unit.nodes.iter().flat_map(|n| &self.facts(*n).inputs);
+        let inside = |input: &&Input| {
+            input.by_passes
+                && !input.from.is_empty()
+                && input.from.iter().all(|n| unit.nodes.contains(n))
+        };
+        inputs.filter(|input| !inside(input)).collect()
+    }
+
+    /// Whether a loop got this from its own last turn, and that is where it began already.
+    fn began_there(&self, unit: &Unit, input: &Input, began: &BTreeSet<usize>) -> bool {
+        unit.turns
+            && !input.back.is_empty()
+            && input.back.iter().all(|n| unit.nodes.contains(n))
+            && input.from.iter().all(|n| began.contains(n))
     }
 
     fn unit(&mut self, number: usize, verdicts: &[Verdict], began: &BTreeSet<usize>) -> Verdict {
@@ -376,24 +382,23 @@ impl Judge<'_, '_> {
         };
         let odd = before.iter().find(|u| verdicts[**u].odd);
         // The inputs.
-        let (inputs, own) = self.entering(unit);
+        let inputs = self.entering(unit).into_iter();
+        let (own, inputs): (Vec<_>, Vec<_>) =
+            inputs.partition(|input| self.began_there(unit, input, began));
         let place = |input: &Input| format!("{} ({})", input.slot, input.texture);
         let (mut equal, mut most, mut not_finite, mut one_colour, mut dots) =
             (true, 0.0, 0.0, false, false);
         for input in &inputs {
-            let known = !matches!(input.state, State::Unknown | State::Bytes);
-            if known && !input.possible {
+            equal &= matches!(input.state, State::Equal);
+            most = f64::max(most, input.state.ratio().unwrap_or(0.0));
+            if input.state.ratio().is_some() && !input.possible {
                 verdict.known += 1;
                 verdict.explained |= input.state.differs();
-                equal &= matches!(input.state, State::Equal);
-                most = f64::max(most, input.state.ratio().unwrap_or(0.0));
                 if let Some(diff) = input.state.diff() {
                     not_finite = f64::max(not_finite, share_not_finite(&input.state));
                     one_colour |= diff.one_colour;
                     dots |= other_neighbours(&input.state);
                 }
-            } else if !input.possible && matches!(input.state, State::Bytes) {
-                equal = false;
             }
             if input.state.clean() && input.doubt.is_none() {
                 verdict.instead = verdict
@@ -407,8 +412,12 @@ impl Judge<'_, '_> {
                     place(input)
                 ),
                 (Some(doubt), _) => format!("{}: {doubt}", place(input)),
-                (None, State::Bytes) => format!(
+                (None, State::Few(_)) if input.state.other_bytes() => format!(
                     "{} has other bytes, and nobody knows how much it differs",
+                    place(input)
+                ),
+                (None, State::Few(_)) => format!(
+                    "too few figures of {} are known on both sides to say that it is the same",
                     place(input)
                 ),
                 (None, State::Unknown) => format!("nobody knows the content of {}", place(input)),
@@ -420,14 +429,6 @@ impl Judge<'_, '_> {
                 ),
             });
         }
-        let left = own.iter().filter(|input| input.state.differs());
-        if left
-            .clone()
-            .any(|input| !input.from.iter().all(|n| began.contains(n)))
-        {
-            doubts.push("what the last frame left in this loop differs already".to_owned());
-            verdict.explained = true;
-        }
         for node in &unit.nodes {
             if !self.frame.nodes[*node].certain {
                 doubts.push("it is not certain that these passes belong together".to_owned());
@@ -438,6 +439,14 @@ impl Judge<'_, '_> {
                         "the list of what it reads is not complete in {side}"
                     ));
                 }
+            }
+            if self
+                .facts(*node)
+                .outputs
+                .iter()
+                .any(|output| output.unclear)
+            {
+                doubts.push("nobody knows whether both write the same part".to_owned());
             }
             if let Some((a, b)) = self.pair(*node)
                 && a.writes.len() != b.writes.len()
@@ -475,16 +484,17 @@ impl Judge<'_, '_> {
                 a.constants == b.constants && a.program == b.program && a.programs == b.programs
             })
         });
-        let old = |input: &&Input| {
-            input.state.other_bytes() && !input.from.iter().all(|n| began.contains(n))
-        };
-        let bytes = same && equal && !own.iter().any(old) && output.other_bytes();
+        let bytes = same && equal && output.other_bytes();
         let built = self.frame.repeats() && pairs().flatten().all(|(a, b)| same_built(a, b));
         verdict.odd = odd.is_some() || bytes && built && ratio <= 1.0;
         if certain && verdict.bad && loud {
             verdict.begins = true;
             verdict.why = if moved {
                 "no input shows a difference, but the output goes to another place".to_owned()
+            } else if own.iter().any(|input| !input.state.clean()) {
+                "no input shows a difference but what it left itself in the last frame, where it \
+                 began already"
+                    .to_owned()
             } else {
                 "no input shows a difference, but the output does".to_owned()
             };
@@ -584,6 +594,37 @@ impl Judge<'_, '_> {
         all
     }
 
+    /// What comes from outside and differs, and who reads it.
+    fn outside(&self) -> Vec<Outside> {
+        let mut all: BTreeMap<usize, (State, Vec<usize>)> = BTreeMap::new();
+        for node in self.frame.first..self.frame.nodes.len() {
+            let certain = self.frame.nodes[node].certain;
+            let inputs = self.facts(node).inputs.iter().filter(|_| certain);
+            for (number, state) in inputs.flat_map(|input| &input.outside) {
+                if state.differs() || state.other_bytes() && state.ratio().is_none() {
+                    let (_, readers) = all
+                        .entry(*number)
+                        .or_insert_with(|| (state.clone(), Vec::new()));
+                    readers.push(node);
+                    readers.dedup();
+                }
+            }
+        }
+        let mut all: Vec<_> = all.into_iter().collect();
+        all.sort_by(|(_, (p, _)), (_, (q, _))| {
+            let order = q.rank().partial_cmp(&p.rank());
+            order.expect("no ratio is NaN")
+        });
+        let outside = all.into_iter().map(|(number, (state, readers))| {
+            let texture = self.frame.outside_name(number);
+            Outside {
+                content: compared("outside".to_owned(), texture, &state),
+                read_by: readers.iter().map(|n| self.frame.names(*n)).collect(),
+            }
+        });
+        outside.collect()
+    }
+
     fn findings(&self, verdicts: &[Verdict], report: &mut FrameReport) {
         let mut worse = Vec::new();
         for (unit, verdict) in self.units.iter().zip(verdicts) {
@@ -636,7 +677,7 @@ impl Judge<'_, '_> {
             _ if self.frame.nodes[nodes[0]].pair().is_none() => What::Group,
             _ => What::Pass,
         };
-        let (mut inputs, _) = self.entering(unit);
+        let mut inputs = self.entering(unit);
         // The same content may enter several passes.
         let mut seen = BTreeSet::new();
         inputs.retain(|input| {
@@ -646,7 +687,19 @@ impl Judge<'_, '_> {
             let mut from = input.from.clone();
             from.sort_unstable();
             from.dedup();
-            let from: Vec<String> = from.iter().take(3).map(|n| self.words(*n)).collect();
+            let first = self.frame.first;
+            let words = |n: &usize| {
+                let when = if *n < first {
+                    " of an earlier frame"
+                } else {
+                    ""
+                };
+                format!("{}{when}", self.words(*n))
+            };
+            let mut from: Vec<String> = from.iter().take(3).map(words).collect();
+            if !input.outside.is_empty() {
+                from.push("outside".to_owned());
+            }
             if from.is_empty() {
                 input.texture.clone()
             } else {
@@ -784,7 +837,8 @@ fn compared(slot: String, texture: String, state: &State) -> Compared {
             State::Equal if texture == NOTHING => "empty on both sides",
             State::Equal => "equal hash",
             State::Unseen(_) => "no difference seen",
-            State::Bytes => "other bytes",
+            State::Few(_) if state.other_bytes() => "other bytes",
+            State::Few(_) => "too few figures",
             State::Differs(_) => "differs",
             State::Unknown => "not known",
         },
@@ -854,16 +908,16 @@ impl Judge<'_, '_> {
                 }
                 let inputs = facts.inputs.iter().filter(|input| !input.state.clean());
                 for input in inputs.filter(|input| !one || sure(input)) {
-                    let turns = facts.back.iter().filter(|_| input.earlier);
+                    let turns = input.back.iter();
                     let turns =
                         turns.filter(|n| self.unit_of[**n - first] == self.unit_of[at - first]);
-                    let from = input.from.iter().filter(|n| **n >= first && !input.earlier);
+                    let from = input.from.iter().filter(|n| **n >= first);
                     // It came from outside or from an earlier frame.
                     bad_before |=
-                        sure(&input) && from.clone().next().is_none() && facts.back.is_empty();
+                        sure(&input) && from.clone().next().is_none() && input.back.is_empty();
                     for from in from.chain(turns) {
                         let facts = self.facts(*from);
-                        bad_before |= facts.bad() && *from != node && !input.earlier;
+                        bad_before |= facts.bad() && *from != node && !input.back.contains(from);
                         if !facts.good() && seen.insert(*from) {
                             way.push(*from);
                         }
@@ -954,7 +1008,7 @@ impl Judge<'_, '_> {
     /// What to record next, so that a range gets as small as possible.
     fn next(&self, bad: usize, between: &[usize], earlier: &[usize]) -> Vec<Next> {
         let mut next = Vec::new();
-        let doubted = |input: &Input| !input.state.clean() && !input.seen;
+        let doubted = |input: &Input| !input.state.clean() && !input.seen && !input.told;
         let facts = self.facts(bad);
         // The passes of a loop are judged together, so the reads of all of them count.
         let loop_ = &self.units[self.unit_of[bad - self.frame.first]].nodes;
@@ -981,13 +1035,21 @@ impl Judge<'_, '_> {
         };
         let open = |nodes: &[usize]| -> Vec<usize> {
             let unknown = |n: &&usize| match **n >= first {
-                true => **n != bad && !self.facts(**n).good(),
+                true => {
+                    let mut outputs = self.facts(**n).outputs.iter();
+                    **n != bad && outputs.any(|output| output.state.ratio().is_none())
+                }
                 false => !known(**n),
             };
             nodes.iter().filter(unknown).copied().collect()
         };
         // If it is known through which input the damage came, whoever wrote that comes first.
-        let direct = facts.inputs.iter().filter(|input| input.state.differs());
+        let one = facts.inputs.iter().any(|input| input.state.differs());
+        let direct = facts.inputs.iter().filter(|input| match one {
+            true => input.state.differs(),
+            // To ask for what the pass sees is no use if that is there already.
+            false => input.told && !input.state.clean(),
+        });
         let mut direct = open(
             &direct
                 .flat_map(|input| input.from.clone())
@@ -1035,8 +1097,15 @@ impl Judge<'_, '_> {
             .count();
         add(
             unknown,
-            "output is not known on both sides",
-            "outputs are not known on both sides",
+            "output is not known on both sides, or only a few of its figures",
+            "outputs are not known on both sides, or only a few of their figures",
+        );
+        let unclear = self.facts.iter().flat_map(|facts| &facts.outputs);
+        let unclear = unclear.filter(|output| output.unclear).count();
+        add(
+            unclear,
+            "output goes to a place that may be another one than in A",
+            "outputs go to places that may be others than in A",
         );
         let open = self
             .facts

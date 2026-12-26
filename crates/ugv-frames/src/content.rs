@@ -58,9 +58,9 @@ pub struct Common {
 }
 
 impl Content {
-    /// Says what does not fit together.
-    pub(crate) fn check(&self) -> Result<(), String> {
-        let lists = [
+    /// How long the lists are.
+    pub(crate) fn lists(&self) -> [(&'static str, Option<usize>); 9] {
+        [
             ("lowest", self.lowest.as_ref().map(Vec::len)),
             ("highest", self.highest.as_ref().map(Vec::len)),
             ("mean", self.mean.as_ref().map(Vec::len)),
@@ -70,7 +70,12 @@ impl Content {
             ("common", self.common.as_ref().map(|c| c.value.len())),
             ("grid", self.grid.as_ref().map(Vec::len)),
             ("neighbours", self.neighbours.as_ref().map(Vec::len)),
-        ];
+        ]
+    }
+
+    /// Says what does not fit together.
+    pub(crate) fn check(&self) -> Result<(), String> {
+        let lists = self.lists();
         let mut given = lists
             .iter()
             .filter_map(|(name, len)| len.map(|len| (*name, len)));

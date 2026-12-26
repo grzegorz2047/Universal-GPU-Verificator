@@ -19,6 +19,6 @@ pub use content::{Common, Content, Format, measure};
 pub use diff::{Area, Figure, Tolerance};
 pub use read::{Constant, Frames, Kind};
 pub use report::{
-    Compared, Comparison, Finding, FrameReport, MatchReport, Next, Options, PassNames, Range,
-    Report, Scene, SideReport, What,
+    Compared, Comparison, Finding, FrameReport, MatchReport, Next, Options, Outside, PassNames,
+    Range, Report, Scene, SideReport, What,
 };

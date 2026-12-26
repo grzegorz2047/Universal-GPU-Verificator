@@ -138,10 +138,8 @@ impl Image {
         [0, 0, self.width, self.height]
     }
 
-    /// One of four tiles.
-    pub fn tile(&self, tile: usize) -> [usize; 4] {
-        let [w, h] = [self.width / 2, self.height / 2];
-        [tile % 2 * w, tile / 2 * h, w, h]
+    pub fn part(&self, [left, top, w, h]: [usize; 4]) -> Self {
+        Self::draw(self.format, w, h, |x, y| self.at(left + x, top + y))
     }
 
     fn bytes(&self, [left, top, w, h]: [usize; 4]) -> Vec<u8> {

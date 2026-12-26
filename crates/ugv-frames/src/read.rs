@@ -41,7 +41,7 @@ pub enum Constant {
 }
 
 /// A part of a texture. What is not given means all of them.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, PartialOrd, Ord)]
 #[serde(deny_unknown_fields, default)]
 pub(crate) struct Part {
     pub mip: Option<u32>,
@@ -81,8 +81,8 @@ pub(crate) struct Inputs {
     pub sources: Vec<Source>,
     /// Whether the sources cover all that is read.
     pub described: bool,
-    /// The last pass that wrote something else into the same memory since then.
-    pub overwritten: Option<usize>,
+    /// What was written last into the same memory since then, for another texture.
+    pub overwritten: Option<Source>,
 }
 
 #[derive(Clone, Debug)]
@@ -276,10 +276,54 @@ fn without([x, y, w, h]: [u32; 4], other: [u32; 4]) -> Option<Vec<[u32; 4]>> {
 impl Part {
     /// The rectangle of this part, if it is known. `size` is that of the texture.
     pub fn area(&self, size: Option<[u32; 2]>) -> Option<[u32; 4]> {
-        self.rect.or_else(|| {
-            let mip = self.mip.unwrap_or(0).min(31);
-            size.map(|[w, h]| [0, 0, (w >> mip).max(1), (h >> mip).max(1)])
-        })
+        self.rect.or_else(|| self.level(size))
+    }
+
+    /// All of this mip.
+    fn level(&self, size: Option<[u32; 2]>) -> Option<[u32; 4]> {
+        let mip = self.mip.unwrap_or(0).min(31);
+        size.map(|[w, h]| [0, 0, (w >> mip).max(1), (h >> mip).max(1)])
+    }
+
+    /// Whether the two have something in common.
+    pub fn overlaps(&self, other: &Self) -> bool {
+        let rects = match (self.rect, other.rect) {
+            (Some(a), Some(b)) => without(a, b).is_some(),
+            _ => true,
+        };
+        index(self.mip, other.mip).0 && index(self.layer, other.layer).0 && rects
+    }
+
+    /// What is left of the overlap with `read` after all parts of `newer` were written over it.
+    fn is_hidden(&self, read: &Self, newer: &[Self], size: Option<[u32; 2]>) -> bool {
+        let both = Self {
+            mip: self.mip.or(read.mip),
+            layer: self.layer.or(read.layer),
+            rect: None,
+        };
+        let mut left = match (self.rect, read.rect) {
+            (Some([x, y, w, h]), Some([u, v, wide, high])) => {
+                let (left, top) = (x.max(u), y.max(v));
+                let right = x.saturating_add(w).min(u.saturating_add(wide));
+                let bottom = y.saturating_add(h).min(v.saturating_add(high));
+                vec![[left, top, right - left, bottom - top]]
+            }
+            (Some(one), None) | (None, Some(one)) => vec![one],
+            // If the size is not known, only a write of everything hides it.
+            (None, None) => vec![both.level(size).unwrap_or([0, 0, u32::MAX, u32::MAX])],
+        };
+        for part in newer {
+            if index(part.mip, both.mip).1 && index(part.layer, both.layer).1 {
+                left = match part.rect {
+                    None => Vec::new(),
+                    Some(rect) => left
+                        .into_iter()
+                        .flat_map(|one| without(one, rect).unwrap_or_else(|| vec![one]))
+                        .collect(),
+                };
+            }
+        }
+        left.is_empty()
     }
 }
 
@@ -322,6 +366,9 @@ impl Books {
         // those that the file knows.
         let mut touched = Vec::new();
         let (mut sources, mut oldest) = (Vec::new(), usize::MAX);
+        // The parts of the newer writes. A write to one layer leaves a read of all layers open, but
+        // it hides the older writes to the same layer.
+        let mut newer: Vec<Part> = Vec::new();
         for event in self.events[texture].iter().rev() {
             if left.is_empty() {
                 break;
@@ -331,6 +378,10 @@ impl Books {
             {
                 continue;
             }
+            if !event.part.overlaps(&part) || event.part.is_hidden(&part, &newer, size) {
+                continue;
+            }
+            newer.push(event.part);
             let (mut rest, mut used) = (Vec::new(), false);
             for part in left {
                 let (mip, all_mips) = index(event.part.mip, part.mip);
@@ -375,8 +426,8 @@ impl Books {
         }
     }
 
-    /// The last pass that wrote something else into the memory of `texture` after `time`.
-    fn overwritten(&self, textures: &[Texture], texture: usize, time: usize) -> Option<usize> {
+    /// What was written last into the memory of `texture` after `time`, for another one.
+    fn overwritten(&self, textures: &[Texture], texture: usize, time: usize) -> Option<Source> {
         let place = textures[texture].place.as_ref()?;
         let others = self.memories.get(&place.memory)?.iter();
         let events = others
@@ -386,13 +437,10 @@ impl Books {
                 other.is_some_and(|other| other.from < place.to && place.from < other.to)
             })
             .flat_map(|other| self.events[*other].iter().rev().take(1));
-        let last = events
-            .filter(|event| event.time > time)
-            .max_by_key(|event| event.time)?;
-        match last.source {
-            Source::Pass(pass, _) => Some(pass),
-            Source::Outside(_) => None,
-        }
+        let events = events.filter(|event| event.time > time);
+        events
+            .max_by_key(|event| event.time)
+            .map(|event| event.source)
     }
 }
 
@@ -400,7 +448,8 @@ impl Books {
 #[derive(Default)]
 struct Reader {
     handles: HashMap<String, usize>,
-    books: Books,
+    /// What happens, in the order of the file: a pass, or something from outside.
+    order: Vec<Source>,
     textures: Vec<Texture>,
     outside: Vec<Outside>,
     passes: Vec<Pass>,
@@ -434,11 +483,6 @@ impl Reader {
             return Err("`size` has to be more than 0".to_owned());
         }
         let number = self.textures.len();
-        if let Some(place) = &place {
-            let all = self.books.memories.entry(place.memory.clone()).or_default();
-            all.push(number);
-        }
-        self.books.events.push(Vec::new());
         self.handles.insert(handle.clone(), number);
         self.textures.push(Texture {
             handle: one_line(handle),
@@ -464,15 +508,9 @@ impl Reader {
             _ => return Err("a read has either a `texture` or `\"empty\":true`".to_owned()),
         };
         Self::check(&read.part, read.content.as_ref())?;
-        let before = read.last_frame.then_some(self.frame);
-        let find = |texture| {
-            let (textures, passes) = (&self.textures, &self.passes);
-            self.books
-                .find(textures, passes, texture, read.part, before)
-        };
         Ok(Read {
             slot: read.slot.map(one_line),
-            inputs: texture.map(find).unwrap_or_default(),
+            inputs: Inputs::default(),
             texture,
             part: read.part,
             possible: read.possible,
@@ -503,25 +541,16 @@ impl Reader {
         for write in line.writes.unwrap_or_default() {
             Self::check(&write.part, write.content.as_ref())?;
             let texture = self.texture(&write.texture)?;
-            let all = write.replaces.unwrap_or(match kind {
-                Kind::Clear => Replaces::All,
-                _ => Replaces::Part,
-            });
-            let keeps_old = write.blends || all == Replaces::Part;
-            let (textures, passes) = (&self.textures, &self.passes);
-            let old = self.books.find(textures, passes, texture, write.part, None);
+            let keeps_old = write.blends || write.replaces != Some(Replaces::All);
             writes.push(Write {
                 texture,
                 part: write.part,
                 keeps_old,
                 content: write.content,
-                old,
+                old: Inputs::default(),
             });
         }
-        for (i, write) in writes.iter().enumerate() {
-            let source = Source::Pass(self.passes.len(), i);
-            self.books.write(write.texture, source, write.part);
-        }
+        self.order.push(Source::Pass(self.passes.len(), 0));
         self.passes.push(Pass {
             frame,
             number: self.number,
@@ -560,8 +589,7 @@ impl Reader {
                 let texture = self.texture(&handle)?;
                 let part = line.part.unwrap_or_default();
                 Self::check(&part, line.content.as_ref())?;
-                let source = Source::Outside(self.outside.len());
-                self.books.write(texture, source, part);
+                self.order.push(Source::Outside(self.outside.len()));
                 self.outside.push(Outside {
                     texture,
                     part,
@@ -575,6 +603,80 @@ impl Reader {
                       `pass`, with the keys that belong to it"
                     .to_owned(),
             ),
+        }
+    }
+}
+
+impl Reader {
+    /// Brings all parts to one form: what means all of a texture is no part. "All mips" and mip 0
+    /// are the same if the file never speaks of another mip.
+    fn one_form(&mut self) {
+        let mut several = vec![[false; 2]; self.textures.len()];
+        let mut parts: Vec<(usize, &mut Part)> = Vec::new();
+        for pass in &mut self.passes {
+            let reads = pass.reads.iter_mut();
+            parts.extend(reads.filter_map(|read| Some((read.texture?, &mut read.part))));
+            let writes = pass.writes.iter_mut();
+            parts.extend(writes.map(|write| (write.texture, &mut write.part)));
+        }
+        let outside = self.outside.iter_mut();
+        parts.extend(outside.map(|outside| (outside.texture, &mut outside.part)));
+        for (texture, part) in &parts {
+            several[*texture][0] |= part.mip.is_some_and(|mip| mip > 0);
+            several[*texture][1] |= part.layer.is_some_and(|layer| layer > 0);
+        }
+        for (texture, part) in parts {
+            let level = part.level(self.textures[texture].size);
+            if let (Some([x, y, w, h]), Some([_, _, width, height])) = (part.rect, level)
+                && [x, y] == [0, 0]
+                && w >= width
+                && h >= height
+            {
+                part.rect = None;
+            }
+            part.mip = part.mip.filter(|_| several[texture][0]);
+            part.layer = part.layer.filter(|_| several[texture][1]);
+        }
+    }
+
+    /// Finds out what every read depends on.
+    fn follow(&mut self) {
+        let mut books = Books::default();
+        books.events.resize_with(self.textures.len(), Vec::new);
+        for (number, texture) in self.textures.iter().enumerate() {
+            if let Some(place) = &texture.place {
+                let all = books.memories.entry(place.memory.clone()).or_default();
+                all.push(number);
+            }
+        }
+        for step in &self.order {
+            let Source::Pass(number, _) = *step else {
+                if let Source::Outside(number) = step {
+                    let outside = &self.outside[*number];
+                    books.write(outside.texture, *step, outside.part);
+                }
+                continue;
+            };
+            let find = |texture: usize, part: Part, before| {
+                books.find(&self.textures, &self.passes, texture, part, before)
+            };
+            let pass = &self.passes[number];
+            let reads = pass.reads.iter().map(|read| {
+                let before = read.last_frame.then_some(pass.frame);
+                let find = |texture| find(texture, read.part, before);
+                read.texture.map(find).unwrap_or_default()
+            });
+            let reads: Vec<Inputs> = reads.collect();
+            let writes = pass.writes.iter();
+            let old: Vec<Inputs> = writes.map(|w| find(w.texture, w.part, None)).collect();
+            let pass = &mut self.passes[number];
+            for (read, inputs) in pass.reads.iter_mut().zip(reads) {
+                read.inputs = inputs;
+            }
+            for (i, (write, old)) in pass.writes.iter_mut().zip(old).enumerate() {
+                write.old = old;
+                books.write(write.texture, Source::Pass(number, i), write.part);
+            }
         }
     }
 }
@@ -632,6 +734,8 @@ impl Frames {
         if reader.passes.is_empty() {
             return Err("there are no passes".to_owned());
         }
+        reader.one_form();
+        reader.follow();
         let short = file.rsplit(['/', '\\']).next().unwrap_or(file);
         let short = short.strip_suffix(".jsonl").unwrap_or(short);
         Ok(Self {

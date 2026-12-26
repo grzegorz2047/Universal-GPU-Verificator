@@ -62,6 +62,8 @@ pub struct FrameReport {
     pub contents: Vec<Compared>,
     /// Outputs whose size or format differs.
     pub other_shape: Vec<String>,
+    /// What comes from outside and differs already.
+    pub outside: Vec<Outside>,
     /// Passes whose known inputs show no difference, and how many of them have an output that
     /// differs.
     pub beginnings: [usize; 2],
@@ -156,7 +158,8 @@ pub struct Compared {
     pub slot: String,
     /// The texture, and who wrote it.
     pub texture: String,
-    /// `equal hash`, `empty on both sides`, `no difference seen`, `differs`, `other bytes` or `not known`.
+    /// `equal hash`, `empty on both sides`, `no difference seen`, `differs`, `other bytes`,
+    /// `too few figures` or `not known`.
     pub state: &'static str,
     /// The largest difference in tolerances. Nothing if it is not known or never within it.
     pub ratio: Option<f64>,
@@ -164,6 +167,15 @@ pub struct Compared {
     pub figures: Vec<Figure>,
     /// Where it differs.
     pub area: Option<Area>,
+}
+
+/// Something that no pass wrote, and that differs.
+#[derive(Clone, Debug, Serialize)]
+pub struct Outside {
+    /// The texture and its figures.
+    pub content: Compared,
+    /// The passes of this frame that read it.
+    pub read_by: Vec<PassNames>,
 }
 
 /// The pass that broke the picture is one of these, if the damage was not hidden.

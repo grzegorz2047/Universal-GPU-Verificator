@@ -4,7 +4,7 @@
 mod small;
 
 use serde_json::{Value, json};
-use small::{File, content, frame, full, named, report};
+use small::{File, content, frame, named, report};
 use ugv_frames::{Options, Report, compare};
 
 const NOBODY: [&str; 0] = [];
@@ -50,7 +50,8 @@ fn a_figure_that_one_side_does_not_have_is_not_compared() {
 #[test]
 fn all_black_is_not_all_white() {
     let all = |value: f64| json!({"common": {"value": [value], "share": 1.0}});
-    assert_eq!(light_is_only_known_as(all(0.0), all(1.0)), NOBODY);
+    // Now it is seen where it begins.
+    assert_eq!(light_is_only_known_as(all(0.0), all(1.0)), ["light"]);
 }
 
 #[test]
@@ -149,7 +150,7 @@ fn a_history_from_outside_that_differs_explains_the_loop() {
     };
     let (good, bad) = (one(0.4, 0.4), one(8.0, 5.0));
     assert_eq!(named(&report(&good, &bad)), NOBODY);
-    assert!(text(&good, &bad).contains("history, from outside: differs"));
+    assert!(text(&good, &bad).contains("\n  history: differs, "));
 }
 
 // 4. One place that is written in two ways.
@@ -188,7 +189,7 @@ fn letterbox(cleared: bool) -> Vec<String> {
             file.0.extend(after);
         }
         file.change("light", |light| {
-            light["writes"][0]["content"] = full(0.4);
+            light["writes"][0]["content"] = content(0.4);
             light["writes"][0]["part"] = json!({"rect": rect});
         })
     };
@@ -251,10 +252,10 @@ fn a_copy_that_nobody_knows_anything_about_is_not_named() {
 fn a_wrong_tile_that_the_whole_atlas_hides_explains_who_reads_it() {
     let atlas = |whole: f64, tile: f64, light: f64| {
         frame(0.4, light)
-            .change("light", writes(full(whole)))
+            .change("light", writes(content(whole)))
             .change("tone", |tone| {
                 tone["reads"][0]["part"] = json!({"rect": [0, 0, 4, 4]});
-                tone["reads"][0]["content"] = full(tile);
+                tone["reads"][0]["content"] = content(tile);
                 tone["reads"][0]["content"]["pixels"] = 16.into();
             })
     };
@@ -398,4 +399,172 @@ fn who_reads_a_texture_is_not_to_blame_if_its_writer_took_another_one() {
     };
     let report = report(&file("shadow", 0.4), &file("other", 4.0));
     assert!(!named(&report).contains(&"light".to_owned()));
+}
+
+// These were found by `knowledge.rs`, which takes knowledge away, and by the larger renderer. Not
+// all of them went wrong in the first version: some did only while the ones above were repaired.
+
+#[test]
+fn a_missing_figure_makes_no_tolerance_smaller() {
+    let without = |value: f64, missing: &[&str]| {
+        let mut content = content(value);
+        for figure in missing {
+            content.as_object_mut().unwrap().remove(*figure);
+        }
+        frame(0.4, 0.6).change("light", writes(content))
+    };
+    for missing in [&["lowest"][..], &["mean"], &["lowest", "grid"], &["grid"]] {
+        let (good, bad) = (without(0.4, missing), without(0.404, missing));
+        assert_eq!(named(&report(&good, &bad)), NOBODY, "{missing:?}");
+    }
+}
+
+#[test]
+fn a_count_that_is_missing_on_one_side_leaves_a_doubt() {
+    let mut broken = content(0.4);
+    broken.as_object_mut().unwrap().remove("nan");
+    broken["hash"] = "other".into();
+    assert_eq!(light_is_only_known_as(content(0.4), broken), NOBODY);
+}
+
+#[test]
+fn a_possible_read_that_differs_a_little_leaves_a_doubt() {
+    let one = |light: f64, picture: f64| {
+        frame(light, picture).change("tone", |tone| tone["reads"][0]["possible"] = true.into())
+    };
+    let report = report(&one(0.4, 0.6), &one(0.408, 0.62));
+    assert_eq!(named(&report), NOBODY);
+}
+
+#[test]
+fn hashes_say_nothing_if_the_size_is_not_known() {
+    let one = |pixels: u64, hash: &str| {
+        let mut file = frame(0.4, 0.6).change(
+            "light",
+            writes(json!({
+                "pixels": pixels, "common": {"value": [0.4], "share": 1.0}, "hash": hash,
+            })),
+        );
+        file.0[0]["repeats"] = true.into();
+        let line = |line: &&mut Value| line["texture"] == "light";
+        let line = file.0.iter_mut().find(line).unwrap();
+        line.as_object_mut().unwrap().remove("size");
+        file
+    };
+    assert_eq!(named(&report(&one(4096, "a"), &one(1024, "b"))), NOBODY);
+}
+
+#[test]
+fn a_reader_of_something_else_does_not_blame_a_pass_that_only_one_side_has() {
+    let good = frame(0.4, 0.6);
+    let mut bad = frame(0.4, 6.0);
+    let tone = bad.0.pop().unwrap();
+    bad = bad
+        .texture("copied", None)
+        .pass(1, "copy", &["shadow"], "copied", 0.3);
+    bad.0.push(tone);
+    bad = bad.change("tone", |tone| tone["reads"][0]["texture"] = "copied".into());
+    assert!(!named(&report(&good, &bad)).contains(&"copy".to_owned()));
+}
+
+/// Passes with one name draw layers, and `sky` reads all of them.
+fn layers(frame_number: u64, layers: [u64; 4], sky: f64) -> File {
+    let mut file = File::new()
+        .texture("geometry", None)
+        .texture("cube", None)
+        .texture("sky", None)
+        .texture("other", None)
+        .outside("geometry", 1.0)
+        .outside("cube", 0.5)
+        .pass(frame_number, "first", &["geometry"], "other", 0.7);
+    for (i, layer) in layers.into_iter().enumerate() {
+        let value = 0.1 + 0.2 * i as f64;
+        file = file
+            .pass(frame_number, "face", &["geometry"], "cube", value)
+            .change("face", |face| {
+                face["writes"][0]["part"] = json!({"layer": layer});
+            });
+    }
+    file.pass(frame_number, "sky", &["cube"], "sky", sky)
+        .change("sky", |sky| sky["reads"][0]["possible"] = true.into())
+}
+
+#[test]
+fn a_pass_whose_place_another_one_took_is_not_named_alone() {
+    let (good, bad) = (layers(1, [0, 1, 2, 3], 0.4), layers(1, [0, 1, 2, 0], 4.0));
+    for finding in &report(&good, &bad).frames[0].begins {
+        // The fourth face is the one with the fault.
+        assert!(finding.in_a().contains(&5), "{:?}", finding.in_a());
+    }
+}
+
+#[test]
+fn a_frame_with_another_number_may_draw_another_tile() {
+    let one = |frame: u64, layer: u64| {
+        File::new()
+            .texture("geometry", None)
+            .texture("cube", None)
+            .outside("geometry", 1.0)
+            .outside("cube", 0.5)
+            .pass(frame, "first", &["geometry"], "geometry", 0.7)
+            .pass(frame, "face", &["geometry"], "cube", 0.2)
+            .change("face", |face| {
+                face["writes"][0]["part"] = json!({"layer": layer});
+            })
+    };
+    assert_eq!(named(&report(&one(1, 0), &one(2, 1))), NOBODY);
+}
+
+#[test]
+fn a_group_is_not_named_for_contents_that_may_belong_to_different_passes() {
+    // Four blurs that nothing tells apart, and that B draws in another order. Only the content of
+    // the one that comes last is there.
+    let blurs = |values: [f64; 4]| {
+        let mut file = frame(0.4, 0.6);
+        for (i, value) in values.into_iter().enumerate() {
+            let to = format!("b{i}");
+            file = file
+                .texture(&to, None)
+                .pass(1, "blur", &["light"], &to, value);
+            if i < 3 {
+                file = file.change("blur", writes(Value::Null));
+            }
+        }
+        file
+    };
+    let (a, b) = (blurs([0.4, 0.9, 2.0, 5.0]), blurs([5.0, 2.0, 0.9, 0.4]));
+    assert_eq!(named(&report(&a, &b)), NOBODY);
+}
+
+#[test]
+fn figures_of_the_last_frame_do_not_clear_an_input_if_every_byte_counts() {
+    // The first frame was drawn with another setting, and has no hashes. The second one can be
+    // compared byte by byte.
+    let two = |setting: u64, hash: &str| {
+        let mut file = history(content(0.5), 0.4);
+        file.0[0]["repeats"] = true.into();
+        for line in file.0.iter_mut().filter(|line| line["pass"].is_string()) {
+            let last = line["frame"] == 2;
+            if !last {
+                line["constants"] = json!({"setting": setting});
+            }
+            for write in line["writes"].as_array_mut().unwrap() {
+                let content = write["content"].as_object_mut();
+                if let Some(content) = content.filter(|_| !last) {
+                    content.remove("hash");
+                }
+            }
+            line["built"] = if last {
+                "x".into()
+            } else {
+                format!("x{setting}").into()
+            };
+            if last && line["name"] == "taa" {
+                line["writes"][0]["content"]["hash"] = hash.into();
+            }
+        }
+        file
+    };
+    let report = report(&two(1, "a"), &two(2, "b"));
+    assert!(!named(&report).contains(&"taa".to_owned()));
 }

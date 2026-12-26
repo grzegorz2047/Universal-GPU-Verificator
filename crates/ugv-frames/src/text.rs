@@ -3,7 +3,7 @@
 use crate::content::CELLS;
 use crate::diff::{Area, Figure};
 use crate::report::{
-    Compared, Comparison, Finding, FrameReport, PassNames, Range, Scene, SideReport, What,
+    Compared, Comparison, Finding, FrameReport, Outside, PassNames, Range, Scene, SideReport, What,
 };
 use std::fmt::Write as _;
 
@@ -108,11 +108,16 @@ impl Figure {
             "grid" => "all cells of the grid",
             "cell" => "the worst cell of the grid",
             "most frequent" => "most frequent, share",
+            "only value" => "the value of all pixels",
             what => what,
         };
         let values = match (self.a, self.b) {
             (Some(a), Some(b)) => format!("{} in A, {} in B", number(a), number(b)),
-            (_, Some(off)) => format!("differ by {} on average", number(off)),
+            (_, Some(off)) if self.what == "grid" => {
+                format!("differ by {} on average", number(off))
+            }
+            (Some(a), _) => format!("{} in A, not finite in B", number(a)),
+            (_, Some(b)) => format!("not finite in A, {} in B", number(b)),
             _ => String::new(),
         };
         format!("{what}{channel}: {values}; {}", ratio(self.ratio))
@@ -120,17 +125,27 @@ impl Figure {
 }
 
 fn compared(text: &mut String, title: &str, compared: &Compared, figures: usize) {
-    let known = ["differs", "no difference seen"].contains(&compared.state);
-    let off = if known {
-        format!(", {}", ratio(compared.ratio))
-    } else {
-        String::new()
-    };
     let _ = writeln!(
         text,
-        "      {title} {}, {}: {}{off}",
-        compared.slot, compared.texture, compared.state
+        "      {title} {}, {}: {}",
+        compared.slot,
+        compared.texture,
+        state(compared)
     );
+    details(text, compared, figures);
+}
+
+/// `differs, 3.2 x`
+fn state(compared: &Compared) -> String {
+    if ["differs", "no difference seen"].contains(&compared.state) {
+        format!("{}, {}", compared.state, ratio(compared.ratio))
+    } else {
+        compared.state.to_owned()
+    }
+}
+
+/// The figures that differ, and where.
+fn details(text: &mut String, compared: &Compared, figures: usize) {
     if compared.state != "differs" {
         return;
     }
@@ -183,6 +198,23 @@ fn finding(text: &mut String, finding: &Finding, first: &str) {
     if finding.causes.len() > LISTED + 3 {
         let _ = writeln!(text, "      and {} more", finding.causes.len() - LISTED - 3);
     }
+}
+
+fn outside(text: &mut String, all: &[Outside]) {
+    if all.is_empty() {
+        return;
+    }
+    text.push_str("\nIT DIFFERS ALREADY OUTSIDE (no pass wrote it)\n");
+    for one in all.iter().take(LISTED) {
+        let _ = writeln!(text, "  {}: {}", one.content.texture, state(&one.content));
+        details(text, &one.content, 3);
+        let mut readers: Vec<String> = one.read_by.iter().take(LISTED).map(pass).collect();
+        if one.read_by.len() > LISTED {
+            readers.push(format!("{} more", one.read_by.len() - LISTED));
+        }
+        let _ = writeln!(text, "      read by: {}", readers.join(", "));
+    }
+    more(text, all.len(), LISTED);
 }
 
 fn more(text: &mut String, all: usize, listed: usize) {
@@ -344,6 +376,7 @@ fn frame(text: &mut String, frame: &FrameReport) {
             ". One broken pass makes one of them differ, another scene most"
         }
     );
+    outside(text, &frame.outside);
     if frame.scene == Scene::Another {
         text.push_str(
             "\nTHE FRAMES SHOW ANOTHER SCENE\n  Too many passes differ that do not depend on each other. One \

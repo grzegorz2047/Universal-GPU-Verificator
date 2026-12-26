@@ -57,7 +57,7 @@ jobs:
       - name: How often the right pass of a frame is named, and never a wrong one
         # The tests above do the same with fewer seeds on both systems.
         if: runner.os == 'Linux'
-        run: cargo test --release -p ugv-frames --test truth --locked -- --ignored --nocapture --test-threads 1
+        run: cargo test --release -p ugv-frames --test truth --test knowledge --locked -- --ignored --nocapture --test-threads 1
       - name: Calibrate the harness with the reference implementation
         run: ./target/release/ugv calibrate --json calibrate.json --live-recording live-reference.ugv
       - name: Check the two attached examples
@@ -103,7 +103,7 @@ jobs:
           $draw good-frames.jsonl
           $draw bad-frames.jsonl other-time other-machine light nan
           ./target/release/ugv frames compare good-frames.jsonl bad-frames.jsonl --json frames.json | tee frames.txt
-          grep -A1 "^IT BEGINS HERE" frames.txt | grep 'pass 8 "light"'
+          grep -A1 "^IT BEGINS HERE" frames.txt | grep 'pass 13 "light"'
           ./target/release/ugv frames check bad-frames.jsonl | tee -a frames.txt
       - uses: actions/upload-artifact@v4
         with:

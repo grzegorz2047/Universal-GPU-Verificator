@@ -26,9 +26,10 @@ pass unnoticed. A complete example, with one frame:
 {"texture":"c","name":"colour","size":[1920,1080],"format":"rgba16f"}
 {"texture":"b","name":"blurred","size":[960,540],"format":"rgba16f","memory":"heap 1","offset":0,"bytes":4147200}
 {"texture":"e","name":"exposure","size":[1,1],"format":"r32f"}
+{"outside":"e","content":{"pixels":1,"common":{"value":[1.9],"share":1}}}
 {"texture":"o","name":"picture","size":[1920,1080],"format":"rgba8"}
 {"pass":"draw","frame":100,"name":"shadow","program":"p1","reads":[{"slot":"vertices","texture":"g"}],"writes":[{"texture":"s","replaces":"all","content":{"pixels":1048576,"lowest":[0.21],"highest":[1],"mean":[0.83],"nan":[0],"infinite":[0],"negative":[0],"common":{"value":[1],"share":0.61},"neighbours":[0.004],"hash":"07c1"}}]}
-{"pass":"draw","frame":100,"name":"depth","program":"p2","reads":[{"slot":"vertices","texture":"g"}],"writes":[{"texture":"d","replaces":"all","content":{"pixels":2073600,"lowest":[0.08],"highest":[1],"mean":[0.52],"nan":[0],"infinite":[0],"negative":[0],"common":{"value":[1],"share":0.22},"neighbours":[0.002],"hash":"9b3e"}}]}
+{"pass":"draw","frame":100,"name":"depth","program":"p2","reads":[{"slot":"vertices","texture":"g"}],"writes":[{"texture":"d","replaces":"all","content":{"pixels":2073600,"lowest":[0.08],"highest":[1],"mean":[0.52],"nan":[0],"infinite":[0],"negative":[0],"common":{"value":[1],"share":0.22},"neighbours":[0.002],"grid":[[1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,0.72,0.72,0.72,0.72,0.72,0.72,0.72,0.72,0.72,0.72,0.72,0.72,0.72,0.72,0.72,0.72,0.67,0.67,0.67,0.67,0.67,0.67,0.67,0.67,0.67,0.67,0.67,0.67,0.67,0.67,0.67,0.67,0.62,0.62,0.62,0.62,0.62,0.62,0.62,0.62,0.62,0.62,0.62,0.62,0.62,0.62,0.62,0.62,0.56,0.56,0.56,0.56,0.56,0.56,0.56,0.56,0.56,0.56,0.56,0.56,0.56,0.56,0.56,0.56,0.51,0.51,0.51,0.51,0.51,0.51,0.51,0.51,0.51,0.51,0.51,0.51,0.51,0.51,0.51,0.51,0.46,0.46,0.46,0.46,0.46,0.46,0.46,0.46,0.46,0.46,0.46,0.46,0.46,0.46,0.46,0.46,0.41,0.41,0.41,0.41,0.41,0.41,0.41,0.41,0.41,0.41,0.41,0.41,0.41,0.41,0.41,0.41,0.36,0.36,0.36,0.36,0.36,0.36,0.36,0.36,0.36,0.36,0.36,0.36,0.36,0.36,0.36,0.36,0.31,0.31,0.31,0.31,0.31,0.31,0.31,0.31,0.31,0.31,0.31,0.31,0.31,0.31,0.31,0.31,0.25,0.25,0.25,0.25,0.25,0.25,0.25,0.25,0.25,0.25,0.25,0.25,0.25,0.25,0.25,0.25,0.2,0.2,0.2,0.2,0.2,0.2,0.2,0.2,0.2,0.2,0.2,0.2,0.2,0.2,0.2,0.2,0.15,0.15,0.15,0.15,0.15,0.15,0.15,0.15,0.15,0.15,0.15,0.15,0.15,0.15,0.15,0.15,0.1,0.1,0.1,0.1,0.1,0.1,0.1,0.1,0.1,0.1,0.1,0.1,0.1,0.1,0.1,0.1]],"hash":"9b3e"}}]}
 {"pass":"draw","frame":100,"name":"light","program":"p3","built":"x77","constants":{"sun":[0.3,0.9,0.1],"bias":0.002},"programs":{"p3":1},"reads":[{"slot":"0","texture":"d"},{"slot":"1","texture":"s"}],"writes":[{"texture":"c","replaces":"all","content":{"pixels":2073600,"lowest":[0,0,0,1],"highest":[9.4,9.1,8.2,1],"mean":[0.41,0.4,0.37,1],"nan":[0,0,0,0],"infinite":[0,0,0,0],"negative":[0,0,0,0],"common":{"value":[0,0,0,1],"share":0.03},"neighbours":[0.021,0.02,0.019,0],"hash":"e410"}}]}
 {"pass":"dispatch","frame":100,"name":"blur","program":"p4","reads":[{"slot":"0","texture":"c"}],"writes":[{"texture":"b","replaces":"all","content":{"pixels":518400,"lowest":[0.01,0.01,0.01,1],"highest":[5.2,5,4.6,1],"mean":[0.41,0.4,0.37,1],"nan":[0,0,0,0],"infinite":[0,0,0,0],"negative":[0,0,0,0],"common":{"value":[0.12,0.12,0.11,1],"share":0.001},"neighbours":[0.004,0.004,0.003,0],"hash":"8812"}}]}
 {"pass":"dispatch","frame":100,"name":"exposure","program":"p5","reads":[{"slot":"0","texture":"c"},{"slot":"1","texture":"e","last_frame":true}],"writes":[{"texture":"e","replaces":"all","content":{"pixels":1,"lowest":[1.9],"highest":[1.9],"mean":[1.9],"nan":[0],"infinite":[0],"negative":[0],"hash":"1d02"}}]}
@@ -56,7 +57,9 @@ All keys but the handle are optional:
 
 `"outside"` names a texture whose content comes from a file or from the CPU, from here on. It can
 have a `part` and a `content`. If a texture is read, but nobody wrote it and there is no such line,
-the read counts as **not described**.
+the read counts as **not described**. That is also true for what an earlier frame has left, such as a
+history: give its content from before the first pass in this way, or the passes that read it cannot be
+judged in the first frame.
 
 ### A pass
 
@@ -97,13 +100,16 @@ If not everything is replaced, if that is not known, or if the pass blends, the 
 input of the pass.
 
 A `part` is `{"mip":0,"layer":2,"rect":[x,y,width,height]}`, in pixels of that mip. What is left
-out means all of them. A read depends on every write that overlaps its part, back to the last one
-whose part covers it completely.
+out means all of them, so `{"mip":0}` of a texture without mips and the full `rect` are the same as no
+`part`. A read depends on every write that overlaps its part, in this frame and in earlier ones,
+except where newer writes that replace everything cover an older one completely.
 
 ### Contents
 
-Every key is optional. A program that can measure only one output in ten writes only those. The
-values are those that a shader reads: 0 to 1 for `rgba8`, for example. Lists have one entry for
+Every key is optional. A program that can measure only one output in ten writes only those. But an
+input **clears a pass only if enough is known about it**: equal hashes, or on both sides the same set
+of figures with at least `nan`, `infinite` and `grid`. If all pixels have one colour, `common` alone is
+enough. Anything less can show a difference, but not that there is none. The values are those that a shader reads: 0 to 1 for `rgba8`, for example. Lists have one entry for
 each channel, always in the order red, green, blue, alpha.
 
 | Key | Exactly |
@@ -173,6 +179,7 @@ IT GETS MUCH WORSE HERE (suspicions, the strongest first; no verdict)
       values that are not finite: 921600 times as many of the output as of the inputs
       in  0, colour, from pass 3 "light": differs, never within it
           NaN, share, red: 0 in A, 0.000001085 in B; never within it
+      in  1, exposure, from outside: no difference seen, 0.5 x
       out output 0, exposure: differs, never within it
           NaN, share, red: 0 in A, 1 in B; never within it
       not certain: 0 (colour) differs, too
@@ -188,7 +195,6 @@ IT GETS MUCH WORSE HERE (suspicions, the strongest first; no verdict)
 
 NOT CHECKED
   - 3 more outputs differ and may only pass on an earlier difference
-  - 1 read could not be compared, as the files do not say where it comes from
 
 TOLERANCE (a guess: two correct frames differ, too. "2 x" is twice as much)
   mean=0.07 grid=0.06 cell=0.3 shift=0.25 extreme=0.5 neighbours=0.3 share=0.2 level=0.02
@@ -215,9 +221,13 @@ one single colour, and reads of something that was never written. These are hint
 **Matching.** Handles are never compared. Passes belong together by their name; without one by
 `program`, then by the kind of pass and the formats of its outputs, then by the kind alone. If
 several are alike, those that certainly read from or write for the same matched passes, or that
-write to the same part of a texture, belong together. If that does not tell them apart, they are
-one group and get one verdict. The report says how each match was made. Without a name and a
-program, a match is certain only if its neighbours confirm it.
+write to the same part of a texture (mip, layer or rectangle), belong together. If that does not tell
+them apart, they are one group and get one verdict. The report says how each match was made. Without
+a name and a program, a match is certain only if its neighbours confirm it.
+
+Two rectangles are the same place if no edge differs by more than 1/64 of the texture, or by more than
+one pixel of the smaller side. If that cannot be decided, or if the two frames have different numbers,
+so that it may be the turn of another tile, that is a doubt.
 
 **What a pass depends on.** Each read is followed back to the writes that it can see. A pass and
 everything that feeds it through the last frame are one unit, a loop.
@@ -226,14 +236,17 @@ everything that feeds it through the last frame are one unit, a loop.
 
 * the output differs by at least 1.5 times the tolerance and 2.5 times the largest difference of an
   input on top of it, because a pass can make a small difference larger; or it goes to another place,
-* the lists of reads are complete on both sides, every input is described and known, and none of
-  them differs by more than 0.7 of the tolerance,
-* the match is certain,
+* the lists of reads are complete on both sides, every input is described and
+  [enough is known about it](#contents), and none of them differs by more than 0.7 of the tolerance,
+* the match is certain, and both write to the same place,
 * no pass before it is under suspicion.
 
 If an input is the same, but A and B read it from different passes, or a slot is empty, or the
 memory was overwritten in between, that is no difference of the input. It is the reason that the
-report gives.
+report gives. A pass that only one side has can only be named if what it reads is known and good.
+
+**It differs already outside** lists contents that no pass wrote and that differ, with their figures and
+the passes that read them. They explain what those passes do, and so none of them is named.
 
 **It gets much worse here** lists passes that miss one of these conditions, or whose output differs
 far more than each input or in a way that no input does.
@@ -245,8 +258,9 @@ tell, and no pass is blamed either; only the range and what to record next remai
 pixel and one single colour do not count as the same, because they look alike in many scenes. If
 you know that it is the same scene, use `--same-scene`.
 
-**Loops.** What a loop got from its own last turn does not explain anything. If all else that enters
-it is the same, the damage begins in it.
+**Loops.** If a loop was named in an earlier frame, what it got from its own last turn is no doubt in
+the next one. That is only true for what the loop itself wrote. All else that enters it, such as the
+depth of the last frame, has to be known and the same.
 
 ### The tolerance
 
@@ -260,13 +274,15 @@ between the lowest and the highest value.
 | `mean` | 0.07 | the mean, as a part of the spread |
 | `grid` | 0.06 | the cells of the grid on average, as a part of the spread |
 | `cell` | 0.3 | the worst cell, as a part of the spread |
-| `shift` | 0.25 | how far the picture may have moved, as a part of a cell. The two above count only what is left after that |
+| `shift` | 0.25 | how far the picture may have moved, as a part of a cell, and at least half a pixel of the smaller side if the sizes differ. The two above count only what is left after that |
 | `extreme` | 0.5 | the lowest and the highest value, as a part of the distance between them |
 | `neighbours` | 0.3 | the difference between neighbours, as a part of the larger one |
 | `share` | 0.2 | shares of pixels: the most frequent value, negative values, and values that are not finite if both sides have some |
 | `level` | 0.02 | is added to all but the shares: a part of the mean |
 
-NaN and infinite values are never within the tolerance if the other side has none.
+NaN and infinite values are never within the tolerance if the other side has none. If a few very bright
+pixels make the spread much larger than the mean, a mean that is twice as large, or half, is not
+within the tolerance either. That is not used if there are negative values.
 
 ### Files that promise equal bytes
 

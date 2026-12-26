@@ -129,10 +129,11 @@ pub(crate) struct Diff {
 pub(crate) enum State {
     /// The hashes are equal.
     Equal,
-    /// All figures are within the tolerance.
+    /// All figures are within the tolerance, and they are enough to say that.
     Unseen(Diff),
-    /// Only the hashes are known, and they are not equal.
-    Bytes,
+    /// None of the figures that both sides have is beyond the tolerance, but they are too few, or
+    /// there is none and only the hashes differ.
+    Few(Diff),
     Differs(Diff),
     Unknown,
 }
@@ -143,7 +144,7 @@ impl State {
         match self {
             Self::Equal => Some(0.0),
             Self::Unseen(diff) | Self::Differs(diff) => Some(diff.ratio),
-            Self::Bytes | Self::Unknown => None,
+            Self::Few(_) | Self::Unknown => None,
         }
     }
 
@@ -158,8 +159,9 @@ impl State {
 
     pub fn other_bytes(&self) -> bool {
         match self {
-            Self::Bytes => true,
-            Self::Unseen(diff) | Self::Differs(diff) => diff.equal_bytes == Some(false),
+            Self::Unseen(diff) | Self::Few(diff) | Self::Differs(diff) => {
+                diff.equal_bytes == Some(false)
+            }
             Self::Equal | Self::Unknown => false,
         }
     }
@@ -176,15 +178,14 @@ impl State {
         match self {
             Self::Equal => (0, 0.0),
             Self::Unseen(diff) => (1, diff.ratio),
-            Self::Bytes => (2, 0.0),
+            Self::Few(diff) => (2, diff.ratio),
             Self::Unknown => (3, 0.0),
             Self::Differs(diff) => (4, diff.ratio),
         }
     }
 
     pub fn worse(self, other: Self) -> Self {
-        let (a, b) = (self.rank(), other.rank());
-        if b.0 > a.0 || b.0 == a.0 && b.1 > a.1 {
+        if other.rank() > self.rank() {
             other
         } else {
             self
@@ -223,14 +224,41 @@ fn ends(values: impl Iterator<Item = f64>) -> Option<(f64, f64)> {
     })
 }
 
+/// The lowest and the highest cell.
+fn ends_of(grid: &[Option<f64>]) -> Option<(f64, f64)> {
+    ends(grid.iter().flatten().copied())
+}
+
+/// How many cells the picture may have moved in each direction. With another size, that is half a
+/// pixel of the smaller one, as a cell of a tiny picture is less than a pixel.
+fn shifts(a: Located<'_>, b: Located<'_>, tolerance: &Tolerance) -> [f64; 2] {
+    let (Some(a), Some(b)) = (a.size, b.size) else {
+        return [tolerance.shift; 2];
+    };
+    [0, 1].map(|i| {
+        let pixel = CELLS as f64 / f64::from(a[i].min(b[i]).max(1));
+        if a == b {
+            tolerance.shift
+        } else {
+            tolerance.shift.max(pixel / 2.0)
+        }
+    })
+}
+
 /// How far cell `i` of one grid is from what the other one can have there after its content has
-/// moved by a part of a cell.
-fn moved(from: &[Option<f64>], to: &[Option<f64>], i: usize, shift: f64) -> f64 {
+/// moved by `shift` cells.
+fn moved(from: &[Option<f64>], to: &[Option<f64>], i: usize, shift: [f64; 2]) -> f64 {
     let (Some(old), Some(new)) = (from[i], to[i]) else {
         return 0.0;
     };
-    let near = |i: usize| i.saturating_sub(1)..(i + 2).min(CELLS);
-    let around = near(i / CELLS).flat_map(|y| near(i % CELLS).map(move |x| y * CELLS + x));
+    let near = |i: usize, shift: f64| {
+        let far = (shift.ceil() as usize).clamp(1, CELLS);
+        i.saturating_sub(far)..(i + far + 1).min(CELLS)
+    };
+    let columns = near(i % CELLS, shift[0]);
+    let around = near(i / CELLS, shift[1]);
+    let around = around.flat_map(|y| columns.clone().map(move |x| y * CELLS + x));
+    let shift = f64::min(1.0, f64::max(shift[0], shift[1]));
     let (low, high) = ends(around.filter_map(|i| from[i])).unwrap_or((old, old));
     let (low, high) = (old - (old - low) * shift, old + (high - old) * shift);
     f64::max(0.0, f64::max(low - new, new - high))
@@ -241,6 +269,7 @@ pub(crate) fn compare(a: Located<'_>, b: Located<'_>, tolerance: &Tolerance) -> 
         return State::Unknown;
     };
     let mut diff = Diff::default();
+    let pixels = x.pixels.zip(y.pixels);
     if let (Some(x), Some(y)) = (&x.hash, &y.hash)
         && a.size == b.size
         && a.format == b.format
@@ -248,7 +277,13 @@ pub(crate) fn compare(a: Located<'_>, b: Located<'_>, tolerance: &Tolerance) -> 
         if x == y {
             return State::Equal;
         }
-        diff.equal_bytes = Some(false);
+        // Another size or format has other bytes, too.
+        if a.format.is_some() && (a.size.is_some() || pixels.is_some_and(|(p, q)| p == q)) {
+            diff.equal_bytes = Some(false);
+        }
+    }
+    if [x, y].iter().any(|content| content.pixels == Some(0)) {
+        return State::Unknown;
     }
     // Nothing is added if a figure is missing on one side. An infinite ratio means "never".
     let mut add = |what, channel, a: Option<f64>, b: Option<f64>, off: f64, allowed: f64| {
@@ -280,11 +315,10 @@ pub(crate) fn compare(a: Located<'_>, b: Located<'_>, tolerance: &Tolerance) -> 
             }
         }
     }
+    let shift = shifts(a, b, tolerance);
     let mut cells = [false; CELLS * CELLS];
     for c in 0..4 {
         let (p, q) = (at(x.mean.as_ref(), c), at(y.mean.as_ref(), c));
-        let means = [p, q].into_iter().flatten();
-        let level = tolerance.level * means.fold(0.0, |most, v| f64::max(most, v.abs()));
         let range = |content: &Content| {
             let ends = (
                 at(content.lowest.as_ref(), c),
@@ -292,25 +326,50 @@ pub(crate) fn compare(a: Located<'_>, b: Located<'_>, tolerance: &Tolerance) -> 
             );
             Some(ends.1? - ends.0?)
         };
+        let known = range(x).is_some() && range(y).is_some();
         let range = f64::max(range(x).unwrap_or(0.0), range(y).unwrap_or(0.0));
         let grids = [x, y].map(|content| content.grid.as_ref().and_then(|grid| grid.get(c)));
-        let spread = |grid: &Vec<Option<f64>>| {
-            ends(grid.iter().flatten().copied()).map_or(0.0, |(low, high)| high - low)
-        };
+        let spread = |grid| ends_of(grid).map_or(0.0, |(low, high)| high - low);
         let spread = match grids {
             [Some(p), Some(q)] => f64::max(spread(p), spread(q)),
             _ => range,
         };
+        // Without these, nobody knows how far the values are apart, and so nothing is compared
+        // with that. Less knowledge may never make the tolerance smaller.
+        let pixel = x.pixels == Some(1) && y.pixels == Some(1);
+        let compared = known || pixel || matches!(grids, [Some(_), Some(_)]);
+        let middle = |content: &Content| {
+            let ends = at(content.lowest.as_ref(), c).zip(at(content.highest.as_ref(), c));
+            let cells = content.grid.as_ref().and_then(|grid| grid.get(c));
+            let cells = cells.and_then(|cells| ends_of(cells.as_slice()));
+            let ends = ends
+                .or(cells)
+                .map(|(low, high)| f64::max(low.abs(), high.abs()));
+            at(content.mean.as_ref(), c).map(f64::abs).or(ends)
+        };
+        let level = [x, y].into_iter().filter_map(middle).fold(0.0, f64::max);
+        let level = tolerance.level * level;
         let tiny = f64::MIN_POSITIVE;
-        if let (Some(p), Some(q)) = (p, q) {
+        let below = |content: &Content| {
+            let negative = content.negative.as_ref().and_then(|counts| counts.get(c));
+            at(content.lowest.as_ref(), c).is_some_and(|v| v < 0.0)
+                || negative.is_some_and(|count| *count > 0)
+        };
+        let signed = below(x) || below(y);
+        if let (Some(p), Some(q), true) = (p, q, compared) {
+            // A few very bright pixels can make the spread so large that it hides everything else.
+            let least = if signed { 0.0 } else { large_change(p, q) };
             let allowed = tolerance.mean * spread + level + tiny;
+            let allowed = allowed.min((p - q).abs() / least);
             add("mean", Some(c), Some(p), Some(q), (p - q).abs(), allowed);
         }
         for (what, p, q) in [
             ("lowest", &x.lowest, &y.lowest),
             ("highest", &x.highest, &y.highest),
         ] {
-            if let (Some(p), Some(q)) = (at(p.as_ref(), c), at(q.as_ref(), c)) {
+            // One of them alone says nothing, as nobody knows how far the values are apart.
+            let both = (at(p.as_ref(), c), at(q.as_ref(), c));
+            if let (Some(p), Some(q), true) = (both.0, both.1, known) {
                 let allowed = tolerance.extreme * range + level + tiny;
                 add(what, Some(c), Some(p), Some(q), (p - q).abs(), allowed);
             }
@@ -318,10 +377,7 @@ pub(crate) fn compare(a: Located<'_>, b: Located<'_>, tolerance: &Tolerance) -> 
         if let [Some(p), Some(q)] = grids {
             let known = (0..CELLS * CELLS).filter_map(|i| Some((i, p[i]?, q[i]?)));
             let off = |(i, _, _): &(usize, f64, f64)| {
-                f64::min(
-                    moved(p, q, *i, tolerance.shift),
-                    moved(q, p, *i, tolerance.shift),
-                )
+                f64::min(moved(p, q, *i, shift), moved(q, p, *i, shift))
             };
             let known: Vec<_> = known.map(|cell| (cell, off(&cell))).collect();
             if !known.is_empty() {
@@ -338,10 +394,19 @@ pub(crate) fn compare(a: Located<'_>, b: Located<'_>, tolerance: &Tolerance) -> 
                     }
                 }
                 let ((_, p, q), off) = most;
+                let changed = known.iter().filter(|((_, p, q), off)| {
+                    !signed && *off > 0.0 && large_change(*p, *q) >= 1.0
+                });
+                let allowed = if changed.count() * 4 > known.len() && off > 0.0 {
+                    allowed.min(off)
+                } else {
+                    allowed
+                };
                 add("cell", Some(c), Some(p), Some(q), off, allowed);
             }
         }
-        if let (Some(p), Some(q)) = (at(x.neighbours.as_ref(), c), at(y.neighbours.as_ref(), c)) {
+        let steps = (at(x.neighbours.as_ref(), c), at(y.neighbours.as_ref(), c));
+        if let (Some(p), Some(q), true) = (steps.0, steps.1, compared) {
             // With fewer pixels, a slope has larger steps, and noise has not.
             let more = match (a.length(), b.length()) {
                 (Some(a), Some(b)) => a / b,
@@ -366,12 +431,6 @@ pub(crate) fn compare(a: Located<'_>, b: Located<'_>, tolerance: &Tolerance) -> 
             );
         }
     }
-    let one = |content: &Content| {
-        content
-            .common
-            .as_ref()
-            .is_some_and(|common| common.share >= 1.0)
-    };
     let mut one_colour = false;
     if let (Some(p), Some(q)) = (&x.common, &y.common) {
         let off = (p.share - q.share).abs();
@@ -384,8 +443,18 @@ pub(crate) fn compare(a: Located<'_>, b: Located<'_>, tolerance: &Tolerance) -> 
             tolerance.share,
         );
         one_colour = one(y) && !one(x);
+        if one(x) && one(y) {
+            for (c, (p, q)) in p.value.iter().zip(&q.value).enumerate() {
+                let (off, allowed) = match (p, q) {
+                    (Some(p), Some(q)) => ((p - q).abs(), tolerance.level * p.abs().max(q.abs())),
+                    (None, None) => (0.0, 1.0),
+                    _ => (f64::INFINITY, 1.0),
+                };
+                add("only value", Some(c), *p, *q, off, allowed);
+            }
+        }
     }
-    let measured = !diff.figures.is_empty();
+    let enough = enough(x, y);
     diff.figures.sort_by(|a, b| {
         let ratio = |figure: &Figure| figure.ratio.unwrap_or(f64::INFINITY);
         ratio(b).total_cmp(&ratio(a))
@@ -403,10 +472,47 @@ pub(crate) fn compare(a: Located<'_>, b: Located<'_>, tolerance: &Tolerance) -> 
         });
     }
     (diff.not_finite, diff.one_colour) = (not_finite, one_colour);
-    match (measured, diff.equal_bytes) {
-        (false, None) => State::Unknown,
-        (false, _) => State::Bytes,
-        _ if diff.ratio > 1.0 => State::Differs(diff),
-        _ => State::Unseen(diff),
+    if diff.ratio > 1.0 {
+        State::Differs(diff)
+    } else if enough {
+        State::Unseen(diff)
+    } else if diff.figures.is_empty() && diff.equal_bytes.is_none() {
+        State::Unknown
+    } else {
+        State::Few(diff)
     }
+}
+
+/// How much a value that is never negative has changed: 1 if one is at least twice the other.
+fn large_change(p: f64, q: f64) -> f64 {
+    let most = f64::max(p.abs(), q.abs());
+    if most > 0.0 {
+        f64::min(1.0, 2.0 * (p - q).abs() / most)
+    } else {
+        0.0
+    }
+}
+
+/// Whether all pixels are the same.
+fn one(content: &Content) -> bool {
+    let common = content.common.as_ref();
+    common.is_some_and(|common| common.share >= 1.0)
+}
+
+/// Whether so much is known on both sides that a difference would show. Otherwise a fault that is
+/// only visible in a figure that is missing would be blamed on the next pass.
+fn enough(x: &Content, y: &Content) -> bool {
+    if one(x) && one(y) {
+        return true;
+    }
+    let names = |content: &Content| {
+        let lists = content.lists().into_iter();
+        let given = lists.filter_map(|(name, len)| len.map(|_| name));
+        given.collect::<Vec<_>>()
+    };
+    let (p, q) = (names(x), names(y));
+    p == q
+        && ["nan", "infinite", "grid"]
+            .iter()
+            .all(|name| p.contains(name))
 }

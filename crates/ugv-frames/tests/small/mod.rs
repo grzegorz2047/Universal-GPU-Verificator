@@ -74,6 +74,7 @@ pub fn content(value: f64) -> Value {
     json!({
         "pixels": 4096, "lowest": [value / 2.0], "highest": [value * 2.0], "mean": [value],
         "nan": [0], "infinite": [0], "negative": [0], "hash": format!("h{value}"),
+        "grid": [vec![value; 256]],
     })
 }
 
@@ -105,13 +106,6 @@ pub fn frame(light: f64, picture: f64) -> File {
         .pass(1, "depth", &["geometry"], "depth", 0.5)
         .pass(1, "light", &["shadow", "depth"], "light", light)
         .pass(1, "tone", &["light"], "picture", picture)
-}
-
-/// Like [`content`], with a grid that has the same value in all cells.
-pub fn full(value: f64) -> Value {
-    let mut content = content(value);
-    content["grid"] = json!([vec![value; 256]]);
-    content
 }
 
 /// The names of all passes in all frames of which the report says that it begins there.
