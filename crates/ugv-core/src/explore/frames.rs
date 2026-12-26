@@ -18,8 +18,10 @@ const STEP: Nanos = 10_000_000;
 pub fn frames(inputs: &InputTrace) -> InputTrace {
     let records = with_steps(inputs);
     let mut out: Vec<Recorded<Input>> = Vec::with_capacity(records.len());
-    let mut put = |at_ns, what| {
+    let mut threads = BTreeMap::new();
+    let mut put = |at_ns, what, thread: Option<u16>| {
         let seq = out.len() as u64;
+        threads.extend(thread.map(|thread| (seq, thread)));
         out.push(Recorded { seq, at_ns, what });
     };
     // When the frame began, if anything has happened in it, and when the last one did.
@@ -60,7 +62,8 @@ pub fn frames(inputs: &InputTrace) -> InputTrace {
             Input::OutOfMemory { .. } => {}
             _ => {
                 for (_, queue, submission, since) in passed.drain(..) {
-                    put(now, completed(&submitted, now, queue, submission, since));
+                    let what = completed(&submitted, now, queue, submission, since);
+                    put(now, what, None);
                 }
             }
         }
@@ -71,14 +74,15 @@ pub fn frames(inputs: &InputTrace) -> InputTrace {
             let all = submitted.entry((queue, submission)).or_default();
             all.push((r.at_ns, now));
         }
-        put(now, r.what);
+        put(now, r.what, inputs.threads().get(&r.seq).copied());
     }
     // The application does nothing any more, so these keep their time.
     for (at, queue, submission, since) in passed {
         last = last.max(at);
-        put(last, completed(&submitted, last, queue, submission, since));
+        let what = completed(&submitted, last, queue, submission, since);
+        put(last, what, None);
     }
-    InputTrace::new(inputs.settings().clone(), out, inputs.dropped())
+    InputTrace::new(inputs.settings().clone(), out, inputs.dropped()).with_threads(threads)
 }
 
 fn with_steps(inputs: &InputTrace) -> Vec<Recorded<Input>> {
@@ -91,7 +95,7 @@ fn with_steps(inputs: &InputTrace) -> Vec<Recorded<Input>> {
     for r in records {
         while next <= r.at_ns {
             out.push(Recorded {
-                seq: r.seq,
+                seq: u64::MAX,
                 at_ns: next,
                 what: Input::Maintenance,
             });

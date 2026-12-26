@@ -2,5 +2,13 @@
 //! decided from outside and can be repeated.
 
 mod frames;
+mod gate;
+mod order;
+mod plan;
+mod run;
 
 pub use frames::frames;
+pub use gate::{Blocked, Did, End, Step};
+pub use order::{Choice, Chooser, Cost, Pick, Place, Spot, cost};
+pub use plan::{Plan, Task};
+pub use run::{Ran, RunConfig, Runner};
