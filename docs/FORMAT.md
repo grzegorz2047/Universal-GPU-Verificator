@@ -473,9 +473,10 @@ bytes, all records, and bytes 8–23 of the footer. Start with
 A file with a wrong checksum or with an impossible value is rejected with a message.
 
 If the footer is missing, for example because the program crashed, the recording can still be
-used up to its last whole record, and reports say that it may be cut off. They also say how
-many sequence numbers before the last record are missing. The checksum is missing, too, so
-damage can remain unnoticed.
+used up to its last whole record, and reports say that it may be cut off. They also warn if
+sequence numbers before the last record are missing. The checksum is missing, too, so damage
+can remain unnoticed. Blocks of zeros at the end, which a loss of power can leave in a file, are
+left out, and reports say how many there were. Anywhere else they are an error.
 
 ## What may change
 

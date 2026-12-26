@@ -1,7 +1,9 @@
 //! `ugv replay`
 
 use crate::report::{LIMITS, mib};
-use crate::report::{Report, RunReport, VerdictReport, dropped_warning, limits, notes, write_json};
+use crate::report::{
+    Report, RunReport, VerdictReport, gaps_warning, is_none, limits, notes, write_json,
+};
 use crate::{Checker, Limits, RuleSettings, Target, Tolerance, largest_difference};
 use serde::Serialize;
 use std::fmt::Write as _;
@@ -30,6 +32,9 @@ struct Outcome {
     faults: &'static str,
     fault_seed: u64,
     dropped_records: u64,
+    /// Only for a binary recording without its end.
+    #[serde(skip_serializing_if = "is_none")]
+    missing_records: u64,
     notes: Vec<String>,
     /// Why the replay stopped early, if it did.
     error: Option<String>,
@@ -133,6 +138,7 @@ pub(crate) fn run(request: &Request<'_>) -> Result<bool, String> {
             faults: request.faults.name(),
             fault_seed: request.fault_seed,
             dropped_records: inputs.dropped(),
+            missing_records: request.recording.missing,
             notes: notes(&request.recording),
             error,
             run: judged.summary.as_ref().ok().map(RunReport::new),
@@ -156,7 +162,7 @@ pub(crate) fn run(request: &Request<'_>) -> Result<bool, String> {
 
 fn text(report: &Report<Outcome, Timing>) -> String {
     let r = &report.result;
-    let mut text = dropped_warning(r.dropped_records);
+    let mut text = gaps_warning(r.dropped_records, r.missing_records);
     let bug = r
         .bug
         .as_ref()

@@ -2,7 +2,7 @@
 
 use crate::page;
 use crate::report::{LIMITS, Report, RunReport, VerdictReport};
-use crate::report::{dropped_warning, limits, mib, notes, write_json};
+use crate::report::{gaps_warning, is_none, limits, mib, notes, write_json};
 use crate::{Checker, RuleSettings, Target};
 use serde::Serialize;
 use std::fmt::Write as _;
@@ -37,6 +37,9 @@ pub(crate) struct Side {
 pub(crate) struct Comparison {
     pub target: String,
     pub dropped_records: u64,
+    /// Only for a binary recording without its end.
+    #[serde(skip_serializing_if = "is_none")]
+    pub missing_records: u64,
     pub notes: Vec<String>,
     pub sides: [Side; 2],
     pub limits: [&'static str; 5],
@@ -89,6 +92,7 @@ pub(crate) fn run(request: &Request<'_>) -> Result<bool, String> {
         result: Comparison {
             target: request.target.name().to_owned(),
             dropped_records: request.recording.inputs.dropped(),
+            missing_records: request.recording.missing,
             notes: notes(&request.recording),
             sides: [a, b],
             limits: LIMITS,
@@ -134,7 +138,7 @@ pub(crate) fn rows(sides: &[Side; 2], count: u64) -> Vec<(u64, [[u64; 2]; 2])> {
 
 fn text(report: &Report<Comparison, Timing>) -> String {
     let r = &report.result;
-    let mut text = dropped_warning(r.dropped_records);
+    let mut text = gaps_warning(r.dropped_records, r.missing_records);
     let _ = writeln!(
         text,
         "{}: A = {}, B = {}\n",

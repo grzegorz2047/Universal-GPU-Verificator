@@ -111,6 +111,8 @@ pub struct Recording {
     /// In a binary recording without its end, so many sequence numbers before the last record
     /// are missing. With an end, it says itself how many records were dropped.
     pub missing: u64,
+    /// So many blocks of zeros were at the end of a binary file, and were left out.
+    pub zero_blocks: u64,
 }
 
 impl Recording {
@@ -161,6 +163,7 @@ impl Recording {
             others,
             complete,
             missing: 0,
+            zero_blocks: 0,
         })
     }
 
@@ -173,6 +176,7 @@ impl Recording {
             others: Vec::new(),
             complete: true,
             missing: 0,
+            zero_blocks: 0,
         }
     }
 
@@ -229,11 +233,13 @@ impl Recording {
         if !self.complete {
             notes.push("the recording has no end record and may be cut off".to_owned());
         }
-        if self.missing > 0 {
+        if self.zero_blocks > 0 {
+            let blocks = match self.zero_blocks {
+                1 => "a block".to_owned(),
+                count => format!("{count} blocks"),
+            };
             notes.push(format!(
-                "{} records before the last one are missing: the recorder dropped them or did not \
-                 come to write them, or the program left out their numbers",
-                self.missing
+                "the file ends with {blocks} of zeros, as after a loss of power, which was left out"
             ));
         }
         if self.settings().contains.is_none() {

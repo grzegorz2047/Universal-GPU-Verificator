@@ -69,6 +69,10 @@ ugv judge my.ugv
   the end is missing, and does not take what was left for a leak.
 * [FORMAT.md](FORMAT.md) says what each record means, and what to put into `contains`: **only
   what you record completely.**
+* **Try it with a short recording first**, and look at it with `ugv judge`. The recorder does
+  not check the settings, and a mistake in them makes the whole recording unreadable. The report
+  also says how many records were dropped. If there are some although the queue is large
+  enough, a call has a wrong value: `ugv_record.h` lists what is not accepted.
 * `UGV_RECORD_NOW` as the time asks your function `now`.
 * With `UGV_RECORD_OFF` defined for the whole program, all calls disappear.
 
@@ -175,7 +179,8 @@ What to know:
   leave with `longjmp`: that cannot be caught.
 * **What cannot be noticed:** a pointer that is neither null nor valid, a count that is too
   large, and a harness that is used after `destroy`.
-* If a run fails, `destroy` is not called for it, and what it had stays allocated until the
-  program ends.
+* **If a run fails, `destroy` is not called for it.** What it had is leaked, and
+  AddressSanitizer will say so. Threads of yours may go on using the harness: every call
+  returns `UGV_STOPPED`.
 * Rules of your own ([`CustomRule`](../ARCHITECTURE.md#rules-of-your-own)) can be written in
   Rust only.

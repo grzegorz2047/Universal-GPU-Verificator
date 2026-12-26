@@ -232,6 +232,36 @@ fn cases_that_a_recording_leaves_open_are_counted() {
 }
 
 #[test]
+fn a_recording_without_its_end_warns_of_gaps() {
+    let dir = dir("cut-off");
+    let path = |name: &str| dir.join(name).to_str().unwrap().to_owned();
+    let (whole, cut) = (path("whole.ugv"), path("cut.ugv"));
+    assert!(ugv(&["synth", &whole, "--size=quick"]).status.success());
+    let bytes = std::fs::read(&whole).unwrap();
+    // Without the footer, and without so many records shortly before it.
+    let judge = |missing: usize| {
+        let end = bytes.len() - 64;
+        let gap = end - 640;
+        let parts = [&bytes[..gap], &bytes[gap + 64 * missing..end]];
+        std::fs::write(&cut, parts.concat()).unwrap();
+        let json = result(&ugv(&["judge", &cut, "--json", "-"]));
+        (
+            text(&ugv(&["judge", &cut])),
+            json["missing_records"].clone(),
+        )
+    };
+    let (report, missing) = judge(0);
+    assert!(!report.contains("WARNING"), "{report}");
+    assert_eq!(missing, Value::Null);
+    for (count, words) in [(1, "a record before"), (3, "3 records before")] {
+        let (report, missing) = judge(count);
+        assert!(report.starts_with("WARNING: the recording has no end"));
+        assert!(report.contains(words) && report.contains("caused by the gaps"));
+        assert_eq!(missing, count);
+    }
+}
+
+#[test]
 fn settings_switch_rules_off_and_change_limits() {
     let path = dir("rules").join("rules.json");
     let file = path.to_str().unwrap();
