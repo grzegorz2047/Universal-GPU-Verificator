@@ -323,9 +323,14 @@ impl Search<'_, '_> {
         Some(chosen)
     }
 
+    /// The recorded order belongs to the first level, and was tried already.
+    fn recorded(cost: Cost) -> u64 {
+        u64::from(cost == Cost::default())
+    }
+
     /// Tries a level. Returns false if the search is over.
     fn level(&mut self, cost: Cost) -> Result<bool, String> {
-        let mut orders = 0;
+        let mut orders = Self::recorded(cost);
         let mut complete = true;
         let mut found = false;
         while let Some(nodes) = self.levels.get_mut(&cost).filter(|nodes| !nodes.is_empty()) {
@@ -468,9 +473,10 @@ pub(crate) fn search(
             if nodes.len() as u64 > search.rest_for_levels() || nodes.len() > MOST {
                 full = true;
                 search.levels.remove(&cost);
+                let orders = Search::recorded(cost);
                 search.out.levels.push(Level {
                     cost,
-                    orders: 0,
+                    orders,
                     complete: false,
                 });
                 continue;
@@ -480,10 +486,6 @@ pub(crate) fn search(
             }
             full |= search.out.levels.last().is_some_and(|l| !l.complete);
         }
-    }
-    // The recorded order belongs to the first level.
-    if let Some(level) = search.out.levels.iter_mut().find(|l| l.cost == nothing) {
-        level.orders += 1;
     }
     search.levels.clear();
     if let Some(seed) = scope.random {

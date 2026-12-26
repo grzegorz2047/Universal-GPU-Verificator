@@ -58,14 +58,14 @@ fn each(run: impl Fn(&Planted) + Sync) {
 }
 
 /// Finds a mistake and saves the order. The report is the same in every byte each time, and CI
-/// compares it between the systems.
-fn found(planted: &Planted) -> (PathBuf, String, Value) {
+/// compares it between the systems. `test` keeps the files of tests that run at the same time apart.
+fn found(planted: &Planted, test: &str) -> (PathBuf, String, Value) {
     let name = planted.name;
-    let file = dir("orders").join(format!("{name}.order"));
+    let file = dir("orders").join(format!("{test}-{name}.order"));
     let mut args = vec!["--bug", name, "--config", planted.config];
     args.extend(["--workload", planted.workload.name(), "--runs", RUNS]);
     args.extend(["--seed", seed(planted), "--save", file.to_str().unwrap()]);
-    let (status, said, result) = explore(name, &args);
+    let (status, said, result) = explore(&format!("{test}-{name}"), &args);
     assert_eq!(status, 1, "{name}: {said}");
     (file, said, result)
 }
@@ -75,7 +75,7 @@ fn every_planted_mistake_is_found_and_repeats_from_its_file() {
     let same = Mutex::new(Vec::new());
     each(|planted| {
         let name = planted.name;
-        let (file, said, result) = found(planted);
+        let (file, said, result) = found(planted, "found");
         let finding = &result["finding"];
         // The notes of the author say which other rule the same mistake can break.
         let others: &[&str] = match name {
@@ -125,7 +125,7 @@ fn a_right_repair_gives_no_finding_and_a_moved_gap_is_found_again() {
     let again = Mutex::new(BTreeSet::new());
     each(|planted| {
         let name = planted.name;
-        let (file, ..) = found(planted);
+        let (file, ..) = found(planted, "repaired");
         let repeat = |variant: &str| {
             let bug = format!("{name}:{variant}");
             let args = ["--repeat", file.to_str().unwrap(), "--bug", &bug];
@@ -153,7 +153,7 @@ fn a_right_repair_gives_no_finding_and_a_moved_gap_is_found_again() {
 fn a_file_that_no_longer_fits_says_at_which_step() {
     let planted = PLANTED.iter().find(|p| p.name == "room-before-unplace");
     let planted = planted.unwrap();
-    let (file, ..) = found(planted);
+    let (file, ..) = found(planted, "misfit");
     let text = std::fs::read_to_string(&file).unwrap();
     let other = dir("orders").join("of-another-program.order");
     // Nobody comes to this place.

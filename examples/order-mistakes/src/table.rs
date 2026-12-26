@@ -277,10 +277,10 @@ fn no_alarms(options: &Options) -> Result<(), String> {
         let counts = names.map(|name| of.get(name).copied().unwrap_or(0).to_string());
         println!("| {pair} | {} |", counts.join(" | "));
     }
-    for alarm in alarms {
-        println!("\nALARM: {alarm}");
+    if alarms.is_empty() {
+        return Ok(());
     }
-    Ok(())
+    Err(format!("something was found in: {}", alarms.join("; ")))
 }
 
 fn median(mut all: Vec<f64>) -> f64 {

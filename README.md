@@ -47,6 +47,14 @@ It needs no recording of allocations, only a small text file with your own figur
 [`docs/RUNS.md`](docs/RUNS.md). With the same files, `ugv runs forecast` says where a budget
 such as memory went, when it will be used up, and what a saving would bring.
 
+Some mistakes show only if one thread is held up at the wrong moment. `ugv explore` looks for
+them, shows step by step what happened, and writes a file that repeats it each time:
+[`docs/EXPLORE.md`](docs/EXPLORE.md).
+
+```bash
+cargo run --release -p ugv-cli -- explore --bug revived-while-being-freed --config first-fit,grace-ms=1
+```
+
 There are two generated workloads: `streaming`, and `shared-queues`, in which two or
 three queues use the same resources while one of them is late, or busy for seconds. In
 both, several command lists are open for a queue at the same time; some are thrown away and
@@ -61,12 +69,13 @@ some are submitted twice. Choose with `--workload`; `calibrate` uses both.
 | `compare [FILE]` | replays in two configurations and plots heap and dead memory against streamed data |
 | `runs compare A B` | compares two logs of a real program at equal progress; replays nothing |
 | `runs forecast RUN...` | says where the budget of a run goes and when it is used up; replays nothing |
+| `explore [FILE]` | tries many orders of the threads, and repeats a mistake that depends on them |
 | `calibrate` | checks the harness and the attached code over many seeds |
 | `synth OUT` | writes a generated workload |
 | `convert IN OUT` | turns a recording into text or binary |
 
 The exit status is 0 if nothing was found, 1 if a rule was broken, 2 if the command
-could not run. For `runs compare` it is 1 only if a limit given with `--fail-if` is
+could not run. `explore` has one more: [`docs/EXPLORE.md`](docs/EXPLORE.md). For `runs compare` it is 1 only if a limit given with `--fail-if` is
 exceeded.
 
 ## Test your own code

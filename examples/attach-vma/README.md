@@ -12,8 +12,9 @@ driver or loader is needed.
 | [`fake_vulkan.h`](src/fake_vulkan.h), [`fake_vulkan.cpp`](src/fake_vulkan.cpp) | the few Vulkan functions that the allocator calls, on top of `ugv.h` |
 | [`adapter.cpp`](src/adapter.cpp) | inputs become calls, decisions become reports, and `main` |
 | [`vma.h`](src/vma.h), [`vma.cpp`](src/vma.cpp) | include and compile the allocator, without its warnings |
+| [`locks.h`](src/locks.h) | locks that announce themselves, for the cache and, through `VMA_MUTEX` and `VMA_RW_MUTEX`, for the allocator |
 
-For your own code on the same allocator, copy `fake_vulkan` and `vma`, and write an adapter.
+For your own code on the same allocator, copy `fake_vulkan`, `vma` and `locks.h`, and write an adapter.
 Two things tie `fake_vulkan` to this cache:
 
 * It includes `cache.h` for the interface `Queues`, through which the cache submits, signals and

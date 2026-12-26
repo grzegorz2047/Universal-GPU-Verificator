@@ -60,6 +60,16 @@ fn a_mistake_that_no_replay_shows_is_found_shown_and_repeated() {
     ] {
         assert!(said.contains(part), "`{part}` is missing: {said}");
     }
+    // The documentation shows this report.
+    let docs = include_str!("../../../docs/EXPLORE.md").replace('\r', "");
+    let start = said.find("Broken:").unwrap();
+    let table = &said[start..said.find("\nLIMITS").unwrap()];
+    for line in table.lines() {
+        assert!(
+            docs.contains(line.trim_end()),
+            "not in the documentation: {line}"
+        );
+    }
     // Nothing in it is a time that was measured.
     assert_eq!(ugv(&args), (status, said));
 

@@ -11,7 +11,7 @@
 | Crate | Contents |
 |---|---|
 | `ugv-trace` | the format, the recorder, the workload generator |
-| `ugv-core` | the traits `Clock`, `Backend` and `Subject`, the virtual clock, the fake GPU, faults, replay |
+| `ugv-core` | the traits `Clock`, `Backend` and `Subject`, the virtual clock, the fake GPU, faults, replay, and the scheduler of `explore` |
 | `ugv-judge` | the rules; it depends on the two above and knows nothing about any code under test |
 | `ugv-reference` | a small allocator with optional mistakes, to calibrate the judge |
 | `ugv-runs` | the comparison of two logs of a real program, and the forecast of when a budget is used up; it depends on none of the others |
@@ -212,6 +212,10 @@ point that the other thread needs**, or it cannot run; the harness reports that 
 In production, `SyncPoints::none()` costs one branch, and building `ugv-core` without
 the feature `sync-points` removes even that.
 
+If your code also announces its locks, `ugv explore` can hold a thread up at any of them, and at
+each call of `Backend`, without a hint where a mistake could be. This takes a few lines:
+[`docs/EXPLORE.md`](docs/EXPLORE.md).
+
 ### 7. Record your own workload (optional)
 
 Write inputs with `Recorder` where the application calls your code, inside its lock if
@@ -248,6 +252,7 @@ It is the only crate with `unsafe`. The rest of the workspace forbids it.
 | `Option<ListId>` | a number, 0 for none |
 | `Settings` | the most important fields in `ugv_setup`, and all of them as JSON |
 | `Subject`, `Factory`, `Target` | `ugv_target`, a table |
+| `locks::hold` and the others | `ugv_lock_wanted`, `ugv_lock_trying`, `ugv_lock_tried` and `ugv_lock_released` |
 | `Placement::token`, `Work::token` | left out, since the fake GPU ignores them |
 | a panic | stays in Rust: the call returns `UGV_STOPPED`, and the run fails with the message |
 
