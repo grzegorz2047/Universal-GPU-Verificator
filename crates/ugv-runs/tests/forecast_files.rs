@@ -1,6 +1,6 @@
 //! What a forecast says about files that could mislead it, and what it refuses.
 
-use ugv_runs::{Forecast, ForecastOptions, PartReport, Run, forecast};
+use ugv_runs::{Change, Forecast, ForecastOptions, Limit, PartReport, Run, compare, forecast};
 
 /// 1,000 MiB, of which `used` is used. The parts are given as names.
 fn first(parts: &[&str], more: &str) -> String {
@@ -100,6 +100,18 @@ fn beyond_what_any_run_has_reached_it_is_only_a_line_made_longer() {
     );
 }
 
+#[test]
+fn the_interval_gets_wider_faster_the_farther_the_line_is_made_longer() {
+    let width = |limit_at: &str| {
+        let end = asked(&[steady(91, "")], limit(limit_at)).report.end;
+        end.to.unwrap() - end.from.unwrap()
+    };
+    // The end is 400 and 900 away. Noise alone would make it 1.5 times as wide, and a slope that
+    // is not well known 2.25 times.
+    let times = width("used 1000") / width("used 750");
+    assert!((1.6..2.25).contains(&times), "{times}");
+}
+
 /// Tiles would grow by 0.5 for each MiB. From 1400 on, the program frees as much of them as it
 /// takes, while the index still grows by 0.05.
 fn saving(samples: u32, marked: bool) -> String {
@@ -133,6 +145,10 @@ fn a_program_that_saves_does_not_show_what_it_would_like_to_have() {
             .iter()
             .any(|it| it.contains("save") || it.contains("less"));
         assert!(told, "marked: {marked}\n{text}");
+        let saving = forecast.report.saving.as_ref().unwrap();
+        assert_eq!(saving.marked, marked);
+        // Nobody knows how long it can do so.
+        assert_eq!(forecast.report.end.to, None);
         // The flat part is not taken for normal growth.
         near(part(&forecast, Some("tiles")).rate, 0.5, 0.05);
         near(part(&forecast, Some("index")).rate, 0.05, 0.01);
@@ -140,6 +156,24 @@ fn a_program_that_saves_does_not_show_what_it_would_like_to_have() {
     // It is not said of a program that is far from the limit.
     let text = of(&[saving(130, false)]).text();
     assert!(!text.contains("save"), "{text}");
+}
+
+#[test]
+fn a_mark_that_it_saves_counts_also_far_from_the_limit() {
+    // Nothing grows from 500 on. Only the program knows why.
+    let values = |at: f64| {
+        format!(
+            r#""used":{0},"tiles":{0}"#,
+            100.0 + 0.5 * at.min(500.0) + shake(at)
+        )
+    };
+    let quiet = text(&first(&["tiles"], ""), 80, values, "");
+    let at = quiet.find("{\"t\":50,").unwrap();
+    let mut marked = quiet.clone();
+    marked.insert_str(at, "{\"t\":49.9,\"saves\":true}\n");
+    near(part(&of(&[marked]), Some("tiles")).rate, 0.5, 0.02);
+    let rate = part(&of(&[quiet]), Some("tiles")).rate.unwrap();
+    assert!(rate < 0.4, "{rate}");
 }
 
 #[test]
@@ -152,6 +186,7 @@ fn a_mark_that_it_saves_can_be_taken_back() {
         at,
         "{\"t\":49.2,\"saves\":true}\n{\"t\":49.8,\"saves\":false}\n",
     );
+    assert!(of(&[marked.clone()]).report.saving.is_none());
     let ends = [steady, marked].map(|text| of(&[text]).report.end.likely.unwrap());
     assert!((ends[0] - ends[1]).abs() < 30.0, "{ends:?}");
 }
@@ -254,11 +289,38 @@ fn runs_with_other_settings_are_only_used_if_asked_for() {
 }
 
 #[test]
+fn a_few_samples_are_too_little_data() {
+    // The budget is so small that the end would not be too far away to be named.
+    for samples in [2, 3, 5] {
+        let few = steady(samples, "").replace(r#""whole":1000"#, r#""whole":130"#);
+        let end = of(&[few]).report.end;
+        assert_eq!(
+            (end.likely, end.from, end.to),
+            (None, None, None),
+            "{samples}"
+        );
+        assert!(end.why.is_some());
+    }
+}
+
+#[test]
 fn too_little_data_is_an_answer() {
     let flat = |at: f64| format!(r#""used":{0},"tiles":{0}"#, 300.0 + shake(at));
+    let hardly = |at: f64| {
+        let known = !(80.0..920.0).contains(&at);
+        let used = if known {
+            (100.0 + 0.5 * at).to_string()
+        } else {
+            "null".to_owned()
+        };
+        format!(r#""used":{used},"tiles":null"#)
+    };
     let cases = [
-        ("two samples", steady(2, "")),
         ("nothing grows", text(&first(&["tiles"], ""), 100, flat, "")),
+        (
+            "hardly known",
+            text(&first(&["tiles"], ""), 100, hardly, ""),
+        ),
     ];
     for (what, run) in cases {
         let forecast = of(&[run]);
@@ -366,4 +428,372 @@ fn waiting_is_no_growth_and_no_progress() {
         ));
     }
     near(of(&[lines.join("\n")]).report.end.likely, 1800.0, 60.0);
+}
+
+#[test]
+fn a_run_with_one_sample_has_no_rates() {
+    let forecast = of(&[steady(1, "")]);
+    let text = forecast.text();
+    assert!(
+        text.contains("cannot be said") && !text.contains("NaN"),
+        "{text}"
+    );
+    assert_eq!(part(&forecast, Some("tiles")).rate, None);
+    near(part(&forecast, Some("tiles")).beginning, 100.0, 0.0);
+}
+
+#[test]
+fn parts_that_are_written_rarely_are_not_larger_than_the_whole() {
+    // They add up in each line that has both. The tiles rise at once between two of their lines.
+    let values = |at: f64| {
+        let tiles = 100.0 + 0.1 * at + if at >= 520.0 { 200.0 } else { 0.0 };
+        let written = if at % 70.0 == 0.0 {
+            format!(r#","tiles":{tiles}"#)
+        } else {
+            String::new()
+        };
+        format!(r#""used":{0},"index":50{written}"#, tiles + 50.0)
+    };
+    let forecast = of(&[text(&first(&["tiles", "index"], ""), 100, values, "")]);
+    let warnings = &forecast.report.warnings;
+    assert!(warnings.is_empty(), "{warnings:?}");
+    near(part(&forecast, None).highest.map(|it| it.value), 0.0, 0.01);
+}
+
+#[test]
+fn what_has_no_name_is_told_first_also_if_it_is_not_smooth() {
+    // Half of the growth has no name.
+    let values = |at: f64| {
+        let jitter = [0.0, 9.0, -7.0, 3.0, -9.0, 6.0, -2.0, 8.0, -8.0, 1.0, 5.0];
+        let jitter = 2.0 * jitter[(at / 10.0) as usize * 7 % 11];
+        let tiles = 100.0 + 0.05 * at;
+        format!(
+            r#""used":{},"tiles":{tiles}"#,
+            tiles + 50.0 + 0.05 * at + jitter
+        )
+    };
+    let forecast = of(&[text(&first(&["tiles"], ""), 200, values, "")]);
+    let text = forecast.text();
+    let line = text
+        .lines()
+        .find(|line| line.starts_with("WARNING"))
+        .unwrap_or("");
+    assert!(
+        line.contains("without a name is among the three parts that grow most"),
+        "{text}"
+    );
+    near(part(&forecast, None).rate, 0.05, 0.01);
+}
+
+#[test]
+fn two_parts_that_are_the_same_are_told() {
+    let values = |at: f64| {
+        let tiles = 100.0 + 0.2 * at + shake(at);
+        format!(
+            r#""used":{},"tiles":{tiles},"also tiles":{tiles}"#,
+            3.0 * tiles
+        )
+    };
+    let forecast = of(&[text(&first(&["tiles", "also tiles"], ""), 100, values, "")]);
+    let warnings = forecast.report.warnings.join("\n");
+    assert!(
+        warnings.contains("also tiles and tiles always have the same values"),
+        "{warnings}"
+    );
+}
+
+#[test]
+fn a_run_that_was_used_up_far_before_its_limit_is_told() {
+    // It failed with 400 of 1,000 free.
+    let forecast = of(&[steady(61, ""), steady(100, USED_UP)]);
+    let warnings = forecast.report.warnings.join("\n");
+    assert!(
+        warnings.contains("run1.jsonl was used up 40") && warnings.contains("--used-up-at"),
+        "{warnings}"
+    );
+    // Shortly before it is usual, as the value that failed is not written.
+    let forecast = of(&[steady(61, ""), steady(180, USED_UP)]);
+    assert!(
+        forecast.report.warnings.is_empty(),
+        "{:?}",
+        forecast.report.warnings
+    );
+}
+
+/// Uses 0.5 for each MiB. The largest free piece is half of what is free.
+fn pieces(samples: u32, better: &str) -> String {
+    let first = first(&["tiles"], "").replace(
+        r#""figures":{"#,
+        &format!(r#""figures":{{"largest free piece":{{"kind":"level"{better}}},"#),
+    );
+    let values = |at: f64| {
+        let used = 100.0 + 0.5 * at + shake(at);
+        format!(
+            r#""used":{used},"tiles":{used},"largest free piece":{}"#,
+            (1000.0 - used) / 2.0
+        )
+    };
+    text(&first, samples, values, "")
+}
+
+fn limit(limit: &str) -> ForecastOptions {
+    ForecastOptions {
+        used_up_at: Some(limit.parse().unwrap()),
+        ..ForecastOptions::default()
+    }
+}
+
+const MORE: &str = r#","better":"more""#;
+
+#[test]
+fn the_limit_can_be_on_any_figure() {
+    // 100 in one piece are 200 free, so 800 are in use at 1400.
+    let mut options = limit("largest free piece 100");
+    options.what_if = vec!["tiles -100".parse().unwrap()];
+    let forecast = asked(&[pieces(91, MORE)], options);
+    near(forecast.report.end.likely, 1400.0, 40.0);
+    // How the largest piece depends on the parts is not known.
+    let end = &forecast.report.what_if[0].end;
+    let why = end.why.as_deref().unwrap_or("");
+    assert!(
+        end.likely.is_none() && why.contains("largest free piece"),
+        "{why}"
+    );
+    near(
+        asked(&[pieces(91, MORE)], limit("used 900"))
+            .report
+            .end
+            .likely,
+        1600.0,
+        40.0,
+    );
+    near(of(&[pieces(91, MORE)]).report.end.likely, 1800.0, 40.0);
+}
+
+#[test]
+fn a_limit_that_is_reached_is_no_forecast() {
+    let forecast = asked(&[steady(121, "")], limit("used 500"));
+    let end = &forecast.report.end;
+    assert!(end.reached);
+    near(end.likely, 800.0, 10.0);
+    let text = forecast.text();
+    assert!(
+        text.contains("This is what happened, not a forecast"),
+        "{text}"
+    );
+}
+
+fn refused(runs: &[String], options: &ForecastOptions) -> String {
+    let runs: Vec<Run> = runs.iter().map(|text| read("log.jsonl", text)).collect();
+    forecast(&runs, options).err().expect("this is refused")
+}
+
+#[test]
+fn what_does_not_fit_together_is_refused() {
+    let run = steady(100, "");
+    let none = ForecastOptions::default();
+    let without =
+        r#"{"ugv_run":1,"axis":"loaded"}"#.to_owned() + "\n{\"t\":0,\"values\":{\"loaded\":1}}";
+    let other_unit = run.replace(
+        r#""loaded":{"kind":"total","unit":"MiB"}"#,
+        r#""loaded":{"kind":"total","unit":"KiB"}"#,
+    );
+    let no_axis = run.replace(r#""axis":"loaded","#, "");
+    let what_if = ForecastOptions {
+        what_if: vec!["tile -100".parse().unwrap()],
+        ..ForecastOptions::default()
+    };
+    let cases = [
+        (vec![], &none, "there is no run"),
+        (
+            vec![without],
+            &none,
+            "says nothing about a `budget`; docs/RUNS.md",
+        ),
+        (vec![no_axis], &none, "with --axis"),
+        (
+            vec![run.clone(), other_unit],
+            &none,
+            "`loaded` has another unit than in",
+        ),
+        (
+            vec![run.clone()],
+            &limit("free 100"),
+            "there is no `free` for the limit",
+        ),
+        (
+            vec![pieces(9, "")],
+            &limit("largest free piece 9"),
+            "does not say whether more or less",
+        ),
+        (vec![run], &what_if, "`tile` is no part of the budget"),
+    ];
+    for (runs, options, message) in cases {
+        let error = refused(&runs, options);
+        assert!(error.contains(message), "{error}");
+    }
+    let amount = pieces(9, MORE).replace(r#"piece":{"kind":"level""#, r#"piece":{"kind":"amount""#);
+    let error = refused(&[amount], &limit("largest free piece 9"));
+    assert!(
+        error.contains("cannot be on `largest free piece`, which is an amount"),
+        "{error}"
+    );
+}
+
+#[test]
+fn a_limit_and_a_change_have_one_form() {
+    for text in ["free", "100", "free much", "free 1e200", "free NaN", ""] {
+        let error = text.parse::<Limit>().unwrap_err();
+        assert_eq!(error, "write it like this: NAME 100", "{text}");
+    }
+    // Without a sign, it is not clear what is meant.
+    for text in [
+        "tiles",
+        "tiles 200",
+        "tiles -50%",
+        "tiles growth 50%",
+        "-200",
+        "tiles -NaN",
+        "",
+    ] {
+        let error = text.parse::<Change>().unwrap_err();
+        assert!(error.contains("'NAME growth -50%'"), "{text}: {error}");
+    }
+    for text in [
+        "tiles -200",
+        "without a name growth -50%",
+        "small tiles +10.5",
+    ] {
+        assert_eq!(text.parse::<Change>().unwrap().to_string(), text);
+    }
+}
+
+#[test]
+fn each_slip_in_the_first_line_is_named() {
+    let level = r#"{"kind":"level","unit":"MiB"}"#;
+    let with = |budget: &str, figures: &str| {
+        format!(r#"{{"ugv_run":1,"budget":{budget},"figures":{{"used":{level}{figures}}}}}"#)
+    };
+    let whole = r#"{"used":"used","whole":9}"#;
+    let cases = [
+        (with(r#"{"whole":9}"#, ""), "needs either `used` or `free`"),
+        (
+            with(r#"{"used":"a","free":"b","whole":9}"#, ""),
+            "needs either `used` or `free`",
+        ),
+        (with(r#"{"used":"used"}"#, ""), "missing field `whole`"),
+        (
+            with(r#"{"used":"used","whole":0}"#, ""),
+            "has to be more than 0",
+        ),
+        (
+            with(r#"{"used":"used","whole":9,"size":9}"#, ""),
+            "unknown field `size`",
+        ),
+        (
+            with(r#"{"used":"used","whole":9,"used_up_at":"free"}"#, ""),
+            "`used_up_at`: write it like",
+        ),
+        (
+            with(whole, r#","budget":{}"#),
+            "`budget` is the budget itself",
+        ),
+        (
+            with(r#"{"used":"sum","whole":9}"#, r#","sum":{"kind":"total"}"#),
+            "`sum` counts the budget, so it has to be a level",
+        ),
+        (
+            with(
+                r#"{"used":"used","whole":"sum"}"#,
+                r#","sum":{"kind":"total"}"#,
+            ),
+            "`sum` counts the budget, so it has to be a level",
+        ),
+        (
+            with(whole, r#","a":{"part_of":"budget","unit":"KiB"}"#),
+            "`a` is in KiB, but `used` in MiB",
+        ),
+        (
+            with(whole, r#","a":{"part_of":"budget","kind":"amount"}"#),
+            "`a` is an amount, and a part",
+        ),
+        (
+            with(whole, r#","a":{"part_of":"b"}"#),
+            "`a` is a part of `b`, which is no part of the budget",
+        ),
+        (
+            with(whole, r#","a":{"part_of":"b"},"b":{"part_of":"a"}"#),
+            "is a part of itself",
+        ),
+        (
+            with(r#"{"used":"a","whole":9}"#, r#","a":{"part_of":"budget"}"#),
+            "cannot be a part of it",
+        ),
+        (
+            r#"{"ugv_run":1,"figures":{"a":{"part_of":"budget"}}}"#.to_owned(),
+            "`a` has `part_of`, but there is no `budget`",
+        ),
+    ];
+    for (first, message) in cases {
+        let text = first + "\n{\"t\":0,\"values\":{\"used\":1}}";
+        let error = Run::read("log.jsonl", text.as_bytes(), None).unwrap_err();
+        assert!(
+            error.starts_with("line 1: ") && error.contains(message),
+            "{error}"
+        );
+    }
+}
+
+#[test]
+fn the_new_keys_of_a_line_belong_to_a_time_and_an_end() {
+    let first = first(&[], "");
+    for (line, message) in [
+        (
+            r#"{"t":1,"used_up":true}"#,
+            "`used_up` belongs next to `end`",
+        ),
+        (
+            r#"{"t":1,"mark":"a","used_up":true}"#,
+            "`used_up` belongs next to `end`",
+        ),
+        (r#"{"saves":true}"#, "`t` is missing"),
+        (r#"{"t":1,"saves":1}"#, "expected a boolean"),
+        (
+            r#"{"t":1,"budget":{"used":"used","whole":1}}"#,
+            "belongs into the first line",
+        ),
+    ] {
+        let text = format!("{first}\n{line}\n{{\"t\":2,\"values\":{{\"used\":1}}}}");
+        let error = Run::read("log.jsonl", text.as_bytes(), None).unwrap_err();
+        assert!(
+            error.starts_with("line 2: ") && error.contains(message),
+            "{error}"
+        );
+    }
+}
+
+#[test]
+fn a_comparison_does_not_care_about_the_budget() {
+    let with = [
+        saving(150, true),
+        saving(180, true) + "\n" + r#"{"t":181,"end":"it failed","used_up":true}"#,
+    ];
+    let without = with.each_ref().map(|text| {
+        text.replace(r#""budget":{"used":"used","whole":1000},"#, "")
+            .replace(r#","part_of":"budget""#, "")
+            .replace(r#","saves":true"#, "")
+            .replace(r#","used_up":true"#, "")
+    });
+    assert!(
+        without
+            .iter()
+            .all(|text| !text.contains("budget") && !text.contains("saves"))
+    );
+    let [new, old] = [with, without].map(|texts| {
+        let [a, b] = texts.map(|text| read("log.jsonl", &text));
+        let comparison = compare(&a, &b, [&[], &[]], None).unwrap();
+        let json = serde_json::to_string(&comparison.report).unwrap();
+        (comparison.text(), comparison.page(""), json)
+    });
+    assert!(new == old, "{}\n{}", new.0, old.0);
 }

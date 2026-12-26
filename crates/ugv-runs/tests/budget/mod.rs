@@ -11,6 +11,9 @@
 
 use ugv_trace::Rng;
 
+pub mod apart;
+pub mod apart2;
+
 /// So many cells of a table are between no progress and the planned end of a program, which is 1.
 pub const CELLS: usize = 500;
 /// Nothing is known about a program after this progress. A run that gets there has no end.
@@ -764,6 +767,13 @@ impl Log {
         share * self.end.unwrap_or(LAST as f64 * self.length)
     }
 
+    /// The last progress that the file has until then. After a gap, it can be far before it.
+    pub fn written(&self, until: f64) -> f64 {
+        let lines = self.lines.iter().take_while(|(at, _, _)| *at <= until);
+        let values = lines.filter(|(_, _, line)| line.contains("values"));
+        values.last().map_or(0.0, |(at, _, _)| *at)
+    }
+
     /// How much a part grew for each unit of `loaded` until then, without steps and swings.
     pub fn rate(&self, part: usize, until: f64) -> f64 {
         let cell = (until / self.length * CELLS as f64) as usize;
@@ -802,7 +812,7 @@ impl Case {
         std::iter::once(now).chain(earlier).collect()
     }
 
-    /// Where the earlier runs were used up, sorted.
+    /// Where the earlier runs were really used up, sorted.
     pub fn ends(&self) -> Vec<f64> {
         let used_up = self
             .earlier
@@ -812,7 +822,27 @@ impl Case {
         ends.sort_by(f64::total_cmp);
         ends
     }
+
+    /// The same as somebody knows it who only has the files: the last progress of each.
+    pub fn written_ends(&self) -> Vec<f64> {
+        let used_up = self
+            .earlier
+            .iter()
+            .filter(|(_, how)| *how == Ending::UsedUp);
+        let ends = used_up.filter_map(|(log, _)| Some(log.written(log.end?)));
+        let mut ends: Vec<f64> = ends.collect();
+        ends.sort_by(f64::total_cmp);
+        ends
+    }
 }
 
-/// A set of programs: from a seed to a program.
-pub type Set = fn(u64) -> Program;
+/// A set of programs: from a seed, and whether the program reacts to little that is left.
+pub type Set = fn(u64, bool) -> Case;
+
+/// The case of a program that may react.
+pub fn case(mut program: Program, reacts: bool) -> Case {
+    if reacts {
+        program.react();
+    }
+    Case::new(program)
+}
