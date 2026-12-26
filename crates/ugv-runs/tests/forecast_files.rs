@@ -53,6 +53,7 @@ fn part<'a>(forecast: &'a Forecast, name: Option<&str>) -> &'a PartReport {
     parts.find(|part| part.name.as_deref() == name).unwrap()
 }
 
+#[track_caller]
 fn near(value: Option<f64>, truth: f64, by: f64) {
     assert!(
         value.is_some_and(|value| (value - truth).abs() <= by),
@@ -136,26 +137,89 @@ fn saving(samples: u32, marked: bool) -> String {
 
 #[test]
 fn a_program_that_saves_does_not_show_what_it_would_like_to_have() {
-    for marked in [true, false] {
-        let forecast = of(&[saving(200, marked)]);
-        let text = forecast.text();
-        let told = forecast
-            .report
-            .warnings
-            .iter()
-            .any(|it| it.contains("save") || it.contains("less"));
-        assert!(told, "marked: {marked}\n{text}");
-        let saving = forecast.report.saving.as_ref().unwrap();
-        assert_eq!(saving.marked, marked);
-        // Nobody knows how long it can do so.
-        assert_eq!(forecast.report.end.to, None);
-        // The flat part is not taken for normal growth.
-        near(part(&forecast, Some("tiles")).rate, 0.5, 0.05);
-        near(part(&forecast, Some("index")).rate, 0.05, 0.01);
+    let forecast = of(&[saving(200, true)]);
+    let warnings = forecast.report.warnings.join("\n");
+    assert!(warnings.contains("saves"), "{warnings}");
+    let from = forecast.report.saving.as_ref().map(|saving| saving.from);
+    near(from, 1395.0, 5.0);
+    // Nobody knows how long it can do so.
+    assert_eq!(forecast.report.end.to, None);
+    // The flat part is not taken for normal growth.
+    near(part(&forecast, Some("tiles")).rate, 0.5, 0.05);
+    near(part(&forecast, Some("index")).rate, 0.05, 0.01);
+}
+
+#[test]
+fn that_a_program_saves_is_not_guessed() {
+    // The same without a mark: the tiles took 700 in 1,990, and nothing is left out.
+    let forecast = of(&[saving(200, false)]);
+    assert!(forecast.report.saving.is_none());
+    assert!(forecast.report.end.to.is_some());
+    near(part(&forecast, Some("tiles")).rate, 0.352, 0.01);
+    assert!(hints(&forecast) <= 1, "{:?}", forecast.report.warnings);
+}
+
+/// How often the report says that the program could be saving. It says nothing else about it.
+fn hints(forecast: &Forecast) -> usize {
+    let warnings = forecast.report.warnings.iter();
+    let about: Vec<&String> = warnings.filter(|it| it.contains("save")).collect();
+    for hint in &about {
+        assert!(
+            hint.starts_with("It grows more slowly since ")
+                && hint.ends_with(". If it saves there, mark it with `saves`."),
+            "{hint}"
+        );
     }
-    // It is not said of a program that is far from the limit.
-    let text = of(&[saving(130, false)]).text();
-    assert!(!text.contains("save"), "{text}");
+    about.len()
+}
+
+/// The first scene takes `scene` for each MiB until 100, so 620 of 1,000 with 6.2. After that, 0.1
+/// more for each MiB is in use, while tiles take the place of what is in the cache. With 6.2, it is
+/// used up at 1800, and with 0.1 less, 100 later.
+fn large_beginning(scene: f64, samples: u32, last: &str) -> String {
+    let values = |at: f64| {
+        let scene = scene * at.min(100.0);
+        let (tiles, cache) = (0.2 * at + shake(at), 200.0 - 0.1 * at);
+        let used = scene + tiles + cache;
+        format!(r#""used":{used},"scene":{scene},"tiles":{tiles},"cache":{cache}"#)
+    };
+    let first = first(&["scene", "tiles", "cache"], "");
+    text(&first, samples, values, last)
+}
+
+#[test]
+fn a_program_that_takes_most_at_the_beginning_does_not_save() {
+    let now = large_beginning(6.2, 101, "");
+    let plain = of(std::slice::from_ref(&now));
+    assert!(plain.report.saving.is_none());
+    near(plain.report.together.rate, 0.1, 0.01);
+    near(plain.report.end.likely, 1800.0, 60.0);
+    assert!(hints(&plain) <= 1);
+
+    // The file knows better, so there is no hint, and all numbers are the same.
+    let line = "{\"t\":60,\"saves\":false}\n";
+    let told = of(&[before(&now, 60, line)]);
+    assert_eq!(hints(&told), 0, "{:?}", told.report.warnings);
+    let numbers = |forecast: &Forecast| {
+        let report = &forecast.report;
+        serde_json::to_string(&(&report.parts, &report.together, &report.end)).unwrap()
+    };
+    assert_eq!(numbers(&plain), numbers(&told));
+
+    // With earlier runs, the beginning is nothing unusual, and there is an upper end.
+    let earlier = [
+        large_beginning(6.3, 171, USED_UP),
+        large_beginning(6.0, 201, USED_UP),
+    ];
+    let end = of(&[&[now], &earlier[..]].concat()).report.end;
+    near(end.likely, 1800.0, 60.0);
+    assert!(end.to.is_some_and(|to| to >= 1800.0), "{end:?}");
+}
+
+/// Puts a line before the sample at this time.
+fn before(text: &str, t: u32, line: &str) -> String {
+    let at = text.find(&format!("{{\"t\":{t},")).unwrap();
+    [&text[..at], line, &text[at..]].concat()
 }
 
 #[test]
@@ -817,4 +881,555 @@ fn a_comparison_does_not_care_about_the_budget() {
         (comparison.text(), comparison.page(""), json)
     });
     assert!(new == old, "{}\n{}", new.0, old.0);
+}
+
+/// One MiB is used for each MiB that is loaded. All of `whole` is used up at `whole`.
+fn all_of(whole: u32, samples: u32, last: &str) -> String {
+    let first = first(&["tiles"], "").replace("1000", &whole.to_string());
+    text(
+        &first,
+        samples,
+        |at| format!(r#""used":{at},"tiles":{at}"#),
+        last,
+    )
+}
+
+/// The same if the file counts what is free, and the limit is 100 of it.
+fn free_of(whole: u32, samples: u32, last: &str) -> String {
+    let first = first(&["tiles"], "")
+        .replace(
+            r#""used":"used","whole":1000"#,
+            &format!(r#""free":"free","whole":{whole},"used_up_at":"free 100""#),
+        )
+        .replace(r#""used":{"#, r#""free":{"#);
+    let values = |at: f64| format!(r#""free":{},"tiles":{at}"#, f64::from(whole) - at);
+    text(&first, samples, values, last)
+}
+
+/// The same if the size of the budget is a figure.
+fn sized(whole: u32, samples: u32, last: &str) -> String {
+    let first = first(&["tiles"], "")
+        .replace("1000", r#""size""#)
+        .replace(r#""used":{"#, r#""size":{"unit":"MiB"},"used":{"#);
+    let values = |at: f64| format!(r#""used":{at},"tiles":{at},"size":{whole}"#);
+    text(&first, samples, values, last)
+}
+
+/// The size of the budget of an earlier run, if the report says that it is another one.
+fn other_budget(forecast: &Forecast, run: usize) -> Option<f64> {
+    let run = serde_json::to_value(&forecast.report.runs[run]).unwrap();
+    let size = run
+        .get("other_budget")
+        .expect("the report has `other_budget`");
+    size.as_f64()
+}
+
+fn says_that_budgets_differ(forecast: &Forecast) -> bool {
+    let mut warnings = forecast.report.warnings.iter();
+    warnings.any(|it| it.contains("run1.jsonl") && it.contains("budget"))
+}
+
+#[test]
+fn an_earlier_run_with_a_smaller_budget_lasted_at_least_that_long() {
+    // It is known up to 4000. The earlier run had 8000, and never came to what is the limit here.
+    let cases = [
+        (
+            all_of(16_000, 401, ""),
+            all_of(8000, 801, USED_UP),
+            16_000.0,
+        ),
+        (
+            free_of(16_000, 401, ""),
+            free_of(8000, 791, USED_UP),
+            15_900.0,
+        ),
+        (sized(16_000, 401, ""), sized(8000, 801, USED_UP), 16_000.0),
+    ];
+    for (now, earlier, truth) in cases {
+        let forecast = of(&[now, earlier]);
+        near(forecast.report.end.likely, truth, 100.0);
+        assert_eq!(forecast.report.runs[1].used_up, None);
+        assert!(
+            says_that_budgets_differ(&forecast),
+            "{:?}",
+            forecast.report.warnings
+        );
+        assert_eq!(other_budget(&forecast, 1), Some(8000.0));
+    }
+}
+
+#[test]
+fn an_earlier_run_with_a_larger_budget_ended_where_it_passed_the_limit_of_this_one() {
+    let cases = [
+        (all_of(8000, 401, ""), all_of(16_000, 1601, USED_UP), 8000.0),
+        (
+            free_of(8000, 401, ""),
+            free_of(16_000, 1591, USED_UP),
+            7900.0,
+        ),
+        (sized(8000, 401, ""), sized(16_000, 1601, USED_UP), 8000.0),
+        // How it ended does not matter then.
+        (all_of(8000, 401, ""), all_of(16_000, 1001, CLOSED), 8000.0),
+    ];
+    for (now, earlier, truth) in cases {
+        let forecast = of(&[now, earlier]);
+        near(forecast.report.end.likely, truth, 50.0);
+        near(forecast.report.runs[1].used_up, truth, 10.0);
+        assert!(
+            says_that_budgets_differ(&forecast),
+            "{:?}",
+            forecast.report.warnings
+        );
+        assert_eq!(other_budget(&forecast, 1), Some(16_000.0));
+    }
+}
+
+#[test]
+fn with_another_budget_the_end_of_a_limit_on_another_figure_is_not_used() {
+    // The largest free piece is half of what is free. 100 of it are left when 200 are free.
+    let run = |whole: u32, samples: u32, last: &str| {
+        let first = first(&["tiles"], "")
+            .replace("1000", &format!(r#"{whole},"used_up_at":"piece 100""#))
+            .replace(
+                r#""used":{"#,
+                r#""piece":{"kind":"level","better":"more"},"used":{"#,
+            );
+        let values = |at: f64| {
+            let piece = (f64::from(whole) - at) / 2.0;
+            format!(r#""used":{at},"tiles":{at},"piece":{piece}"#)
+        };
+        text(&first, samples, values, last)
+    };
+    let forecast = of(&[run(16_000, 401, ""), run(8000, 781, USED_UP)]);
+    near(forecast.report.end.likely, 15_800.0, 100.0);
+    assert_eq!(forecast.report.runs[1].used_up, None);
+    assert!(says_that_budgets_differ(&forecast));
+    assert_eq!(other_budget(&forecast, 1), Some(8000.0));
+}
+
+#[test]
+fn a_budget_that_changes_in_all_runs_is_no_other_budget() {
+    // 200 of 1,000 go to something else at 700. This run has not got there.
+    let run = |samples: u32, last: &str| {
+        let text = sized(1000, samples, last);
+        let changed = text.split_inclusive('\n').enumerate().map(|(i, line)| {
+            // The first sample, at 0, is in line 1.
+            if i > 70 {
+                line.replace(r#""size":1000"#, r#""size":800"#)
+            } else {
+                line.to_owned()
+            }
+        });
+        changed.collect::<String>()
+    };
+    let forecast = of(&[run(51, ""), run(81, USED_UP)]);
+    assert!(!says_that_budgets_differ(&forecast));
+    near(forecast.report.runs[1].used_up, 800.0, 0.0);
+    assert_eq!(other_budget(&forecast, 1), None);
+}
+
+#[test]
+fn what_was_taken_at_once_does_not_grow_at_the_end_of_what_is_known() {
+    // One of the 40 steps is 25 wide, and 10 are taken in it. At 1000, 20 of 4,520 are left.
+    let first = first(&["tiles"], "").replace("1000", "4520");
+    for scene in [500.0, 980.0, 990.0] {
+        let values = |at: f64| {
+            let once = if at >= scene { 4000.0 } else { 0.0 };
+            let used = 100.0 + 0.4 * at + once + 0.1 * shake(at);
+            format!(r#""used":{used},"tiles":{used}"#)
+        };
+        let end = of(&[text(&first, 101, values, "")]).report.end;
+        assert!(
+            end.likely
+                .is_some_and(|likely| (likely - 1050.0).abs() < 5.0),
+            "taken at {scene}: {end:?}"
+        );
+    }
+}
+
+/// Like `steady`, but all 1,000 are in use for a moment at 1200.
+fn peak(samples: u32, last: &str) -> String {
+    let used = |at: f64| {
+        let used = if at == 1200.0 {
+            1000.0
+        } else {
+            100.0 + 0.5 * at + shake(at)
+        };
+        format!(r#""used":{used},"tiles":{used}"#)
+    };
+    text(&first(&["tiles"], ""), samples, used, last)
+}
+
+fn says_that_the_file_knows_better(forecast: &Forecast, file: &str) -> bool {
+    let mut warnings = forecast.report.warnings.iter();
+    warnings.any(|it| it.contains(file) && it.contains("limit"))
+}
+
+#[test]
+fn a_run_that_says_that_it_was_not_used_up_was_not() {
+    let options = ForecastOptions {
+        what_if: vec!["tiles -100".parse().unwrap()],
+        ..ForecastOptions::default()
+    };
+    let forecast = asked(&[peak(151, CLOSED)], options);
+    let end = &forecast.report.end;
+    assert!(!end.reached, "{end:?}");
+    near(end.likely, 1800.0, 40.0);
+    near(forecast.report.what_if[0].end.likely, 2000.0, 60.0);
+    assert_eq!(forecast.report.runs[0].used_up, None);
+    assert!(
+        says_that_the_file_knows_better(&forecast, "run0.jsonl"),
+        "{:?}",
+        forecast.report.warnings
+    );
+
+    // An earlier run is no end at 1200 either.
+    let forecast = of(&[steady(91, ""), peak(151, CLOSED)]);
+    near(forecast.report.end.likely, 1800.0, 60.0);
+    assert_eq!(forecast.report.runs[1].used_up, None);
+    assert!(says_that_the_file_knows_better(&forecast, "run1.jsonl"));
+
+    // Here it stays above the limit, so nobody knows where the real one is.
+    let over = |at: f64| format!(r#""used":{0},"tiles":{0}"#, 100.0 + 0.75 * at);
+    let forecast = of(&[text(&first(&["tiles"], ""), 151, over, CLOSED)]);
+    let end = &forecast.report.end;
+    assert!(
+        !end.reached && end.likely.is_none() && end.why.is_some(),
+        "{end:?}"
+    );
+}
+
+#[test]
+fn a_run_that_says_that_it_was_used_up_was_used_up_at_its_end() {
+    let forecast = of(&[peak(161, USED_UP)]);
+    assert!(forecast.report.end.reached);
+    near(forecast.report.end.likely, 1600.0, 0.0);
+    near(forecast.report.runs[0].used_up, 1600.0, 0.0);
+    let forecast = of(&[steady(91, ""), peak(161, USED_UP)]);
+    near(forecast.report.runs[1].used_up, 1600.0, 0.0);
+    // Without `used_up`, all that is known is the limit.
+    let forecast = of(&[peak(161, r#""end":"it is over""#)]);
+    assert!(forecast.report.end.reached);
+    near(forecast.report.end.likely, 1200.0, 0.0);
+}
+
+/// What is in use is known up to 500, and after that only the progress, up to `reached`. It uses
+/// 0.8 of 660 for each MiB, so a straight line ends at 700.
+fn known_up_to_500(noise: f64, reached: f64) -> String {
+    let first = first(&["tiles"], "").replace("1000", "660");
+    let used = |at: f64| {
+        let used = 100.0 + 0.8 * at + noise * shake(at);
+        format!(r#""used":{used},"tiles":{used}"#)
+    };
+    let mut text = text(&first, 51, used, "");
+    for (t, loaded) in [(51, f64::midpoint(500.0, reached)), (52, reached)] {
+        text += &format!("\n{{\"t\":{t},\"values\":{{\"loaded\":{loaded}}}}}");
+    }
+    text
+}
+
+#[test]
+fn an_end_is_never_before_what_was_already_reached() {
+    let forecast = of(&[known_up_to_500(0.1, 1000.0)]);
+    let end = &forecast.report.end;
+    assert!(end.why.is_some() && !end.reached, "{end:?}");
+    assert_eq!((end.likely, end.from, end.to), (None, None, None));
+    assert!(
+        forecast.text().contains("cannot be said"),
+        "{}",
+        forecast.text()
+    );
+
+    // Here the interval is wide, and only a part of it was passed.
+    let end = of(&[known_up_to_500(20.0, 501.0)]).report.end;
+    let (from, likely, to) = (end.from.unwrap(), end.likely.unwrap(), end.to.unwrap());
+    for reached in [f64::midpoint(from, likely), f64::midpoint(likely, to)] {
+        let end = of(&[known_up_to_500(20.0, reached)]).report.end;
+        // What is in the file has a few digits less.
+        let not_before = |at: Option<f64>| at.is_some_and(|at| at >= reached - 1e-6);
+        assert!(
+            not_before(end.from) && not_before(end.likely),
+            "{reached}: {end:?}"
+        );
+        near(end.to, to, 1e-6);
+        assert!(end.likely <= end.to && end.why.is_none(), "{end:?}");
+    }
+}
+
+#[test]
+fn parts_that_are_known_in_a_piece_of_the_run_do_not_replace_the_whole() {
+    // It uses 0.8 up to 300, where the tiles are known, and 0.4 from there to 1000. These are 520,
+    // and with the 100 of the beginning, 380 are left for 731.
+    let values = |at: f64| {
+        let used = 100.0 + 0.8 * at.min(300.0) + 0.4 * (at - 300.0).max(0.0);
+        let tiles = if at <= 300.0 {
+            (used - 20.0).to_string()
+        } else {
+            "null".to_owned()
+        };
+        format!(r#""used":{used},"tiles":{tiles}"#)
+    };
+    let forecast = of(&[text(&first(&["tiles"], ""), 101, values, "")]);
+    let together = &forecast.report.together;
+    near(together.rate, 0.52, 0.01);
+    near(together.once, 100.0, 10.0);
+    near(forecast.report.end.likely, 1731.0, 25.0);
+}
+
+/// Says in the first line that a part is inside of another one.
+fn inside(first: &str, part: &str, of: &str) -> String {
+    let about = |of: &str| format!(r#""{part}":{{"kind":"level","unit":"MiB","part_of":"{of}"}}"#);
+    let inside = first.replace(&about("budget"), &about(of));
+    assert_ne!(inside, first);
+    inside
+}
+
+#[test]
+fn a_what_if_with_a_part_and_a_part_of_it_cannot_be_said() {
+    // Tiles are 60 and grow by 0.4, and half of both is streamed. Half of that is small. The index
+    // is 40 and grows by 0.1.
+    let head = first(&["tiles", "streamed", "small", "index"], "");
+    let head = inside(&inside(&head, "streamed", "tiles"), "small", "streamed");
+    let values = |at: f64| {
+        let tiles = 60.0 + 0.4 * at + shake(at);
+        let index = 40.0 + 0.1 * at;
+        format!(
+            r#""used":{},"tiles":{tiles},"streamed":{},"small":{},"index":{index}"#,
+            tiles + index,
+            tiles / 2.0,
+            tiles / 4.0
+        )
+    };
+    let run = text(&head, 101, values, "");
+    let ends = |changes: [&str; 2]| {
+        let options = ForecastOptions {
+            what_if: changes.map(|change| change.parse().unwrap()).to_vec(),
+            ..ForecastOptions::default()
+        };
+        let rows = asked(std::slice::from_ref(&run), options).report.what_if;
+        assert_eq!(rows.len(), 3);
+        rows
+    };
+    for (changes, alone) in [
+        (["tiles -50", "streamed -20"], [1900.0, 1840.0]),
+        (["small -10", "tiles -50"], [1820.0, 1900.0]),
+        // 0.4 for each MiB are left, or 0.3, and 1000 or 1050 less 100 are free at the beginning.
+        (
+            ["streamed growth -50%", "tiles growth -50%"],
+            [2250.0, 3000.0],
+        ),
+    ] {
+        let rows = ends(changes);
+        near(rows[0].end.likely, alone[0], 0.03 * alone[0]);
+        near(rows[1].end.likely, alone[1], 0.03 * alone[1]);
+        let end = &rows[2].end;
+        assert!(
+            end.why.is_some() && end.likely.is_none(),
+            "{changes:?}: {end:?}"
+        );
+    }
+    // These two are not inside each other.
+    let rows = ends(["streamed -20", "index -30"]);
+    near(rows[2].end.likely, 1900.0, 40.0);
+}
+
+#[test]
+fn a_what_if_takes_no_growth_away_that_the_program_saved() {
+    // It takes 0.5 for each MiB, but nothing while it saves. So 400 are in use at 1000, 300 of them
+    // have grown, and it is used up at 2200. With half of the growth, 250 are in use at 1000, and
+    // the other 750 last for 3000.
+    for (from, to) in [(400.0, Some(800.0)), (600.0, None)] {
+        let values = |at: f64| {
+            let grown = at.min(from) + (at - to.unwrap_or(1e9)).max(0.0);
+            format!(r#""used":{0},"tiles":{0}"#, 100.0 + 0.5 * grown)
+        };
+        let mut run = text(&first(&["tiles"], ""), 101, values, "");
+        let t = |at: f64| (at / 10.0) as u32;
+        run = before(
+            &run,
+            t(from),
+            &format!("{{\"t\":{},\"saves\":true}}\n", t(from)),
+        );
+        if let Some(to) = to {
+            run = before(
+                &run,
+                t(to),
+                &format!("{{\"t\":{},\"saves\":false}}\n", t(to)),
+            );
+        }
+        let options = ForecastOptions {
+            what_if: vec!["tiles growth -50%".parse().unwrap()],
+            ..ForecastOptions::default()
+        };
+        let forecast = asked(&[run], options);
+        near(forecast.report.end.likely, 2200.0, 40.0);
+        near(forecast.report.what_if[0].end.likely, 4000.0, 80.0);
+    }
+}
+
+#[test]
+fn a_missing_value_of_a_part_is_a_gap_in_what_has_no_name() {
+    // The tiles are not known from 300 to 600. In that time, 100 more have no name. It is not known
+    // where, so it is no growth. `known_for` would allow a line from 290 to 600.
+    let run = |unknown: &str| {
+        let first = first(&["tiles"], r#","known_for":1000"#);
+        let values = |at: f64| {
+            let (tiles, more) = (100.0 + 0.3 * at, if at < 450.0 { 20.0 } else { 120.0 });
+            let tiles = if (300.0..600.0).contains(&at) {
+                unknown.to_owned()
+            } else {
+                format!(r#","tiles":{tiles}"#)
+            };
+            format!(r#""used":{}{tiles}"#, 100.0 + 0.3 * at + more)
+        };
+        text(&first, 101, values, "")
+    };
+    let alone = "{\"t\":30,\"values\":{\"tiles\":null}}\n";
+    for (what, text) in [
+        ("in each line", run(r#","tiles":null"#)),
+        ("in a line of its own", before(&run(""), 30, alone)),
+    ] {
+        let rate = part(&of(&[text]), None).rate;
+        assert!(
+            rate.is_some_and(|rate| rate.abs() < 0.01),
+            "{what}: {rate:?}"
+        );
+    }
+}
+
+#[test]
+fn one_line_with_all_figures_does_not_hide_the_others() {
+    // What is in use and the tiles are written in turn, but for one line in the middle.
+    let run = |tiles: fn(f64) -> f64| {
+        let values = |at: f64| {
+            let used = format!(r#""used":{}"#, 100.0 + 0.5 * at);
+            let tiles = format!(r#""tiles":{}"#, tiles(at));
+            match (at / 10.0) as u32 {
+                50 => format!("{used},{tiles}"),
+                t if t % 2 == 0 => used,
+                _ => tiles,
+            }
+        };
+        of(&[text(&first(&["tiles"], ""), 101, values, "")])
+    };
+    let forecast = run(|at| 50.0 + 0.3 * at);
+    near(part(&forecast, None).rate, 0.2, 0.01);
+    let forecast = run(|at| {
+        let more = if (200.0..400.0).contains(&at) {
+            30.0
+        } else {
+            -30.0
+        };
+        100.0 + 0.5 * at + more
+    });
+    let warnings = &forecast.report.warnings;
+    assert!(
+        warnings.iter().any(|it| it.contains("larger than it")),
+        "{warnings:?}"
+    );
+}
+
+#[test]
+fn lines_of_two_threads_that_come_late_all_count() {
+    // Each line is complete. Those of the second thread are half a second late. 20 have no name,
+    // but 120 in a single line.
+    let run = |peak: u32| {
+        let mut lines = vec![first(&["tiles"], "")];
+        for i in 0..1000 {
+            let t = 0.1 * f64::from(i) + if i % 2 == 0 { 1.0 } else { 0.45 };
+            let tiles = 100.0 + 5.0 * t;
+            let used = tiles + if i == peak { 120.0 } else { 20.0 };
+            lines.push(format!(
+                r#"{{"t":{t:.2},"values":{{"loaded":{:.1},"used":{used},"tiles":{tiles}}}}}"#,
+                10.0 * t
+            ));
+        }
+        lines.join("\n")
+    };
+    let missed: Vec<u32> = (90..990)
+        .step_by(37)
+        .filter(|peak| {
+            let highest = part(&of(&[run(*peak)]), None).highest;
+            highest.is_none_or(|highest| (highest.value - 120.0).abs() > 1e-6)
+        })
+        .collect();
+    assert!(missed.is_empty(), "not found: {missed:?}");
+}
+
+#[test]
+fn earlier_runs_that_share_too_little_are_not_used_and_that_is_said() {
+    // The earlier one was only written from 900 on, so they share 4 of 40 steps.
+    let used = |at: f64| format!(r#""used":{0},"tiles":{0}"#, 100.0 + 0.36 * at);
+    let whole = text(&first(&["tiles"], ""), 251, used, USED_UP);
+    let from = whole.find("{\"t\":90,").unwrap();
+    let (first, _) = whole.split_once('\n').unwrap();
+    let late = [first, "\n", &whole[from..]].concat();
+    let forecast = of(&[steady(101, ""), late]);
+    let text = forecast.text();
+    assert!(!text.contains("Earlier runs show what comes"), "{text}");
+    let mut warnings = forecast.report.warnings.iter();
+    assert!(
+        warnings.any(|it| it.contains("run1.jsonl") && it.contains("not used")),
+        "{text}"
+    );
+    near(forecast.report.end.line_from, 1000.0, 0.0);
+    near(forecast.report.end.likely, 1800.0, 40.0);
+}
+
+#[test]
+fn the_budget_is_no_name_for_a_figure_that_is_only_in_the_samples() {
+    let line = r#"{"t":0,"values":{"loaded":0,"used":1,"budget":5}}"#;
+    let with = format!("{}\n{line}", first(&[], ""));
+    let error = Run::read("log.jsonl", with.as_bytes(), None).unwrap_err();
+    assert!(
+        error.starts_with("line 2: ") && error.contains("`budget`"),
+        "{error}"
+    );
+    // Without the key, it is a name like any other.
+    read("log.jsonl", &format!("{{\"ugv_run\":1}}\n{line}"));
+}
+
+#[test]
+fn a_size_that_was_written_once_is_not_called_a_missing_progress() {
+    let run = sized(1000, 101, "");
+    let (first, others) = run.split_once(r#","size":1000"#).unwrap();
+    let once = [
+        first,
+        r#","size":1000"#,
+        &others.replace(r#","size":1000"#, ""),
+    ]
+    .concat();
+    let end = of(&[once]).report.end;
+    let why = end.why.unwrap_or_default();
+    assert!(
+        why.contains("budget") && why.contains("only one place") && !why.contains("never changes"),
+        "{why}"
+    );
+}
+
+#[test]
+fn a_part_that_is_all_of_its_whole_is_not_counted_twice() {
+    // Tiles are all streamed, and all that is streamed is small. The copy is in the tiles, too.
+    let head = first(&["tiles", "streamed", "small", "copy"], "");
+    let head = inside(&inside(&head, "streamed", "tiles"), "small", "streamed");
+    let run = |head: &str, copy: f64| {
+        let values = |at: f64| {
+            let small = 100.0 + 0.2 * at + shake(at);
+            let (used, copy) = (2.0 * small, copy * small);
+            format!(
+                r#""used":{used},"tiles":{small},"streamed":{small},"small":{small},"copy":{copy}"#
+            )
+        };
+        of(&[text(head, 101, values, "")])
+            .report
+            .warnings
+            .join("\n")
+    };
+    let warnings = run(&head, 0.5);
+    assert!(!warnings.contains("the same values"), "{warnings}");
+    let warnings = run(&head, 1.0);
+    assert!(
+        warnings.contains("copy and small always have the same values"),
+        "{warnings}"
+    );
 }
