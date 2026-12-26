@@ -323,9 +323,9 @@ from the real one, as the median, and what 95 of 100 programs stay below.
 | 1 to 5 of them used up | 25 % | 4.6 %, 27.4 % | 23.3 %, 141.3 % | 5.2 %, 33.1 % |
 | | 50 % | 3.6 %, 22.9 % | 12.0 %, 79.5 % | 5.2 %, 33.5 % |
 | | 75 % | 2.6 %, 17.4 % | 6.3 %, 39.3 % | 5.2 %, 28.1 % |
-| none used up | 25 % | 19.9 %, 52.2 % | 24.9 %, 164.5 % | - |
+| none used up | 25 % | 19.7 %, 52.2 % | 24.9 %, 164.5 % | - |
 | | 50 % | 12.1 %, 36.5 % | 10.7 %, 80.4 % | - |
-| | 75 % | 6.4 %, 24.4 % | 6.5 %, 38.9 % | - |
+| | 75 % | 6.4 %, 22.7 % | 6.5 %, 38.9 % | - |
 
 So an earlier run helps far more than a better method. Without one, a straight line is as good
 in the usual case, and much worse in the bad ones.

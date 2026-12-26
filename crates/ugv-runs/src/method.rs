@@ -109,7 +109,7 @@ fn variance(steps: &[Option<f64>], usual: f64) -> f64 {
 }
 
 /// At how many places a value was written. All that is between them is only a straight line.
-fn values(curve: &Curve) -> usize {
+pub(crate) fn values(curve: &Curve) -> usize {
     let written = curve
         .points
         .iter()
@@ -212,11 +212,12 @@ pub(crate) fn path(
     Ok(path)
 }
 
-/// What a part took, once and with the progress.
-pub(crate) fn part(curve: &Curve, grid: &Grid, saving: &[(f64, f64)]) -> PartReport {
+/// What a part took, once and with the progress. The latter is known only if the run says
+/// `enough`.
+pub(crate) fn part(curve: &Curve, grid: &Grid, saving: &[(f64, f64)], enough: bool) -> PartReport {
     let steps = without(grid.steps(curve), grid, saving);
     let far = at_once(&steps);
-    let usual = usual(&steps).filter(|_| grid.wide > 0.0 && values(curve) >= FEWEST);
+    let usual = usual(&steps).filter(|_| enough);
     let known = || curve.points.iter().filter(|point| !point.y.is_nan());
     // Not every figure is measured at the very first and last point.
     let beginning = known().next().filter(|point| point.x <= grid.edge(1));

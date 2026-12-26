@@ -1,9 +1,9 @@
 //! Where a budget goes, when it is used up, and what a change would bring.
 
-use crate::budget::{CELLS, Grid, Part, Seen, Wrong};
+use crate::budget::{CELLS, FEWEST, Grid, Part, Seen, Wrong};
 use crate::compare::TIME;
 use crate::curve::Curve;
-use crate::method::{LONGER, MOST_STEPS, Path, counted, part, path};
+use crate::method::{LONGER, MOST_STEPS, Path, counted, part, path, values};
 use crate::read::{Budget, Limit, Run, Whole};
 use crate::text::{one_without_settings, place, short};
 use serde::Serialize;
@@ -581,10 +581,12 @@ pub fn forecast(runs: &[Run], options: &ForecastOptions) -> Result<Forecast, Str
         marked: !seen[0].marked().is_empty(),
     });
 
+    // A part can be written less often than the run, and says something all the same.
+    let tells_rates = enough && values(&seen[0].over) >= FEWEST;
     let of_part = |of: &Part| PartReport {
         name: of.name.clone(),
         part_of: of.of.clone(),
-        ..part(&of.curve, &grid, &saving[0])
+        ..part(&of.curve, &grid, &saving[0], tells_rates)
     };
     let parts = seen[0]
         .parts
@@ -596,7 +598,7 @@ pub fn forecast(runs: &[Run], options: &ForecastOptions) -> Result<Forecast, Str
     let curves = order.iter().map(|(_, curve)| (*curve).clone()).collect();
     let parts: Vec<PartReport> = order.iter().map(|(part, _)| part.clone()).collect();
     let first = || parts.iter().filter(|part| part.part_of.is_none());
-    let mut together = part(&seen[0].used, &grid, &saving[0]);
+    let mut together = part(&seen[0].used, &grid, &saving[0], tells_rates);
     // The parts add up to the whole.
     let rate: Option<f64> = first().map(|part| part.rate).sum();
     if let Some((rate, grown)) = rate.zip(together.rate) {

@@ -293,7 +293,9 @@ fn a_few_samples_are_too_little_data() {
     // The budget is so small that the end would not be too far away to be named.
     for samples in [2, 3, 5] {
         let few = steady(samples, "").replace(r#""whole":1000"#, r#""whole":130"#);
-        let end = of(&[few]).report.end;
+        let forecast = of(&[few]);
+        assert_eq!(forecast.report.together.rate, None, "{samples}");
+        let end = forecast.report.end;
         assert_eq!(
             (end.likely, end.from, end.to),
             (None, None, None),
@@ -458,6 +460,25 @@ fn parts_that_are_written_rarely_are_not_larger_than_the_whole() {
     let warnings = &forecast.report.warnings;
     assert!(warnings.is_empty(), "{warnings:?}");
     near(part(&forecast, None).highest.map(|it| it.value), 0.0, 0.01);
+}
+
+#[test]
+fn a_part_that_is_written_rarely_has_a_rate() {
+    // The run has 100 lines, and the tiles are in 5 of them.
+    let values = |at: f64| {
+        let tiles = 100.0 + 0.1 * at;
+        let written = if at % 240.0 == 0.0 {
+            format!(r#","tiles":{tiles}"#)
+        } else {
+            String::new()
+        };
+        format!(r#""used":{0}{written}"#, tiles + 50.0 + 0.2 * at)
+    };
+    let forecast = of(&[text(&first(&["tiles"], ""), 100, values, "")]);
+    near(part(&forecast, Some("tiles")).rate, 0.1, 0.01);
+    near(part(&forecast, None).rate, 0.2, 0.01);
+    let warnings = &forecast.report.warnings;
+    assert!(warnings[0].contains("without a name"), "{warnings:?}");
 }
 
 #[test]
