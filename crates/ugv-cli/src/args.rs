@@ -6,7 +6,7 @@ use std::io::{BufReader, BufWriter, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use ugv_core::Profile;
-use ugv_runs::Bound;
+use ugv_runs::{Bound, Change, ForecastOptions, Limit};
 use ugv_trace::Recording;
 use ugv_trace::synth::Scenario;
 
@@ -163,6 +163,40 @@ enum Runs {
         /// scatter: 'NAME worse by 5%'.
         #[arg(long)]
         fail_if: Vec<Bound>,
+        /// Write JSON to this file, or to standard output for `-`.
+        #[arg(long)]
+        json: Option<PathBuf>,
+        /// Write a page with curves to this file.
+        #[arg(long)]
+        html: Option<PathBuf>,
+    },
+    /// Say where the budget of a run goes, when it is used up, and what a change would bring.
+    ///
+    /// The budget can be memory, disk space, or anything else that a program uses up as it
+    /// goes on. The logs have to say what counts it: docs/RUNS.md describes how. This runs no
+    /// code either.
+    ///
+    /// Exit status: 0 if there is a report, also if it says that nothing can be said about the
+    /// end, 2 if the files could not be read or do not fit together.
+    Forecast {
+        /// The run that you ask about, then earlier runs of the same program, which show what
+        /// comes later. `log.jsonl#2` is the second start of the program in one file.
+        #[arg(required = true, value_name = "RUN")]
+        runs: Vec<PathBuf>,
+        /// The total that measures the progress, or `time` [default: what the files say].
+        #[arg(long)]
+        axis: Option<String>,
+        /// When the budget counts as used up, on any figure: 'free 100' [default: what the
+        /// files say, or when nothing is free].
+        #[arg(long, value_name = "NAME NUMBER")]
+        used_up_at: Option<Limit>,
+        /// What the end would be with a change: 'NAME -200' or 'NAME growth -50%'. Can be
+        /// given several times. What no part names is called 'without a name'.
+        #[arg(long, value_name = "CHANGE")]
+        what_if: Vec<Change>,
+        /// Use earlier runs with other settings, too.
+        #[arg(long)]
+        mix_settings: bool,
         /// Write JSON to this file, or to standard output for `-`.
         #[arg(long)]
         json: Option<PathBuf>,
@@ -375,6 +409,28 @@ fn run(target: &dyn Target, command: Command) -> Result<bool, String> {
             same_as: [same_a, same_b],
             axis,
             bounds: fail_if,
+            json,
+            html,
+        }),
+        Command::Runs {
+            command:
+                Runs::Forecast {
+                    runs,
+                    axis,
+                    used_up_at,
+                    what_if,
+                    mix_settings,
+                    json,
+                    html,
+                },
+        } => runs::run_forecast(&runs::ForecastRequest {
+            runs,
+            options: ForecastOptions {
+                axis,
+                used_up_at,
+                what_if,
+                mix_settings,
+            },
             json,
             html,
         }),

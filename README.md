@@ -44,7 +44,8 @@ cargo run --release -p ugv-cli -- compare --html compare.html
 
 To compare two logs of a real program, before and after a change, use `ugv runs compare`.
 It needs no recording of allocations, only a small text file with your own figures:
-[`docs/RUNS.md`](docs/RUNS.md).
+[`docs/RUNS.md`](docs/RUNS.md). With the same files, `ugv runs forecast` says where a budget
+such as memory went, when it will be used up, and what a saving would bring.
 
 There are two generated workloads: `streaming`, and `shared-queues`, in which two or
 three queues use the same resources while one of them is late, or busy for seconds. In
@@ -59,6 +60,7 @@ some are submitted twice. Choose with `--workload`; `calibrate` uses both.
 | `replay [FILE]` | replays a workload against the code and applies all rules |
 | `compare [FILE]` | replays in two configurations and plots heap and dead memory against streamed data |
 | `runs compare A B` | compares two logs of a real program at equal progress; replays nothing |
+| `runs forecast RUN...` | says where the budget of a run goes and when it is used up; replays nothing |
 | `calibrate` | checks the harness and the attached code over many seeds |
 | `synth OUT` | writes a generated workload |
 | `convert IN OUT` | turns a recording into text or binary |

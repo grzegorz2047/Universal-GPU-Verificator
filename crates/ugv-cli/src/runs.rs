@@ -1,4 +1,4 @@
-//! `ugv runs compare`
+//! `ugv runs compare` and `ugv runs forecast`
 
 use crate::page::STYLE;
 use crate::report::{Report, write_json};
@@ -7,7 +7,7 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use ugv_core::Clock;
 use ugv_core::live::SystemClock;
-use ugv_runs::{Bound, Run, compare, sort_by_settings};
+use ugv_runs::{Bound, ForecastOptions, Run, compare, forecast, sort_by_settings};
 
 pub(crate) struct Request {
     pub sides: [PathBuf; 2],
@@ -40,12 +40,15 @@ fn read(path: &Path) -> Result<Run, String> {
     Run::read(file, &bytes, part).map_err(|e| format!("{file}: {e}"))
 }
 
+/// The same file has the same name.
+fn real(path: &Path) -> PathBuf {
+    path.canonicalize().unwrap_or_else(|_| path.to_path_buf())
+}
+
 /// Refuses a further run that is given twice, also under another name of the same file. It would
 /// look as if there was no scatter.
 fn check_twice(request: &Request) -> Result<(), String> {
-    let mut seen = BTreeSet::new();
-    let real = |path: &PathBuf| path.canonicalize().unwrap_or_else(|_| path.clone());
-    seen.extend(request.sides.iter().map(real));
+    let mut seen: BTreeSet<PathBuf> = request.sides.iter().map(|path| real(path)).collect();
     let further = request.same_as.iter().flatten().chain(&request.same);
     for path in further {
         if !seen.insert(real(path)) {
@@ -110,4 +113,51 @@ pub(crate) fn run(request: &Request) -> Result<bool, String> {
     } else {
         Err(unknown.join("\n"))
     }
+}
+
+pub(crate) struct ForecastRequest {
+    /// The run that is asked about, and earlier ones.
+    pub runs: Vec<PathBuf>,
+    pub options: ForecastOptions,
+    pub json: Option<PathBuf>,
+    pub html: Option<PathBuf>,
+}
+
+#[derive(Serialize)]
+struct ForecastTiming {
+    forecast_ms: u64,
+}
+
+pub(crate) fn run_forecast(request: &ForecastRequest) -> Result<bool, String> {
+    let clock = SystemClock::new();
+    let mut seen = BTreeSet::new();
+    if let Some(path) = request.runs.iter().find(|path| !seen.insert(real(path))) {
+        return Err(format!(
+            "{} is given twice, but it is only one run",
+            path.display()
+        ));
+    }
+    let runs: Vec<Run> = request
+        .runs
+        .iter()
+        .map(|path| read(path))
+        .collect::<Result<_, _>>()?;
+    let forecast = forecast(&runs, &request.options)?;
+    let failed = |path: &Path, e| format!("{}: {e}", path.display());
+    if let Some(path) = &request.html {
+        std::fs::write(path, forecast.page(STYLE)).map_err(|e| failed(path, e))?;
+    }
+    if request.json.as_deref() != Some("-".as_ref()) {
+        print!("{}", forecast.text());
+    }
+    if let Some(path) = &request.json {
+        let report = Report {
+            result: forecast.report,
+            timing: ForecastTiming {
+                forecast_ms: clock.now() / 1_000_000,
+            },
+        };
+        write_json(path, &report).map_err(|e| failed(path, e))?;
+    }
+    Ok(true)
 }

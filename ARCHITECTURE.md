@@ -14,7 +14,7 @@
 | `ugv-core` | the traits `Clock`, `Backend` and `Subject`, the virtual clock, the fake GPU, faults, replay |
 | `ugv-judge` | the rules; it depends on the two above and knows nothing about any code under test |
 | `ugv-reference` | a small allocator with optional mistakes, to calibrate the judge |
-| `ugv-runs` | the comparison of two logs of a real program; it depends on none of the others |
+| `ugv-runs` | the comparison of two logs of a real program, and the forecast of when a budget is used up; it depends on none of the others |
 | `ugv-cli` | the commands, also as a library for other targets |
 | `ugv-c` | the same library for C and C++, behind the header `ugv.h` |
 

@@ -44,7 +44,7 @@ pub(crate) fn number(value: f64, decimals: usize) -> String {
 }
 
 /// `1 value`, `2 values`.
-fn count(number: usize, what: &str) -> String {
+pub(crate) fn count(number: usize, what: &str) -> String {
     let s = if number == 1 { "" } else { "s" };
     format!("{number} {what}{s}")
 }
@@ -59,7 +59,7 @@ pub(crate) fn one_without_settings(names: [&str; 2], given: [usize; 2]) -> Strin
 }
 
 /// A number on its own in a sentence.
-fn short(value: f64) -> String {
+pub(crate) fn short(value: f64) -> String {
     without_zeros(number(value, decimals(value)))
 }
 
@@ -68,6 +68,21 @@ fn without_zeros(text: String) -> String {
         text.trim_end_matches('0').trim_end_matches('.').to_owned()
     } else {
         text
+    }
+}
+
+/// A point on an axis that is shown from `from` to `to`.
+pub(crate) fn place(at: f64, (from, to): (f64, f64), unit: Option<&str>) -> String {
+    let size = decimals(to.abs().max(from.abs())).min(3);
+    // A step between two points has to be visible.
+    let step = decimals((to - from) / 10.0).saturating_sub(2);
+    with_unit(without_zeros(number(at, size.max(step))), unit)
+}
+
+pub(crate) fn with_unit(text: String, unit: Option<&str>) -> String {
+    match unit {
+        Some(unit) => format!("{text} {unit}"),
+        None => text,
     }
 }
 
@@ -273,15 +288,7 @@ impl RunReport {
 impl Report {
     /// A point on the axis.
     pub(crate) fn at(&self, at: f64) -> String {
-        let (from, to) = self.compared;
-        let size = decimals(to.abs().max(from.abs())).min(3);
-        // A step between two points has to be visible.
-        let step = decimals((to - from) / 10.0).saturating_sub(2);
-        let text = without_zeros(number(at, size.max(step)));
-        match &self.axis_unit {
-            Some(unit) => format!("{text} {unit}"),
-            None => text,
-        }
+        place(at, self.compared, self.axis_unit.as_deref())
     }
 
     /// If one run gives no settings, all those of the other one would only be listed as missing.
@@ -483,7 +490,7 @@ impl Report {
 }
 
 /// Lines with columns of the same width, all but the first one to the right.
-fn table(rows: &[Vec<String>]) -> String {
+pub(crate) fn table(rows: &[Vec<String>]) -> String {
     let columns = rows.iter().map(Vec::len).max().unwrap_or(0);
     let width = |i: usize| {
         let cells = rows.iter().filter_map(|row| row.get(i));

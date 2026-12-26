@@ -52,6 +52,8 @@ jobs:
         run: cargo test -p ugv-core --no-default-features --locked
       - name: Build
         run: cargo build --release --workspace --locked
+      - name: How well a forecast finds the end, with the programs that decided last
+        run: cargo test --release -p ugv-runs --test forecast --locked -- --ignored
       - name: Calibrate the harness with the reference implementation
         run: ./target/release/ugv calibrate --json calibrate.json --live-recording live-reference.ugv
       - name: Check the two attached examples
@@ -82,6 +84,15 @@ jobs:
           grep "free: from 49[0-9]* MiB on: B is lower by .* worse" runs.txt
           if $compare --fail-if 'free worse by 5%' > failed.txt; then echo "the limit was not noticed"; exit 1; fi
           grep "^FAILED: free" failed.txt
+      - name: Forecast when a budget is used up
+        run: |
+          python3 examples/forecast-runs/program.py 1 0.5 > now.jsonl
+          python3 examples/forecast-runs/program.py 2 > earlier1.jsonl
+          python3 examples/forecast-runs/program.py 3 0.8 > earlier2.jsonl
+          ./target/release/ugv runs forecast now.jsonl earlier1.jsonl earlier2.jsonl --what-if 'textures growth -50%' \
+            --json forecast.json --html forecast.html | tee forecast.txt
+          ./target/release/ugv runs forecast now.jsonl | tee -a forecast.txt
+          grep "without a name is among the three" forecast.txt
       - uses: actions/upload-artifact@v4
         with:
           name: reports-${{ matrix.os }}
@@ -92,6 +103,9 @@ jobs:
             runs.json
             runs.txt
             runs.html
+            forecast.json
+            forecast.txt
+            forecast.html
       - uses: actions/upload-artifact@v4
         with:
           name: c-results-${{ matrix.os }}
@@ -115,7 +129,7 @@ jobs:
       - uses: actions/download-artifact@v4
       - name: Compare the results byte by byte
         run: |
-          for report in calibrate compare runs; do
+          for report in calibrate compare runs forecast; do
             for os in ubuntu-latest windows-latest; do
               jq .result "reports-$os/$report.json" > "$report-$os.json"
             done
@@ -126,6 +140,6 @@ jobs:
           diff -r c-results-ubuntu-latest c-results-windows-latest
           sha256sum c-results-*/*
           # What a reader sees has to be the same, too.
-          for file in runs.txt runs.html; do
+          for file in runs.txt runs.html forecast.txt forecast.html; do
             cmp "reports-ubuntu-latest/$file" "reports-windows-latest/$file"
           done

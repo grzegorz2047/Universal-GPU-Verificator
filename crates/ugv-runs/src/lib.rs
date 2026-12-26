@@ -16,8 +16,13 @@
 //! assert_eq!(comparison.report.figures[0].parting.as_ref().unwrap().difference, -20.0);
 //! ```
 
+mod budget;
 mod compare;
 mod curve;
+mod forecast;
+mod forecast_page;
+mod forecast_text;
+mod method;
 mod page;
 mod read;
 mod scatter;
@@ -27,5 +32,9 @@ pub use compare::{
     Bound, Comparison, EndReport, Extreme, FigureReport, Gaps, Judged, MarkReport, Pause, Report,
     Row, RunReport, SettingReport, Steps, Stretch, Used, compare, sort_by_settings,
 };
-pub use read::{Better, Figure, Kind, Run};
+pub use forecast::{
+    Basis as RunBasis, Change, End, Forecast, ForecastOptions, ForecastReport, Highest, PartReport,
+    Saving, StepReport, WhatIfReport, forecast,
+};
+pub use read::{Better, Figure, Kind, Limit, Run};
 pub use scatter::Basis;

@@ -327,14 +327,14 @@ impl Report {
 }
 
 /// The axis of one run against the time.
-struct Progress {
-    curve: Curve,
-    first: f64,
-    last: f64,
+pub(crate) struct Progress {
+    pub curve: Curve,
+    pub first: f64,
+    pub last: f64,
 }
 
 impl Progress {
-    fn new(run: &Run, name: &str) -> Result<Self, String> {
+    pub fn new(run: &Run, name: &str) -> Result<Self, String> {
         let file = &run.file;
         let curve = if name == TIME {
             let ends = [0.0, run.length].map(|t| Sample {
@@ -367,7 +367,7 @@ impl Progress {
     }
 
     /// The progress at a time, if it is known, and the last one that is known before that.
-    fn at(&self, t: f64, line: usize) -> (Option<f64>, Option<f64>) {
+    pub fn at(&self, t: f64, line: usize) -> (Option<f64>, Option<f64>) {
         let before = self.curve.index(t).checked_sub(1);
         let before = before.map(|before| self.curve.points[before].y);
         (self.curve.progress(t, line), before)
