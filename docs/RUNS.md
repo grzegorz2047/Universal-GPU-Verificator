@@ -44,7 +44,8 @@ are needed, and in the first line only `"ugv_run":1`.
 | `mark` | a named moment |
 | `end` | the end of the run, with the reason in free text. Without it, the report says that the log may be cut off |
 
-A key that is not in these tables is an error, so that a slip does not pass unnoticed.
+A key that is not in these tables is an error, so that a slip does not pass unnoticed. There
+are [a few more keys](#what-the-file-says-about-the-budget) for `ugv runs forecast`.
 
 ### What a figure is
 
@@ -190,6 +191,62 @@ This gives 1 if the two part in the worse direction **and** the second run is wo
 than 5 % of the first one, on average from the point where they part. If the figure cannot be
 judged up to the end of the compared part, the exit status is 2: a check that was not made
 does not pass.
+
+# Where a budget goes, and when it is used up
+
+```bash
+ugv runs forecast now.jsonl earlier1.jsonl earlier2.jsonl
+```
+
+A program loads more and more, and at some point its budget is used up: memory, disk space,
+handles. This command says what took it, when it will be used up, and what a change would
+bring. It reads the same files as `ugv runs compare`, with the same axis, the same rules for
+gaps, and a few keys more. It runs no code either.
+
+The **first** file is the run that you ask about. It may have ended or not. The others are
+earlier runs of the same program, and show what comes later. They are not needed.
+
+## What the file says about the budget
+
+```json
+{"ugv_run":1,"axis":"loaded","budget":{"used":"used","whole":12000,"used_up_at":"used 11800"},"figures":{"loaded":{"kind":"total","unit":"MiB"},"used":{"kind":"level","unit":"MiB"},"textures":{"kind":"level","unit":"MiB","part_of":"budget"},"streamed":{"kind":"level","unit":"MiB","part_of":"textures"},"buffers":{"kind":"level","unit":"MiB","part_of":"budget"}}}
+{"t":0.5,"values":{"loaded":0,"used":1900,"textures":900,"streamed":100,"buffers":400}}
+{"t":60.0,"values":{"loaded":9000,"used":11200,"textures":7600,"streamed":6800,"buffers":1500}}
+{"t":60.1,"mark":"textures get smaller","saves":true}
+{"t":95.0,"values":{"loaded":11000,"used":11790,"textures":7500,"streamed":6700,"buffers":1900}}
+{"t":95.2,"end":"an allocation failed","used_up":true}
+```
+
+There are four additions:
+
+| Key | Where | Meaning |
+|---|---|---|
+| `budget` | first line | which figure counts the budget, see below |
+| `part_of` | in `figures` | this figure is a part of `budget`, or of another part. Parts are levels or totals, in the unit of the budget |
+| `used_up` | next to `end` | `true`: the run ended because the budget was used up. `false`: it ended for another reason |
+| `saves` | with a `t`, alone or next to `mark` | `true`: from here on the program tries to need less. `false`: it has stopped doing so |
+
+| In `budget` | Meaning |
+|---|---|
+| `used` or `free` | the name of the level that counts what is used, or what is free. One of the two |
+| `whole` | how large the budget is: a number, or the name of a level if it can change |
+| `used_up_at` | when it counts as used up: a figure and a number, such as `"free 100"` or `"largest free piece 64"`. Without it, when nothing is free |
+
+* **The limit** can be on any figure. For what is used, it is reached from below, and for what
+  is free from above. Any other figure needs `better`, which tells the direction.
+  `--used-up-at 'free 100'` replaces the limit of the files.
+* **`budget`** is no name for a figure in a file that has this key, just as `time` is none.
+* **What is used and has no name** is what the parts leave over. Nothing has to be written for
+  it. A part can also have parts that do not add up to it.
+* **A run without `used_up`** counts as one that ended for another reason, unless it reached the
+  limit. The budget lasted *at least* that long. The same goes for a run without an `end`.
+
+### What an older `ugv` does with such a file
+
+It refuses the file and names the key, for example ``line 1: unknown field `budget` ``. It never
+reads it in a wrong way, as a key that is not known was always an error. Without these keys,
+nothing about a file has changed. From this version on, `ugv runs compare` reads files with
+them, checks them, and does not use them.
 
 ## Try it
 
