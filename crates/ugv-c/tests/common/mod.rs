@@ -131,7 +131,11 @@ impl Compiler {
                 command.arg(format!("/I{}", include.display()));
             }
             // In C++, a file that ends in `.c` would still be C.
-            command.arg(if program.language == Language::C11 { "/TC" } else { "/TP" });
+            command.arg(if program.language == Language::C11 {
+                "/TC"
+            } else {
+                "/TP"
+            });
         } else {
             command.args(["-O2", "-g", "-pthread"]);
             command.arg(match program.language {
@@ -143,8 +147,20 @@ impl Compiler {
                 command.args(["-Wall", "-Wextra", "-Wpedantic", "-Wconversion", "-Werror"]);
             }
             command.args(program.defines.iter().map(|d| format!("-D{d}")));
-            command.args(program.includes.iter().map(|i| format!("-I{}", i.display())));
-            command.args(["-x", if program.language == Language::C11 { "c" } else { "c++" }]);
+            command.args(
+                program
+                    .includes
+                    .iter()
+                    .map(|i| format!("-I{}", i.display())),
+            );
+            command.args([
+                "-x",
+                if program.language == Language::C11 {
+                    "c"
+                } else {
+                    "c++"
+                },
+            ]);
         }
         command.args(&program.flags).args(&program.sources);
         if self == Self::Msvc {
@@ -157,7 +173,10 @@ impl Compiler {
         } else {
             command.arg("-o").arg(&result);
             if program.with_ugv {
-                command.args(["-x", "none"]).arg(library()).args(["-lm", "-ldl"]);
+                command
+                    .args(["-x", "none"])
+                    .arg(library())
+                    .args(["-lm", "-ldl"]);
             }
         }
         let output = command.output().unwrap();
@@ -176,7 +195,11 @@ impl Compiler {
 /// What a program wrote, to either place.
 pub fn text(output: &Output) -> String {
     let (out, err) = (&output.stdout, &output.stderr);
-    format!("{}{}", String::from_utf8_lossy(out), String::from_utf8_lossy(err))
+    format!(
+        "{}{}",
+        String::from_utf8_lossy(out),
+        String::from_utf8_lossy(err)
+    )
 }
 
 /// The static library of this crate, built in the same way as the test. Cargo has built it
@@ -205,6 +228,8 @@ pub fn library() -> &'static Path {
             let name = f.file_name().unwrap_or_default().to_string_lossy();
             name.ends_with(ending) && !name.ends_with(".dll.lib")
         };
-        files.find(is_library).expect("cargo names the static library")
+        files
+            .find(is_library)
+            .expect("cargo names the static library")
     })
 }
