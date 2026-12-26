@@ -1,0 +1,485 @@
+//! Which orders are tried, and in which sequence.
+//!
+//! First the order without interference, then level by level: all orders with one switch or one
+//! moved fence, then with two, and so on. That is *iterative context bounding* (Musuvathi and
+//! Qadeer, "Iterative Context Bounding for Systematic Testing of Multithreaded Programs", 2007):
+//! a switch is counted where a thread could have gone on, and choosing the next thread after one
+//! has ended or waits costs nothing, but all choices are tried.
+//!
+//! What is left of the budget goes to random orders, by *probabilistic concurrency testing*
+//! (Burckhardt, Kothari, Musuvathi and Nagarakatte, "A Randomized Scheduler with Probabilistic
+//! Guarantees of Finding Bugs", 2010): each thread gets a random priority, the one with the
+//! highest goes on, and at a few random places the one that goes on falls to the lowest.
+
+use super::trial::{Orders, Tried, What};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::sync::Arc;
+use ugv_core::explore::{Choice, Chooser, Cost, Pick};
+use ugv_judge::{Status, Verdict};
+
+/// So many orders are given to the processors at once. It is the same on every computer, so
+/// that the first finding is the same, too.
+const BATCH: usize = 64;
+
+/// A level with more orders than this is not begun, however large the budget is. It would need
+/// too much memory.
+const MOST: usize = 4_000_000;
+
+/// How much may be tried.
+pub(crate) struct Budget<'a> {
+    /// So many orders.
+    pub runs: u64,
+    /// Which part of the time is over, from 0 to 1, if the time is limited.
+    pub time: Option<&'a dyn Fn() -> f64>,
+}
+
+/// One order that is still to be tried: like the one before until a place, and there another
+/// option.
+struct Node {
+    before: Arc<[u16]>,
+    until: u32,
+    option: u16,
+}
+
+/// All orders with the same cost.
+pub(crate) struct Level {
+    pub cost: Cost,
+    pub orders: u64,
+    /// All of them were tried.
+    pub complete: bool,
+}
+
+/// Counts of all orders that were tried.
+#[derive(Default)]
+pub(crate) struct Counts {
+    pub orders: u64,
+    /// At least two calls were open at once.
+    pub overlapped: u64,
+    /// How often which kinds of inputs were open at the same time.
+    pub pairs: BTreeMap<(&'static str, &'static str), u64>,
+    /// The checksums of what the code did.
+    pub digests: BTreeSet<u64>,
+    /// See [`Ran::unlocked`](ugv_core::explore::Ran::unlocked).
+    pub unlocked: BTreeMap<&'static str, u64>,
+}
+
+/// What came out.
+pub(crate) struct Searched {
+    pub levels: Vec<Level>,
+    /// Random orders.
+    pub random: u64,
+    pub counts: Counts,
+    /// The frames in which there were decisions, without the random orders. None if it was all.
+    pub windows: Option<Vec<usize>>,
+    /// Which rules were checked in at least one order.
+    pub checked: Verdict,
+    pub found: Option<Tried>,
+}
+
+/// Which orders to try. The default is all, until the first finding.
+#[derive(Default)]
+pub(crate) struct Scope {
+    /// Only orders with less than this many switches and moved fences.
+    pub below: Option<u32>,
+    /// Only this counts as a finding.
+    pub what: Option<What>,
+    /// A thread that could go on is held up only during these inputs.
+    pub at: Option<BTreeSet<(Option<u16>, Option<u64>)>>,
+    /// Go on after a finding.
+    pub all: bool,
+    /// Try random orders with this seed when no further level fits.
+    pub random: Option<u64>,
+}
+
+/// Follows an order until a place, takes another option there, and does nothing unusual after
+/// that.
+struct Follow {
+    before: Arc<[u16]>,
+    until: usize,
+    option: u16,
+    at: usize,
+}
+
+impl Chooser for Follow {
+    fn choose(&mut self, _: &Choice) -> usize {
+        let at = self.at;
+        self.at += 1;
+        usize::from(match at.cmp(&self.until) {
+            std::cmp::Ordering::Less => self.before[at],
+            std::cmp::Ordering::Equal => self.option,
+            std::cmp::Ordering::Greater => 0,
+        })
+    }
+}
+
+/// A small generator of random numbers, SplitMix64.
+struct Random(u64);
+
+impl Random {
+    fn below(&mut self, n: usize) -> usize {
+        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^= z >> 31;
+        (z % n.max(1) as u64) as usize
+    }
+}
+
+/// Random priorities with a few places where they change.
+struct Priorities {
+    random: Random,
+    /// By thread. The highest one goes on.
+    priority: Vec<usize>,
+    /// At these places the thread that goes on falls below all others.
+    changes: Vec<usize>,
+    /// One of so many questions to the GPU finds more than usual. 0 if none does.
+    fences: usize,
+    at: usize,
+    lowest: usize,
+}
+
+impl Priorities {
+    fn new(seed: u64, threads: usize, places: usize) -> Self {
+        let mut random = Random(seed);
+        let lowest = 3;
+        let mut priority: Vec<usize> = (0..threads).map(|t| lowest + 1 + t).collect();
+        for i in (1..threads).rev() {
+            priority.swap(i, random.below(i + 1));
+        }
+        let changes = 1 + random.below(lowest);
+        let changes = (0..changes).map(|_| random.below(places)).collect();
+        let fences = [0, 4, 16][random.below(3)];
+        Self {
+            random,
+            priority,
+            changes,
+            fences,
+            at: 0,
+            lowest,
+        }
+    }
+}
+
+impl Chooser for Priorities {
+    fn choose(&mut self, choice: &Choice) -> usize {
+        if choice.options.iter().any(|o| matches!(o, Pick::Fences(_))) {
+            if self.fences > 0 && self.random.below(self.fences) == 0 {
+                return self.random.below(choice.options.len());
+            }
+            return 0;
+        }
+        let best = |priority: &[usize]| {
+            let threads = choice.options.iter().enumerate();
+            let threads = threads.filter_map(|(i, o)| match o {
+                Pick::Go(thread) => Some((priority[*thread], i, *thread)),
+                _ => None,
+            });
+            threads.max()
+        };
+        let at = self.at;
+        self.at += 1;
+        if self.changes.contains(&at)
+            && let Some((_, _, thread)) = best(&self.priority)
+            && self.lowest > 0
+        {
+            self.priority[thread] = self.lowest;
+            self.lowest -= 1;
+        }
+        best(&self.priority).map_or(0, |(_, i, _)| i)
+    }
+}
+
+/// The options that were taken.
+fn taken(tried: &Tried) -> Arc<[u16]> {
+    let trail = tried.ran.trail.iter();
+    trail.map(|c| c.taken as u16).collect()
+}
+
+fn sum(cost: Cost) -> u32 {
+    cost.switches + cost.fences
+}
+
+struct Search<'a, 'b> {
+    orders: &'a Orders<'b>,
+    budget: &'a Budget<'a>,
+    scope: &'a Scope,
+    levels: BTreeMap<Cost, VecDeque<Node>>,
+    out: Searched,
+}
+
+impl Search<'_, '_> {
+    fn count(&mut self, tried: &Tried) {
+        let counts = &mut self.out.counts;
+        counts.orders += 1;
+        counts.overlapped += u64::from(!tried.ran.overlaps.is_empty());
+        counts.digests.insert(tried.digest);
+        let checked = &mut self.out.checked;
+        if checked.rules.is_empty() {
+            checked.rules.clone_from(&tried.verdict.rules);
+        }
+        for (all, new) in checked.rules.iter_mut().zip(&tried.verdict.rules) {
+            if let Status::Skipped { .. } = all.1 {
+                all.1 = new.1.clone();
+            }
+        }
+        let tasks = self.orders.runner.plan().tasks();
+        let pairs: BTreeSet<_> = tried.ran.overlaps.iter().collect();
+        for (a, b) in pairs {
+            let (a, b) = (tasks[*a].input.what.name(), tasks[*b].input.what.name());
+            *counts.pairs.entry((a.min(b), a.max(b))).or_default() += 1;
+        }
+        for (what, count) in &tried.ran.unlocked {
+            *counts.unlocked.entry(what).or_default() += count;
+        }
+    }
+
+    /// Notes the orders that differ from this one first at a place after `from`.
+    ///
+    /// Everything unusual in one order belongs to one frame. What it may differ in is
+    /// everything that is decided while a call of that frame is open.
+    fn branch(&mut self, tried: &Tried, from: usize) {
+        let trail = &tried.ran.trail;
+        let before = taken(tried);
+        let window = trail.iter().find(|c| c.taken != 0).map(|c| c.window);
+        let cost = tried.cost();
+        for (i, choice) in trail.iter().enumerate().skip(from) {
+            if window.is_some_and(|w| w != choice.window) {
+                continue;
+            }
+            let windows = self.out.windows.as_ref();
+            if windows.is_some_and(|some| !some.contains(&choice.window)) {
+                continue;
+            }
+            let numbers = self.orders.runner.plan().numbers();
+            let spot = (choice.spot.thread.map(|t| numbers[t]), choice.spot.seq);
+            let here = self.scope.at.as_ref().is_none_or(|at| at.contains(&spot));
+            for option in 1..choice.options.len() {
+                let more = choice.cost(option);
+                if !here && more != Cost::default() {
+                    continue;
+                }
+                let level = cost + more;
+                if self.scope.below.is_some_and(|below| sum(level) >= below) {
+                    continue;
+                }
+                let nodes = self.levels.entry(level).or_default();
+                if nodes.len() <= MOST {
+                    nodes.push_back(Node {
+                        before: before.clone(),
+                        until: i as u32,
+                        option: option as u16,
+                    });
+                }
+            }
+        }
+    }
+
+    /// How many orders still fit into the budget.
+    fn rest(&self) -> u64 {
+        let done = self.out.counts.orders;
+        let runs = self.budget.runs.saturating_sub(done);
+        let Some(time) = self.budget.time else {
+            return runs;
+        };
+        let over = time().max(1e-6);
+        if over >= 1.0 {
+            return 0;
+        }
+        runs.min((done as f64 * (1.0 - over) / over) as u64)
+    }
+
+    /// If the workload is long, not all of its frames can be tried. Then these are.
+    fn choose_windows(&self, first: &Tried) -> Option<Vec<usize>> {
+        let mut orders: BTreeMap<usize, u64> = BTreeMap::new();
+        for choice in &first.ran.trail {
+            *orders.entry(choice.window).or_default() += choice.options.len() as u64 - 1;
+        }
+        // Half of the budget is for the random orders.
+        let most = self.rest() / 2;
+        if orders.len() < 2 || orders.values().sum::<u64>() <= most {
+            return None;
+        }
+        // Spread over the workload.
+        let frames: Vec<(usize, u64)> = orders.into_iter().collect();
+        let mut chosen = Vec::new();
+        for parts in 1..frames.len() {
+            let nth = |i| frames[(2 * i + 1) * frames.len() / (2 * parts)];
+            let some: Vec<_> = (0..parts).map(nth).collect();
+            if parts > 1 && some.iter().map(|(_, n)| n).sum::<u64>() > most {
+                break;
+            }
+            chosen = some.iter().map(|(frame, _)| *frame).collect();
+        }
+        Some(chosen)
+    }
+
+    /// Tries a level. Returns false if the search is over.
+    fn level(&mut self, cost: Cost) -> Result<bool, String> {
+        let mut orders = 0;
+        let mut complete = true;
+        let mut found = false;
+        while let Some(nodes) = self.levels.get_mut(&cost).filter(|nodes| !nodes.is_empty()) {
+            let batch: Vec<Node> = nodes.drain(..nodes.len().min(BATCH)).collect();
+            if self.rest() < batch.len() as u64 {
+                complete = false;
+                break;
+            }
+            let results = crate::run::parallel(batch.len(), |i| {
+                let node = &batch[i];
+                let chooser = Follow {
+                    before: node.before.clone(),
+                    until: node.until as usize,
+                    option: node.option,
+                    at: 0,
+                };
+                self.orders.run(Box::new(chooser), false)
+            });
+            for (node, tried) in batch.iter().zip(results) {
+                let tried = tried?;
+                let until = node.until as usize;
+                let trail = &tried.ran.trail;
+                let same = trail.len() > until
+                    && taken(&tried)[..until] == node.before[..until]
+                    && trail[until].taken == usize::from(node.option)
+                    && tried.cost() == cost;
+                if !same {
+                    return Err(not_repeatable());
+                }
+                orders += 1;
+                self.count(&tried);
+                if found {
+                    continue;
+                }
+                if tried.finding(self.scope.what.as_ref()).is_some() && !self.scope.all {
+                    found = true;
+                    self.out.found = Some(tried);
+                    continue;
+                }
+                self.branch(&tried, until + 1);
+            }
+            if found {
+                complete = false;
+                break;
+            }
+        }
+        self.levels.remove(&cost);
+        // Its orders come from the levels before it.
+        let part = |l: &Level| {
+            !l.complete
+                && l.cost.switches <= cost.switches
+                && l.cost.fences <= cost.fences
+                && l.cost.held <= cost.held
+        };
+        complete &= !self.out.levels.iter().any(part);
+        self.out.levels.push(Level {
+            cost,
+            orders,
+            complete,
+        });
+        Ok(!found)
+    }
+
+    fn random(&mut self, seed: u64, places: usize) -> Result<(), String> {
+        let threads = self.orders.runner.plan().threads().count();
+        loop {
+            let batch = self.rest().min(BATCH as u64);
+            if batch == 0 {
+                return Ok(());
+            }
+            let first = self.out.random;
+            let results = crate::run::parallel(batch as usize, |i| {
+                let nth = first + i as u64;
+                let seed = seed.wrapping_mul(0x1_0000_0001).wrapping_add(nth);
+                let chooser = Priorities::new(seed, threads, places);
+                self.orders.run(Box::new(chooser), false)
+            });
+            for tried in results {
+                let tried = tried?;
+                self.out.random += 1;
+                self.count(&tried);
+                if tried.finding(self.scope.what.as_ref()).is_some() && !self.scope.all {
+                    self.out.found = Some(tried);
+                    return Ok(());
+                }
+            }
+        }
+    }
+}
+
+pub(crate) fn not_repeatable() -> String {
+    "the same decisions did not lead to the same run. The code under test depends on something \
+     that is different each time, for example the order of a hash map, a random number, an \
+     address or the time of day. Without it, orders cannot be repeated"
+        .to_owned()
+}
+
+/// Tries orders until something is found or the budget is used up.
+pub(crate) fn search(
+    orders: &Orders<'_>,
+    budget: &Budget<'_>,
+    scope: &Scope,
+) -> Result<Searched, String> {
+    let mut search = Search {
+        orders,
+        budget,
+        scope,
+        levels: BTreeMap::new(),
+        out: Searched {
+            levels: Vec::new(),
+            random: 0,
+            counts: Counts::default(),
+            windows: None,
+            checked: Verdict::default(),
+            found: None,
+        },
+    };
+    // The order as recorded is the first one with nothing unusual.
+    let first = orders.run(Box::new(|_: &Choice| 0), false)?;
+    let places = first.ran.trail.len();
+    search.count(&first);
+    if first.finding(scope.what.as_ref()).is_some() && !scope.all {
+        search.out.found = Some(first);
+        return Ok(search.out);
+    }
+    search.out.windows = search.choose_windows(&first);
+    search.branch(&first, 0);
+    let nothing = Cost::default();
+    search.levels.entry(nothing).or_default();
+    // Every order comes from one with less cost or the same. So the next level is known as a
+    // whole if all with less are complete.
+    let mut full = false;
+    while !full {
+        let total = search.levels.keys().map(|c| sum(*c)).min();
+        let Some(total) = total else { break };
+        loop {
+            let same = search.levels.iter().filter(|(c, _)| sum(**c) == total);
+            // A call that is held up into the next frame comes from one that is not.
+            let next = same.min_by_key(|(c, nodes)| (c.held, nodes.len()));
+            let Some((&cost, nodes)) = next else { break };
+            if nodes.len() as u64 > search.rest() || nodes.len() > MOST {
+                full = true;
+                search.levels.remove(&cost);
+                search.out.levels.push(Level {
+                    cost,
+                    orders: 0,
+                    complete: false,
+                });
+                continue;
+            }
+            if !search.level(cost)? {
+                return Ok(search.out);
+            }
+            full |= search.out.levels.last().is_some_and(|l| !l.complete);
+        }
+    }
+    // The recorded order belongs to the first level.
+    if let Some(level) = search.out.levels.iter_mut().find(|l| l.cost == nothing) {
+        level.orders += 1;
+    }
+    search.levels.clear();
+    if let Some(seed) = scope.random {
+        search.random(seed, places)?;
+    }
+    Ok(search.out)
+}

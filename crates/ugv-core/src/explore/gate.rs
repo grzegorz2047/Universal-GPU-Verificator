@@ -80,6 +80,8 @@ pub enum Did {
     HeldUp(Place),
     /// Goes on after that.
     GoesOn,
+    /// The GPU has got so many signals further than recorded.
+    Early(QueueId, usize),
     /// The clock shows this now.
     Time(Nanos),
 }
@@ -876,6 +878,7 @@ impl Gate {
         if let Pick::Fences(count) = pick
             && count > 0
         {
+            self.note(None, None, Did::Early(queue, count));
             self.gpu.pass(queue, count);
         }
     }

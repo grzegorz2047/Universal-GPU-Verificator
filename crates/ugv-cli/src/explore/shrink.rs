@@ -1,0 +1,345 @@
+//! Makes a finding small: the fewest switches first, then as few inputs as possible.
+
+use super::search::{Budget, Scope, search};
+use super::trial::{Code, Decision, Named, Tried, What, decisions};
+use std::collections::{BTreeMap, BTreeSet};
+use ugv_core::explore::Cost;
+use ugv_trace::{Input, InputTrace, ListId, QueueId, Recorded, ResourceId, UseKind};
+
+/// So many orders are tried in the small workload to find one with fewer switches.
+const FEWER: u64 = 20_000;
+
+/// A workload and an order of it in which something is wrong.
+pub(crate) struct Case {
+    pub inputs: InputTrace,
+    pub decisions: Vec<Decision>,
+    pub cost: Cost,
+    /// All orders of this workload with fewer switches and moved fences were tried.
+    pub fewest: bool,
+}
+
+/// Something that can be left out.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+enum Unit {
+    /// With everything that names it.
+    Resource(ResourceId),
+    /// The nth list that is recorded: its uses, and its submissions.
+    List(usize),
+    /// One input.
+    One(usize),
+}
+
+/// Gives each input the units it belongs to. It stays only if all of them do.
+struct Parts {
+    of: Vec<Vec<Unit>>,
+    all: Vec<Unit>,
+}
+
+impl Parts {
+    fn new(records: &[Recorded<Input>]) -> Self {
+        let mut open: BTreeMap<(QueueId, Option<ListId>), (usize, bool)> = BTreeMap::new();
+        let mut lists = 0;
+        let mut pins: BTreeMap<ResourceId, Vec<usize>> = BTreeMap::new();
+        let mut of = Vec::new();
+        for (i, r) in records.iter().enumerate() {
+            let mut list = |queue, list, ends: bool| {
+                let entry = open.entry((queue, list)).or_insert((usize::MAX, true));
+                // A list that was submitted can be submitted again, or is recorded anew.
+                if entry.0 == usize::MAX || (entry.1 && !ends) {
+                    entry.0 = lists;
+                    lists += 1;
+                }
+                entry.1 = ends;
+                Unit::List(entry.0)
+            };
+            of.push(match r.what {
+                Input::ResourceCreated { id, .. } | Input::RangeAssigned { id, .. } => {
+                    vec![Unit::Resource(id)]
+                }
+                Input::Covered { id, by } | Input::Uncovered { id, by } => {
+                    vec![Unit::Resource(id), Unit::Resource(by)]
+                }
+                Input::Released { id } => vec![Unit::Resource(id), Unit::One(i)],
+                Input::FirstUse {
+                    id, queue, list: l, ..
+                }
+                | Input::WholeUpload { id, queue, list: l } => {
+                    vec![Unit::Resource(id), list(queue, l, false), Unit::One(i)]
+                }
+                Input::Submitted { queue, list: l, .. } | Input::Discarded { queue, list: l } => {
+                    vec![list(queue, l, true)]
+                }
+                Input::Pinned { id } => {
+                    pins.entry(id).or_default().push(i);
+                    vec![Unit::Resource(id), Unit::One(i)]
+                }
+                Input::Unpinned { id } => {
+                    // Together with its pin.
+                    let pin = pins.entry(id).or_default().pop().unwrap_or(i);
+                    vec![Unit::Resource(id), Unit::One(pin)]
+                }
+                Input::OutOfMemory { .. } | Input::Maintenance => vec![Unit::One(i)],
+                // Goes with the last submission that it is for.
+                _ => Vec::new(),
+            });
+        }
+        let all: BTreeSet<Unit> = of.iter().flatten().copied().collect();
+        Self {
+            of,
+            all: all.into_iter().collect(),
+        }
+    }
+}
+
+/// What remains without these units. None if an application could not have done it.
+fn without(inputs: &InputTrace, parts: &Parts, out: &BTreeSet<Unit>) -> Option<InputTrace> {
+    let records = inputs.records();
+    let stays: Vec<bool> = (parts.of.iter())
+        .map(|units| units.iter().all(|unit| !out.contains(unit)))
+        .collect();
+    let submitted = |r: &Recorded<Input>| match r.what {
+        Input::Submitted {
+            queue, submission, ..
+        } => Some((queue, submission)),
+        _ => None,
+    };
+    let kept = records.iter().zip(&stays).filter(|(_, stays)| **stays);
+    let submissions: BTreeSet<_> = kept.filter_map(|(r, _)| submitted(r)).collect();
+    let stays: Vec<bool> = (records.iter().zip(stays))
+        .map(|(r, stays)| match r.what {
+            Input::FenceCompleted {
+                queue, submission, ..
+            } => submissions.contains(&(queue, submission)),
+            _ => stays,
+        })
+        .collect();
+    if !sensible(records, &stays) {
+        return None;
+    }
+    let kept = records.iter().zip(stays).filter(|(_, stays)| *stays);
+    let kept: Vec<_> = kept.map(|(r, _)| *r).collect();
+    let trace = InputTrace::new(inputs.settings().clone(), kept, inputs.dropped());
+    Some(trace.with_threads(inputs.threads().clone()))
+}
+
+/// What is known about a resource while going through a workload.
+#[derive(Clone, Copy, Default)]
+struct Life {
+    /// Written since it exists or came back.
+    written: bool,
+    range: Option<(u64, u64)>,
+}
+
+/// An application could have done what remains: nothing reads what was not written before, if
+/// it was written in the whole workload, no two resources have the same range, unless they had
+/// it there, too, and a step remains after everything else that is due at that time.
+fn sensible(records: &[Recorded<Input>], stays: &[bool]) -> bool {
+    let mut whole: BTreeMap<ResourceId, Life> = BTreeMap::new();
+    let mut part = whole.clone();
+    let mut busy = false;
+    for (r, stays) in records.iter().zip(stays) {
+        match r.what {
+            Input::Maintenance => {
+                if busy && !stays {
+                    return false;
+                }
+                busy = false;
+            }
+            Input::FenceCompleted { .. } | Input::OutOfMemory { .. } => {}
+            _ => busy |= stays,
+        }
+        if let (
+            true,
+            Input::FirstUse {
+                id,
+                kind: UseKind::View | UseKind::Copy,
+                ..
+            },
+        ) = (stays, r.what)
+        {
+            let written = |all: &BTreeMap<_, Life>| all.get(&id).is_some_and(|l| l.written);
+            if written(&whole) && !written(&part) {
+                return false;
+            }
+        }
+        let new = match r.what {
+            Input::RangeAssigned { id, start, bytes } => {
+                Some((id, (start.bytes(), start.bytes().saturating_add(bytes))))
+            }
+            _ => None,
+        };
+        let shared = |all: &BTreeMap<ResourceId, Life>| {
+            let Some((new, (start, end))) = new else {
+                return 0;
+            };
+            let others = all.iter().filter(|(id, _)| **id != new);
+            let ranges = others.filter_map(|(_, life)| life.range);
+            ranges.filter(|(s, e)| *s < end && start < *e).count()
+        };
+        if *stays && shared(&part) > shared(&whole) {
+            return false;
+        }
+        let lives = std::iter::once(&mut whole).chain(stays.then_some(&mut part));
+        for lives in lives {
+            match r.what {
+                Input::RangeAssigned { id, .. } => {
+                    lives.entry(id).or_default().range = new.map(|(_, range)| range);
+                }
+                Input::Covered { id, .. } | Input::Released { id } => {
+                    lives.insert(id, Life::default());
+                }
+                Input::FirstUse {
+                    id,
+                    kind: UseKind::Upload,
+                    ..
+                }
+                | Input::WholeUpload { id, .. } => lives.entry(id).or_default().written = true,
+                _ => {}
+            }
+        }
+    }
+    true
+}
+
+/// Leaves out as many `items` as possible. `fails` says whether the rest still shows the
+/// finding. After Zeller and Hildebrandt, "Simplifying and Isolating Failure-Inducing Input",
+/// 2002, without the tests of single parts.
+fn fewest<T: Copy + Ord>(
+    items: &[T],
+    mut fails: impl FnMut(&[T]) -> Result<bool, String>,
+) -> Result<Vec<T>, String> {
+    let mut left = items.to_vec();
+    let mut size = left.len().div_ceil(2);
+    while size > 0 && !left.is_empty() {
+        let mut from = 0;
+        let mut smaller = false;
+        while from < left.len() {
+            let to = (from + size).min(left.len());
+            let mut rest = left.clone();
+            rest.drain(from..to);
+            if fails(&rest)? {
+                left = rest;
+                smaller = true;
+            } else {
+                from = to;
+            }
+        }
+        size = match size {
+            1 if smaller => 1,
+            1 => 0,
+            _ => size.div_ceil(2),
+        };
+    }
+    Ok(left)
+}
+
+/// Runs a workload in one order. None if the finding does not show, or if it does not depend
+/// on the order.
+fn shows(
+    code: &Code<'_>,
+    inputs: &InputTrace,
+    decided: &[Decision],
+    what: &What,
+) -> Result<Option<(Tried, Vec<Decision>)>, String> {
+    let orders = code.orders(inputs)?;
+    let plan = orders.runner.plan();
+    let (named, _) = Named::new(plan, decided);
+    let tried = orders.run(Box::new(named), false)?;
+    if tried.finding(Some(what)).is_none() || code.replay(inputs)?.1.is_some() {
+        return Ok(None);
+    }
+    let decided = decisions(&tried.ran.trail, plan);
+    Ok(Some((tried, decided)))
+}
+
+fn sum(cost: Cost) -> u32 {
+    cost.switches + cost.fences
+}
+
+/// Makes a finding small. `inputs` name their threads.
+pub(crate) fn shrink(
+    code: &Code<'_>,
+    inputs: &InputTrace,
+    decided: Vec<Decision>,
+    what: &What,
+) -> Result<Case, String> {
+    let mut case = Case {
+        inputs: inputs.clone(),
+        decisions: decided,
+        cost: Cost::default(),
+        fewest: false,
+    };
+    fewer_decisions(code, &mut case, what)?;
+    loop {
+        fewer_inputs(code, &mut case, what)?;
+        fewer_decisions(code, &mut case, what)?;
+        // In a small workload, all orders with fewer switches can be tried.
+        let orders = code.orders(&case.inputs)?;
+        let budget = Budget {
+            runs: FEWER,
+            time: None,
+        };
+        let scope = Scope {
+            below: Some(sum(case.cost)),
+            what: Some(what.clone()),
+            ..Scope::default()
+        };
+        let searched = search(&orders, &budget, &scope)?;
+        let Some(better) = searched.found else {
+            case.fewest = searched.levels.iter().all(|l| l.complete);
+            return Ok(case);
+        };
+        case.decisions = decisions(&better.ran.trail, orders.runner.plan());
+        case.cost = better.cost();
+    }
+}
+
+fn fewer_decisions(code: &Code<'_>, case: &mut Case, what: &What) -> Result<(), String> {
+    let all: Vec<usize> = (0..case.decisions.len()).collect();
+    let pick = |some: &[usize]| -> Vec<Decision> {
+        some.iter().map(|i| case.decisions[*i].clone()).collect()
+    };
+    let left = fewest(&all, |some| {
+        Ok(shows(code, &case.inputs, &pick(some), what)?.is_some())
+    })?;
+    // Without some of them, others can be impossible.
+    if let Some((tried, decided)) = shows(code, &case.inputs, &pick(&left), what)? {
+        case.cost = tried.cost();
+        case.decisions = decided;
+    }
+    Ok(())
+}
+
+fn fewer_inputs(code: &Code<'_>, case: &mut Case, what: &What) -> Result<(), String> {
+    loop {
+        let parts = Parts::new(case.inputs.records());
+        let limit = case.cost;
+        let mut best = None;
+        let part = |left: &[Unit]| {
+            let left: BTreeSet<Unit> = left.iter().copied().collect();
+            let out = parts.all.iter().filter(|u| !left.contains(u));
+            without(&case.inputs, &parts, &out.copied().collect())
+        };
+        let left = fewest(&parts.all, |left| {
+            let Some(inputs) = part(left) else {
+                return Ok(false);
+            };
+            let shown = shows(code, &inputs, &case.decisions, what)?;
+            let shown = shown.filter(|(tried, _)| sum(tried.cost()) <= sum(limit));
+            let still = shown.is_some();
+            if let Some((tried, decided)) = shown {
+                best = Some((inputs, decided, tried.cost()));
+            }
+            Ok(still)
+        })?;
+        let smaller = left.len() < parts.all.len();
+        if let Some((inputs, decided, cost)) = best {
+            case.inputs = inputs;
+            case.decisions = decided;
+            case.cost = cost;
+        }
+        if !smaller {
+            return Ok(());
+        }
+    }
+}

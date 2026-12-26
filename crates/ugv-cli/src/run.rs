@@ -22,14 +22,14 @@ pub struct Judged {
 }
 
 /// The judge and the rules of a project, watching the same run.
-struct Watch {
+pub(crate) struct Watch {
     judge: Arc<Judge>,
     custom: Vec<Arc<dyn CustomRule>>,
-    observers: Vec<Arc<dyn Observer>>,
+    pub observers: Vec<Arc<dyn Observer>>,
 }
 
 impl Watch {
-    fn new(target: &dyn Target, rules: &RuleSettings, config: JudgeConfig) -> Self {
+    pub fn new(target: &dyn Target, rules: &RuleSettings, config: JudgeConfig) -> Self {
         let judge = Arc::new(Judge::new(rules.judge(config)));
         let custom = target.rules(rules);
         let mut observers: Vec<Arc<dyn Observer>> = vec![judge.clone()];
@@ -42,7 +42,7 @@ impl Watch {
         }
     }
 
-    fn verdict(&self, rules: &RuleSettings) -> Verdict {
+    pub fn verdict(&self, rules: &RuleSettings) -> Verdict {
         let mut verdict = self.judge.verdict();
         for rule in &self.custom {
             let (status, violations) = if rules.enabled(rule.name()) {

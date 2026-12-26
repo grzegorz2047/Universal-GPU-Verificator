@@ -1,4 +1,4 @@
-use crate::{RuleSettings, Target, calibrate, compare, judge, replay, runs};
+use crate::{RuleSettings, Target, calibrate, compare, explore, judge, replay, runs};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use std::ffi::OsString;
 use std::fs::File;
@@ -69,6 +69,58 @@ enum Command {
         /// Selects when things go wrong.
         #[arg(long, default_value_t = 1)]
         fault_seed: u64,
+        /// Settings file for the rules.
+        #[arg(long)]
+        rules: Option<PathBuf>,
+        /// Write JSON to this file, or to standard output for `-`.
+        #[arg(long)]
+        json: Option<PathBuf>,
+    },
+    /// Try many orders of the threads, and find mistakes that depend on which one comes first.
+    ///
+    /// Several threads call the code, but only one of them goes on at a time, and each order is
+    /// another run. Without --size, a generated workload is a very short one. docs/EXPLORE.md
+    /// says what the code has to announce for it.
+    ///
+    /// Exit status: 0 if no order that was tried broke a rule, 1 if something was found, 2 if the
+    /// command could not run, 3 if a saved order did not show its finding again and no other order
+    /// that was tried showed one. Neither 0 nor 3 says that the code is right.
+    Explore {
+        #[command(flatten)]
+        source: Source,
+        /// The configuration of the code under test [default: its first one].
+        #[arg(long)]
+        config: Option<String>,
+        /// Switch a known mistake on. With --repeat, `none` switches it off.
+        #[arg(long)]
+        bug: Option<String>,
+        /// What goes wrong, in addition to what the recording contains. Forced switches to
+        /// other threads are left out.
+        #[arg(long, value_parser = parse_profile, default_value = "none")]
+        faults: Profile,
+        /// Selects when things go wrong.
+        #[arg(long, default_value_t = 1)]
+        fault_seed: u64,
+        /// Try at most so many orders.
+        #[arg(long)]
+        runs: Option<u64>,
+        /// Try orders for so long [default: 60, if there is no --runs].
+        #[arg(long)]
+        seconds: Option<u64>,
+        /// Selects the random orders.
+        #[arg(long, default_value_t = 1)]
+        order_seed: u64,
+        /// Do not hold a thread up at the named points.
+        #[arg(long)]
+        without_points: bool,
+        /// Write the finding to this file, so that it can be repeated.
+        #[arg(long)]
+        save: Option<PathBuf>,
+        /// Run the order in this file again. If it no longer shows its finding, try others.
+        #[arg(long, value_name = "FILE",
+              conflicts_with_all = ["recording", "seed", "size", "workload", "faults",
+                                    "fault_seed", "order_seed", "without_points"])]
+        repeat: Option<PathBuf>,
         /// Settings file for the rules.
         #[arg(long)]
         rules: Option<PathBuf>,
@@ -241,14 +293,14 @@ struct Workload {
     /// Selects the workload.
     #[arg(long, default_value_t = 1)]
     seed: u64,
-    /// How much of it.
-    #[arg(long, value_enum, default_value_t = Size::Full)]
-    size: Size,
+    /// How much of it [default: full, or short for `explore`].
+    #[arg(long, value_enum)]
+    size: Option<Size>,
 }
 
 impl Workload {
     fn generate(&self) -> Recording {
-        Recording::of_inputs(match self.size {
+        Recording::of_inputs(match self.size.unwrap_or(Size::Full) {
             Size::Short => self.workload.short(self.seed),
             Size::Quick => self.workload.quick(self.seed),
             Size::Full => self.workload.full(self.seed),
@@ -318,8 +370,7 @@ pub fn run_with(target: &dyn Target, args: impl IntoIterator<Item = OsString>) -
         }
     };
     match run(target, cli.command) {
-        Ok(true) => 0,
-        Ok(false) => 1,
+        Ok(status) => status,
         Err(message) => {
             eprintln!("error: {message}");
             2
@@ -327,8 +378,8 @@ pub fn run_with(target: &dyn Target, args: impl IntoIterator<Item = OsString>) -
     }
 }
 
-/// Returns whether everything that was checked is in order.
-fn run(target: &dyn Target, command: Command) -> Result<bool, String> {
+/// Returns the exit status.
+fn run(target: &dyn Target, command: Command) -> Result<u8, String> {
     let config = |given: Option<String>, index: usize| {
         let configs = target.configs();
         let first = configs.first().cloned();
@@ -337,7 +388,8 @@ fn run(target: &dyn Target, command: Command) -> Result<bool, String> {
             .or(first)
             .ok_or_else(|| "the target has no configuration".to_owned())
     };
-    match command {
+    // Whether everything that was checked is in order.
+    let fine = match command {
         Command::Synth { out, synth } => {
             write(&out, &synth.generate())?;
             Ok(true)
@@ -378,6 +430,49 @@ fn run(target: &dyn Target, command: Command) -> Result<bool, String> {
             rules: rules(file)?,
             json,
         }),
+        Command::Explore {
+            mut source,
+            config: given,
+            bug,
+            faults,
+            fault_seed,
+            runs,
+            seconds,
+            order_seed,
+            without_points,
+            save,
+            repeat,
+            rules: file,
+            json,
+        } => {
+            source.synth.size = source.synth.size.or(Some(Size::Short));
+            let what = match repeat {
+                Some(file) => explore::Asked::Repeat {
+                    file,
+                    config: given,
+                    bug,
+                },
+                None => explore::Asked::Search {
+                    recording: Box::new(source.load()?),
+                    config: config(given, 0)?,
+                    bug,
+                    faults,
+                    fault_seed,
+                    order_seed,
+                },
+            };
+            let ended = explore::run(&explore::Request {
+                target,
+                what,
+                points: !without_points,
+                runs,
+                seconds,
+                rules: rules(file)?,
+                save,
+                json,
+            })?;
+            return Ok(ended as u8);
+        }
         Command::Compare {
             source,
             a,
@@ -455,7 +550,8 @@ fn run(target: &dyn Target, command: Command) -> Result<bool, String> {
             rules: rules(file)?,
             json,
         }),
-    }
+    }?;
+    Ok(u8::from(!fine))
 }
 
 #[cfg(test)]

@@ -7,6 +7,7 @@
 mod args;
 mod calibrate;
 mod compare;
+mod explore;
 mod judge;
 mod live;
 mod page;

@@ -5,6 +5,21 @@ use std::fmt;
 use std::sync::Arc;
 use ugv_trace::QueueId;
 
+/// The names of the calls of [`Backend`](crate::Backend) that are places.
+pub const CALLS: [&str; 11] = [
+    "create_heap",
+    "destroy_heap",
+    "place",
+    "unplace",
+    "submit",
+    "signal",
+    "wait",
+    "queue_wait",
+    "completed",
+    "copy_zeros",
+    "free_memory",
+];
+
 /// Where in the code a thread is when somebody has to decide who goes on.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Place {
