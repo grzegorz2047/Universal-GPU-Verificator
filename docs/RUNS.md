@@ -1,0 +1,205 @@
+# Comparing two runs of a real program
+
+```bash
+ugv runs compare before.jsonl after.jsonl
+```
+
+This compares what a program wrote down about itself in two runs, for example before and
+after a change. It runs no code, replays nothing and knows no rules. (`ugv compare` is
+something else: it replays **one** recording against two configurations of an allocator.)
+
+It compares at equal **progress**, for example after the same number of bytes loaded, and
+not at equal time: a slower run has loaded less by then, and lower memory would look like
+a gain.
+
+## The file
+
+One JSON object per line. A complete example:
+
+```json
+{"ugv_run":1,"name":"before","axis":"loaded","settings":{"cache":512,"build":"a1"},"figures":{"free":{"kind":"level","unit":"MiB","better":"more"},"loaded":{"kind":"total","unit":"MiB"},"evicted":{"kind":"amount","unit":"MiB","better":"less"}}}
+{"t":0.5,"values":{"free":3000,"loaded":12,"evicted":0}}
+{"t":1.0,"values":{"free":2950,"loaded":60,"evicted":0}}
+{"t":1.5,"values":{"free":2890,"loaded":118}}
+{"t":1.6,"mark":"loading finished"}
+{"t":2.0,"values":{"free":null,"loaded":118,"evicted":7}}
+{"t":2.5,"values":{"free":2904,"loaded":131,"evicted":2}}
+{"t":2.6,"end":"closed by the user"}
+```
+
+`t` is the time in seconds, from any starting point. Only the first line and the samples
+are needed, and in the first line only `"ugv_run":1`.
+
+| In the first line | Meaning |
+|---|---|
+| `name` | what the report calls the run; otherwise the name of the file |
+| `axis` | the total that measures progress, or `time` |
+| `settings` | names and values of what was set for this run. Write whole numbers with more than 19 digits as text |
+| `known_for` | how many seconds may lie between two values, see [Gaps](#gaps) |
+| `figures` | for each name what it is, see below |
+
+| Other lines | Meaning |
+|---|---|
+| `values` | samples: names and numbers. A line can have one or many. `null` means that the value is not known from here to the next one |
+| `mark` | a named moment |
+| `end` | the end of the run, with the reason in free text. Without it, the report says that the log may be cut off |
+
+A key that is not in these tables is an error, so that a slip does not pass unnoticed.
+
+### What a figure is
+
+You choose the names; only `time` is taken. For each one:
+
+| | |
+|---|---|
+| `kind` | `level`: how much there is now. `total`: a sum that only grows. `amount`: how much was added since the last sample |
+| `unit` | free text |
+| `better` | `more` or `less`. Without it, the report never says better or worse |
+
+A figure without a `kind` is treated as a level, and the report says so. Nothing is guessed
+from the values. The report shows an amount as the **sum since the beginning of the compared
+part**, because a single amount depends on how often the program takes a sample. After a
+`null`, that sum is not known any more.
+
+### What is refused, and what is only counted
+
+* **A total that falls**, a time that goes back by more than 1 s, a second first line, and
+  anything more than 1 s after the `end` mean that the program started again or that two logs
+  were mixed. The file is refused with the number of the line. If the program did start
+  again, add the number of the part to the name: `log.jsonl#1`, `log.jsonl#2`. A part begins
+  exactly at the restart if the program writes a new first line there.
+* Lines that are up to 1 s late are sorted, and counted.
+* A number above 10^100 is refused. Some programs write the largest number for "not set";
+  that is `null`.
+* A broken last line is ignored with a warning. Any other broken line is an error.
+
+## How it compares
+
+**The axis** is a total that both files have. Name it in the files or with `--axis`; one of
+the two files is enough. There is no default, and if the files name different ones, `ugv`
+asks for `--axis`. With `--axis time` the report begins with a warning.
+
+**The marks** are listed with the progress and time at which each run reached them. One that
+only one run has is "not reached" in the other. If a run has the same mark again, that is
+`NAME (2)`, and is compared with the second one of the other run.
+
+**Between two samples** the report reads the straight line between them over the time, for the
+figures and for the axis. Samples with the same time belong together if they are in the same
+line. A value in a line of its own belongs to the last progress with the same time before it in
+the file or, if there is none, to the first one after it.
+
+### Gaps
+
+A value is never carried on. If two values of a figure are more than `known_for` seconds
+apart, there is a gap between them: nothing is compared there, and the curve is
+interrupted. Without `known_for`, it is three times the usual (median) distance between the
+values of this figure. The report says which it was. Write values at regular times, also if
+nothing has changed.
+
+### When the axis stands still
+
+If the program waits, many samples have the same progress. At this point of the axis, the
+**first** one counts: what the program had when it got there, however long it waited after
+that. If it is not known then, the table shows a gap. The lowest and highest value include all
+of them. The report lists the longest pauses of each run, because they are often what matters.
+If a program goes on for long after its progress has ended, for example after loading, the
+report says so: `--axis time` compares that part.
+
+### Where two runs part
+
+The part of the axis that both runs reached is divided into 100 steps, and each figure is
+averaged in every step. Two runs part at the first step from which their difference stays
+larger than the scatter, always on the same side, until the end of that part, for at least
+three steps. A jump is found within about one step, a hundredth of the compared part. If a
+difference grows slowly, the point is where it leaves the scatter, and that is later than
+where it began. If that never happens, the report says "no difference that can be told from
+the scatter", and how large a difference it would have noticed.
+
+A difference can also go away again, for example a peak that is over before the end. The
+report names the longest one for each figure, if it lasts for at least 15 steps.
+
+**With further runs of each side**, the scatter is measured between runs:
+
+```bash
+ugv runs compare a1.jsonl b1.jsonl --same-a a2.jsonl a3.jsonl --same-b b2.jsonl b3.jsonl
+```
+
+The averages of all runs of A are then compared with those of all runs of B; the table and
+the curves still show the two runs themselves. The scatter is the standard deviation between
+runs of the same kind, in each step together with the five steps before and after it. The
+difference has to be larger than this deviation times a factor, which is so large that only
+one of a hundred pairs without a difference exceeds it (Student's t). With few runs it is
+large, because the scatter itself is not well known then:
+
+| Runs of each side, with A and B | 2 | 3 | 4 | 5 |
+|---|---|---|---|---|
+| Factor | 9.9 | 3.8 | 2.6 | 2.1 |
+
+So three runs of each side are a good beginning.
+
+This is measured with generated programs, in `crates/ugv-runs/tests/truth.rs`. The size of a
+difference is given in standard deviations of a single value between runs:
+
+| Runs of each side | False: called different by chance, worst figure | Found: 5 deviations | Found: 15 deviations |
+|---|---|---|---|
+| 2 | 0.99 % | 34 % | 98 % |
+| 3 | 0.57 % | 95 % | 100 % |
+| 5 | 0.73 % | 99 % | 100 % |
+
+(20,000 pairs without a difference; 500 pairs in which one figure jumps at a known point.)
+
+If the settings of the two sides differ, `--same FILE...` is enough for all further runs:
+each belongs to the side with the same `settings`, that is, all names and all values are
+equal. If they fit both sides or none, `ugv` asks for `--same-a` and `--same-b`.
+
+**Without further runs**, the report only knows how much a figure moves from sample to sample
+within one run: the scatter is four times the mean distance of a sample from the straight
+line between its neighbours. Two runs of the same program differ by more than that. So the
+point where they part then only says where to look: one run on each side proves little. In
+the same generated programs, 94 of 100 such reports name a difference where there is none.
+
+**The time** is shown at equal progress, too, but not judged: a few long pauses can make any
+two runs differ, and a few runs cannot tell how often that happens.
+
+**Many figures.** One figure in a hundred looks different by chance alone, so 20 figures give
+a false difference in about one of five comparisons. The report says how many it checked, and
+how many differences chance alone would give.
+
+**Runs that end early or have gaps.** Each step is judged with the runs that are known there,
+as long as there is one of each side and a second one of at least one side: with fewer runs,
+the difference has to be larger. The report says where fewer runs were used, if that is more
+than 5 of the 100 steps. Where fewer than that are known, nothing is judged, and the report
+says which part was judged.
+
+### How each run ended
+
+If one run got further, the rest of it is not compared. The report shows it for each run by
+itself: the last value of each figure, and the lowest and highest value of the whole run, with
+the progress where it was reached.
+
+## Exit status
+
+0 if the comparison could be made, whatever it says, and 2 if not. For use in CI:
+
+```bash
+ugv runs compare a1.jsonl b1.jsonl --same-a a2.jsonl a3.jsonl --same-b b2.jsonl b3.jsonl \
+  --fail-if 'free worse by 5%'
+```
+
+This gives 1 if the two part in the worse direction **and** the second run is worse by more
+than 5 % of the first one, on average from the point where they part. If the figure cannot be
+judged up to the end of the compared part, the exit status is 2: a check that was not made
+does not pass.
+
+## Try it
+
+[`examples/compare-runs`](../examples/compare-runs) has a script that turns lines like
+`[12.5] free=300 loaded=1200` into this format, and a small program that writes such lines.
+
+```bash
+python3 examples/compare-runs/program.py 1 > log.txt
+```
+
+```bash
+python3 examples/compare-runs/to_runs.py log.txt build=old > old.jsonl
+```

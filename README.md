@@ -42,6 +42,10 @@ cargo run --release -p ugv-cli -- replay --bug reuse-without-zeroing
 cargo run --release -p ugv-cli -- compare --html compare.html
 ```
 
+To compare two logs of a real program, before and after a change, use `ugv runs compare`.
+It needs no recording of allocations, only a small text file with your own figures:
+[`docs/RUNS.md`](docs/RUNS.md).
+
 There are two generated workloads: `streaming`, and `shared-queues`, in which two or
 three queues use the same resources while one of them is late, or busy for seconds. In
 both, several command lists are open for a queue at the same time; some are thrown away and
@@ -54,12 +58,14 @@ some are submitted twice. Choose with `--workload`; `calibrate` uses both.
 | `judge FILE` | applies the rules to the decisions in a recording; runs no code |
 | `replay [FILE]` | replays a workload against the code and applies all rules |
 | `compare [FILE]` | replays in two configurations and plots heap and dead memory against streamed data |
+| `runs compare A B` | compares two logs of a real program at equal progress; replays nothing |
 | `calibrate` | checks the harness and the attached code over many seeds |
 | `synth OUT` | writes a generated workload |
 | `convert IN OUT` | turns a recording into text or binary |
 
 The exit status is 0 if nothing was found, 1 if a rule was broken, 2 if the command
-could not run.
+could not run. For `runs compare` it is 1 only if a limit given with `--fail-if` is
+exceeded.
 
 ## Test your own code
 

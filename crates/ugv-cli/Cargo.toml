@@ -16,6 +16,7 @@ ugv-trace.workspace = true
 ugv-core.workspace = true
 ugv-judge.workspace = true
 ugv-reference.workspace = true
+ugv-runs.workspace = true
 clap = { version = "4.5", features = ["derive"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"

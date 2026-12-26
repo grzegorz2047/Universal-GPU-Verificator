@@ -1,0 +1,18 @@
+[package]
+name = "ugv-runs"
+description = "Compares what a program wrote down about itself in two runs, at equal progress"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+
+[dev-dependencies]
+ugv-trace.workspace = true
+
+[lints]
+workspace = true
