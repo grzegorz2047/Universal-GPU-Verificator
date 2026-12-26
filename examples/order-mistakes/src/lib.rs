@@ -2,8 +2,8 @@
 //!
 //! It tests the search for such mistakes. In a plain replay, where no two calls overlap, no rule
 //! is broken by any of them. [`PLANTED`] says for each what it is and in which order it shows,
-//! and that was written before anything was run. What turned out to be different is in
-//! `NOTES.md`.
+//! and that was written before anything was run. [`SECOND`] has four more by another author, who
+//! did not know the search. What turned out to be different is in `NOTES.md`.
 //!
 //! The code is a copy of the reference allocator, `ugv-reference`, that keeps its locks for
 //! shorter times:
@@ -22,7 +22,7 @@ mod planted;
 mod release;
 mod subject;
 
-pub use planted::{Finding, PLANTED, Planted, Variant};
+pub use planted::{Finding, PLANTED, Planted, SECOND, Variant};
 
 use heaps::Strategy;
 use ugv_core::{Factory, Harness, Nanos, Subject};
@@ -41,6 +41,11 @@ enum Place {
     Fresh,
     Room,
     Install,
+    // Those of `SECOND`.
+    Stamp,
+    Enough,
+    Clean,
+    Walk,
 }
 
 /// Which variant of the code runs. None is the correct copy.
@@ -50,6 +55,11 @@ struct Choice(Option<(Place, Variant)>);
 impl Choice {
     fn is(self, place: Place, variant: Variant) -> bool {
         self.0 == Some((place, variant))
+    }
+
+    /// Any of the three.
+    fn at(self, place: Place) -> bool {
+        self.0.is_some_and(|(chosen, _)| chosen == place)
     }
 
     fn mistake(self, place: Place) -> bool {
@@ -107,7 +117,7 @@ fn build(config: Config) -> Box<Factory<'static>> {
     })
 }
 
-/// The code with one of [`PLANTED`], or with one of its two repairs.
+/// The code with one of [`PLANTED`] or [`SECOND`], or with one of its two repairs.
 pub fn factory(
     name: &str,
     variant: Variant,
@@ -116,7 +126,7 @@ pub fn factory(
     let mut config = parse(config)?;
     let place = planted::PLACES.iter().find(|(known, _)| *known == name);
     let Some((_, place)) = place else {
-        let names: Vec<_> = PLANTED.iter().map(|p| p.name).collect();
+        let names: Vec<_> = PLANTED.iter().chain(SECOND).map(|p| p.name).collect();
         let names = names.join(", ");
         return Err(format!("`{name}` is not a mistake; use one of: {names}"));
     };

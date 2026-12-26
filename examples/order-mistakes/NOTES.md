@@ -54,3 +54,29 @@ There are two: `step begun`, after a step has looked whose turn has come, and `m
 before a use is recorded. Neither lies in the gap of `value-chosen-early`,
 `never-below-the-start`, `flag-instead-of-count` and `room-before-unplace`. In
 `values-not-compared-again`, the step can be held at a point, but the submission cannot.
+
+## Second set
+
+`SECOND` in `src/planted.rs` has four more mistakes. Their author did not know how the search works,
+nor how well it finds the first eleven. Their fields were written and committed before any of the
+four was run, and so was this table. It says in how many of the seeds 1 to 50 of its short workload
+the author expects what a mistake needs, by reading the generator and with the table above for
+comparison.
+
+| Mistake | Expected seeds |
+|---|---|
+| `same-sum-nothing-changed` | 35 |
+| `enough-batches-are-over` | 20 |
+| `clean-before-it-is` | 15 |
+| `newcomers-by-position` | 46 |
+
+What else they can show, by reasoning:
+
+* `same-sum-nothing-changed`: if the work that uses the first resource in that place is submitted
+  already, rule 1 is broken as well as rule 4.
+* `enough-batches-are-over`: if A is held before its `submit`, that names a placement that is gone.
+  Then rule 4 is broken as well as rule 1.
+* `clean-before-it-is`: if A is held before `copy_zeros`, the zeros come while B reads. Then rule 1 is
+  broken, with rule 2 or, if nobody has written there before, without it.
+* `newcomers-by-position`: if another resource dies while the step is held, the step takes that one
+  out instead, and does not panic. Then rule 3 is broken, unless it comes back.

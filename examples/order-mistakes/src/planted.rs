@@ -66,6 +66,10 @@ pub(crate) const PLACES: &[(&str, Place)] = &[
     ("newcomers-overwritten", Place::Fresh),
     ("room-before-unplace", Place::Room),
     ("memory-made-twice", Place::Install),
+    ("same-sum-nothing-changed", Place::Stamp),
+    ("enough-batches-are-over", Place::Enough),
+    ("clean-before-it-is", Place::Clean),
+    ("newcomers-by-position", Place::Walk),
 ];
 
 /// All mistakes.
@@ -291,5 +295,101 @@ pub const PLANTED: &[Planted] = &[
                 of the books (switch 1). 2. B, `FirstUse` in the other list, from start to end: \
                 finds none, makes a slot and puts it in. 3. A goes on: makes another one, and \
                 panics when it puts it in.",
+    },
+];
+
+/// Four more, in the same words, by an author who did not know the search. They are for a check
+/// on mistakes that it was not made with.
+pub const SECOND: &[Planted] = &[
+    Planted {
+        name: "same-sum-nothing-changed",
+        workload: Scenario::Streaming,
+        config: "first-fit,grace-ms=0",
+        finding: Finding::Rule(Rule::BooksBalance),
+        switches: 1,
+        moved_fences: 0,
+        threads: 3,
+        needs: "three threads: a value that comes back",
+        what: "Room for a slot is looked for in a copy of the heaps, without the lock. The place \
+               is taken if the heaps have not changed since, and that is told by the bytes that \
+               are free. If somebody takes this place and somebody else gives back as much \
+               somewhere else, the sum is the same. Repair: count the changes. Moved gap: look \
+               whether the place itself is still free, and take it in the next section.",
+        order: "1. A, the first use of N in frame f: copies the heaps, finds place p, and is held \
+                at the next lock of the heaps (switch 1). 2. B, the first use of another resource \
+                without memory in a list of another thread, in frame f or f+1, from start to end: \
+                finds p too, takes it and calls `place`. 3. The step of frame f or f+1, from start \
+                to end: gives back a slot of the size of the one that B took. It can also come \
+                before 2, if that place is behind p. 4. A goes on: the sum is the same, so it \
+                takes p, too, and calls `place` where the resource of B is.",
+    },
+    Planted {
+        name: "enough-batches-are-over",
+        workload: Scenario::Sharing,
+        config: "first-fit,grace-ms=0",
+        finding: Finding::Rule(Rule::ReuseAfterFence),
+        switches: 2,
+        moved_fences: 0,
+        threads: 3,
+        needs: "two in the middle and a third one: batches do not end in the order in which they \
+                begin",
+        what: "Batches that begin after a step has looked cannot use what it found, so the step \
+               does not mind them. It takes a slot once as many batches are over as had begun when \
+               it looked. But a later one that is over counts in place of an earlier one that is \
+               not. Repair: every batch has a number, and none that had begun may be on its way. \
+               Moved gap: that, but how many had begun is noted in a section of its own, before \
+               the step looks.",
+        order: "R is viewed in a list for queue q and then covered or released in frame f, and all \
+                its earlier work is over. 1. A begins `Submitted` of that list: this ends the open \
+                use of R; A is held at the backend call `submit`, or at the lock of the books \
+                after it (switch 1). 2. The step begins: n batches have begun, n-1 are over, and \
+                the turn of R has come; held at the point `step begun` or at the next lock of the \
+                books (switch 2). 3. B, `Submitted` of a list for another queue without anything \
+                in common, in frame f or f+1, from start to end: now n are over. 4. The step goes \
+                on: takes the slot of R and calls `unplace`, before or while the work of A runs. \
+                5. A goes on.",
+    },
+    Planted {
+        name: "clean-before-it-is",
+        workload: Scenario::Sharing,
+        config: "first-fit,grace-ms=0",
+        finding: Finding::Rule(Rule::CleanBeforeRead),
+        switches: 1,
+        moved_fences: 0,
+        threads: 2,
+        needs: "any: a mark that is set before the thing is done; rare in the workloads",
+        what: "Old contents are overwritten with zeros without the lock. So that nobody else does \
+               it too, the slot is marked as clean before that, and what a reader on another queue \
+               has to wait for is noted after it. Repair: keep the lock. Moved gap: the fence \
+               value to wait for is noted together with the mark. If the other queue makes the \
+               first one signal before the copy is there, that value does not cover it.",
+        order: "N has no contents, lies where something else was, and is viewed in lists for two \
+                queues, of frame f or of f and f+1. 1. A begins `Submitted` of the first list: \
+                marks the slot of N as clean, and is held at the backend call `copy_zeros` or at \
+                the lock of the books after it (switch 1). 2. B, `Submitted` of the other list, \
+                from start to end: finds N clean and no write to wait for, and submits the read. \
+                If A is held before `copy_zeros`, the read finds old contents if somebody has \
+                written there; if after it, it does not wait for the zeros. 3. A goes on.",
+    },
+    Planted {
+        name: "newcomers-by-position",
+        workload: Scenario::Streaming,
+        config: "first-fit,grace-ms=1",
+        finding: Finding::Panic,
+        switches: 1,
+        moved_fences: 0,
+        threads: 2,
+        needs: "any: a list that gets shorter while somebody walks through it",
+        what: "A step goes through the newcomers by their position and gives the books back after \
+               each. A resource that comes back is taken out of the newcomers, so then there are \
+               fewer than the step has counted. Repair: the step takes the whole list out at once. \
+               Moved gap: it always looks at the first one until none is left, but gives the lock \
+               back before it removes it.",
+        order: "R is covered in frame f and comes back in frame f+1, or in f+2. 1. The step begins \
+                after `Covered` of R, in frame f or f+1: counts the newcomers, and is held at the \
+                next lock of the books, or at a later one before it takes them out (switch 1). 2. \
+                App, `Uncovered` of R, from start to end: takes R out of the newcomers. 3. The \
+                step goes on: reads a position that is not there any more, or takes out more than \
+                there are, and panics.",
     },
 ];

@@ -4,14 +4,14 @@
 //! around the heaps. Whoever has the books or the heaps waits for no other lock. Whoever has the
 //! lists may wait for one of the other two.
 
-use crate::books::{Batch, Books, Entry, Found, How, Slot, TRIES, Turn, Wanted};
-use crate::heaps::Heaps;
+use crate::books::{Batch, Books, Entry, Found, How, Slot, TRIES, Turn, Wanted, Zeros};
+use crate::heaps::{Heaps, Room};
 use crate::release::{Release, Unused};
 use crate::{Choice, Config, Place};
 use std::sync::{Mutex, MutexGuard, PoisonError, TryLockError};
 use ugv_core::locks::{self, Held};
 use ugv_core::{AccessKind, Harness, MemoryReport, Placement, Subject, Work};
-use ugv_trace::{Input, ListId, Outcome, QueueId, ResourceId, UseKind};
+use ugv_trace::{Input, ListId, Outcome, QueueId, ResourceDesc, ResourceId, UseKind};
 
 /// How often shutdown tries to get everything back.
 const SHUTDOWN_TRIES: u32 = 100;
@@ -91,6 +91,11 @@ impl Allocator {
     /// Sorts in what has just died. If somebody has the lists, that is the maintenance step. The
     /// application does not wait for it, and the next step finds them in the books.
     fn sort_in(&self, ended: Vec<Entry>) {
+        if self.choice.at(Place::Walk) {
+            // It is always the step that does it.
+            self.books().fresh.extend(ended);
+            return;
+        }
         let wait = self.choice.fixed(Place::Order) || self.choice.fixed(Place::Busy);
         let release = if wait {
             Some(self.release())
@@ -120,9 +125,36 @@ impl Allocator {
         }
     }
 
+    /// Finds room for a slot and occupies it.
+    fn reserve(&self, desc: &ResourceDesc) -> Option<(Room, u64)> {
+        if !self.choice.at(Place::Stamp) {
+            return self.heaps().reserve(desc);
+        }
+        // Looking through all heaps takes long, so that is done in a copy.
+        let view = self.heaps().view(desc)?;
+        let Some(room) = view.find() else {
+            return self.heaps().reserve(desc);
+        };
+        if self.choice.moved(Place::Stamp) {
+            let free = self.heaps().is_free(room);
+            let mut heaps = self.heaps();
+            return if free {
+                Some(heaps.occupy(room))
+            } else {
+                heaps.reserve(desc)
+            };
+        }
+        let mut heaps = self.heaps();
+        if heaps.is_unchanged(&view) {
+            Some(heaps.occupy(room))
+        } else {
+            heaps.reserve(desc)
+        }
+    }
+
     /// Makes a slot. The books are free meanwhile.
     fn allocate(&self, wanted: &Wanted) -> Option<Slot> {
-        let (room, old_bytes) = self.heaps().reserve(&wanted.desc)?;
+        let (room, old_bytes) = self.reserve(&wanted.desc)?;
         let placed = self.harness.backend.place(&Placement {
             heap: room.id,
             offset: room.offset,
@@ -179,6 +211,18 @@ impl Allocator {
         let Some(mut batch) = self.books().prepare(queue.0 as usize, list) else {
             return;
         };
+        for zeros in std::mem::take(&mut batch.zeros) {
+            let Zeros {
+                heap,
+                offset,
+                bytes,
+                ..
+            } = zeros;
+            let gpu = &self.harness.backend;
+            let mut tries = 0..TRIES;
+            let done = tries.any(|_| gpu.copy_zeros(queue, heap, offset, bytes).is_ok());
+            self.books().close_zeros(&mut batch, &zeros, done);
+        }
         let sent = self.send(queue, &batch);
         if self.choice.fixed(Place::Value) {
             self.books().check_value(&mut batch);
@@ -231,7 +275,37 @@ impl Allocator {
     /// The first half of a step: finds out whose turn has come.
     fn look(&self, release: &mut Release, books: &mut Books, examined: &mut u64) -> Vec<Entry> {
         books.poll(examined);
+        if !self.choice.moved(Place::Enough) {
+            books.note_begun();
+        }
         books.take_due(release, examined)
+    }
+
+    /// The same, but the books are free after each newcomer, however many there are.
+    fn look_one_by_one(&self, release: &mut Release, examined: &mut u64) -> Vec<Entry> {
+        self.books().poll(examined);
+        let mut due = Vec::new();
+        if self.choice.mistake(Place::Walk) {
+            let count = self.books().fresh.len();
+            for at in 0..count {
+                *examined += 1;
+                due.extend(self.books().route_fresh(at, release));
+            }
+            self.books().fresh.drain(..count);
+        } else {
+            loop {
+                let mut books = self.books();
+                if books.fresh.is_empty() {
+                    break;
+                }
+                *examined += 1;
+                due.extend(books.route_fresh(0, release));
+                drop(books);
+                self.books().fresh.remove(0);
+            }
+        }
+        due.extend(self.books().take_due(release, examined));
+        due
     }
 
     /// The turn of an entry has come. Returns its slot, or puts it on the list for `later`.
@@ -311,8 +385,14 @@ impl Subject for Allocator {
         if again {
             self.books().look_again = false;
         }
+        if self.choice.moved(Place::Enough) {
+            self.books().note_begun();
+        }
         let (mut release, due);
-        if self.choice.moved(Place::Order) {
+        if self.choice.wrong(Place::Walk) {
+            release = self.release();
+            due = self.look_one_by_one(&mut release, &mut examined);
+        } else if self.choice.moved(Place::Order) {
             let mut books = self.books();
             release = self.release();
             due = self.look(&mut release, &mut books, &mut examined);

@@ -192,6 +192,19 @@ pub struct Batch {
     value: Option<u64>,
     /// How many others were on their way before it.
     before: u32,
+    /// The first batch has the number 1, and so on.
+    number: u64,
+    /// What has to be overwritten with zeros before the queue gets it. Empty if that was done.
+    pub zeros: Vec<Zeros>,
+}
+
+/// Old contents in the slot of a resource that a batch uses.
+#[derive(Clone, Copy)]
+pub struct Zeros {
+    name: Name,
+    pub heap: HeapId,
+    pub offset: u64,
+    pub bytes: u64,
 }
 
 /// What became of an entry whose turn has come.
@@ -217,6 +230,13 @@ pub struct Books {
     under_way: u32,
     /// The queue whose batch counts.
     counted: Option<usize>,
+    /// How many batches have begun so far, and how many of them are over.
+    begun: u64,
+    ended: u64,
+    /// The numbers of those that are on their way.
+    on_their_way: BTreeSet<u64>,
+    /// How many had begun when the step looked whose turn has come.
+    begun_before_look: u64,
     /// Dead resources that are in no list yet. The next step sorts them in.
     pub fresh: Vec<Entry>,
     /// There are dead resources that are in no list.
@@ -246,6 +266,10 @@ impl Books {
             next_ticket: 0,
             under_way: 0,
             counted: None,
+            begun: 0,
+            ended: 0,
+            on_their_way: BTreeSet::new(),
+            begun_before_look: 0,
             fresh: Vec::new(),
             look_again: false,
             dead_bytes: 0,
@@ -366,6 +390,10 @@ impl Books {
                 r.candidate = None;
                 r.parked = false;
                 self.dead_bytes -= bytes;
+                if self.choice.at(Place::Walk) {
+                    // The step need not look at it in vain.
+                    self.fresh.retain(|entry| entry.name != name);
+                }
                 self.report(Outcome::ResourceRevived { resource: name.id });
             }
             _ => {}
@@ -555,6 +583,14 @@ impl Books {
         true
     }
 
+    /// Finds out what the newcomer at this position waits for. It stays among the newcomers.
+    /// Returns it if there is nothing.
+    pub fn route_fresh(&mut self, at: usize, release: &mut Release) -> Option<Entry> {
+        let entry = self.fresh[at];
+        let now = self.now();
+        self.route(entry, release, now).then_some(entry)
+    }
+
     /// Sorts in what has just died.
     pub fn sort_in(&mut self, entries: Vec<Entry>, release: &mut Release) {
         let now = self.now();
@@ -608,6 +644,25 @@ impl Books {
         self.resources.get(&entry.name).is_some_and(|r| r.is(entry))
     }
 
+    /// A step looks now, so all batches that begin after this cannot use what it finds: it is
+    /// dead, and no list has it.
+    pub fn note_begun(&mut self) {
+        self.begun_before_look = self.begun;
+    }
+
+    /// Batches are on their way that perhaps use a slot whose turn has come.
+    fn is_busy(&self) -> bool {
+        if !self.choice.at(Place::Enough) {
+            return self.under_way > 0;
+        }
+        if self.choice.mistake(Place::Enough) {
+            // As many as had begun are over.
+            return self.ended < self.begun_before_look;
+        }
+        let oldest = self.on_their_way.first();
+        oldest.is_some_and(|number| *number <= self.begun_before_look)
+    }
+
     /// The turn of an entry has come: the resource gives up its slot, unless something has
     /// happened since [`take_due`](Self::take_due).
     pub fn give_up(&mut self, entry: Entry) -> Turn {
@@ -619,7 +674,7 @@ impl Books {
         let Some(slot) = r.slot.as_ref().filter(|_| any || r.is(entry)) else {
             return Turn::Over;
         };
-        let busy = self.under_way > 0 || r.open > 0;
+        let busy = self.is_busy() || r.open > 0;
         if busy || compare && self.unfinished(slot).is_some() {
             return Turn::Later(entry);
         }
@@ -720,6 +775,8 @@ impl Books {
             return None;
         }
         let recorded = self.take_uses(queue, list);
+        self.begun += 1;
+        self.on_their_way.insert(self.begun);
         let mut batch = Batch {
             queue,
             uses: Vec::new(),
@@ -727,6 +784,8 @@ impl Books {
             at: self.now(),
             value: None,
             before: self.under_way,
+            number: self.begun,
+            zeros: Vec::new(),
         };
         let mut uploaded = BTreeSet::new();
         for used in recorded {
@@ -738,7 +797,14 @@ impl Books {
             if kind == AccessKind::WriteAll {
                 uploaded.insert(name);
             }
-            let zeroed = uploaded.contains(&name) || self.zero(name, queue).is_ok();
+            let zeroed = if uploaded.contains(&name) {
+                true
+            } else if self.choice.wrong(Place::Clean) {
+                self.leave_zeros(name, &mut batch);
+                true
+            } else {
+                self.zero(name, queue).is_ok()
+            };
             if zeroed && self.wait_for_others(name, kind, queue).is_ok() {
                 batch.uses.push(used);
                 batch.accesses.push(Access { placement, kind });
@@ -787,6 +853,71 @@ impl Books {
             bytes,
         });
         Ok(())
+    }
+
+    /// Leaves it to the batch to overwrite old contents, so that the books are free meanwhile.
+    /// The slot counts as clean from now on, so that no other batch does the same.
+    fn leave_zeros(&mut self, name: Name, batch: &mut Batch) {
+        let queue = batch.queue;
+        let Some(slot) = self.resources.get_mut(&name).and_then(|r| r.slot.as_mut()) else {
+            return;
+        };
+        if slot.old_bytes == 0 {
+            return;
+        }
+        batch.zeros.push(Zeros {
+            name,
+            heap: slot.room.id,
+            offset: slot.room.offset,
+            bytes: std::mem::take(&mut slot.old_bytes),
+        });
+        if self.choice.moved(Place::Clean) {
+            self.note_zeros(name, queue);
+        }
+    }
+
+    /// The queue writes zeros into the slot of a resource.
+    fn note_zeros(&mut self, name: Name, queue: usize) {
+        let at = self.now();
+        let q = &mut self.queues[queue];
+        q.owed = true;
+        let value = q.signaled + 1;
+        if let Some(slot) = self.resources.get_mut(&name).and_then(|r| r.slot.as_mut()) {
+            slot.used.raise(Last { queue, value, at });
+            slot.written = Some((queue, value));
+        }
+    }
+
+    /// A batch has overwritten old contents, or it could not. Then it does without the resource,
+    /// and the next one tries again.
+    pub fn close_zeros(&mut self, batch: &mut Batch, zeros: &Zeros, done: bool) {
+        let Zeros {
+            name,
+            heap,
+            offset,
+            bytes,
+        } = *zeros;
+        if !done {
+            if let Some(slot) = self.resources.get_mut(&name).and_then(|r| r.slot.as_mut()) {
+                slot.old_bytes = bytes;
+            }
+            batch.uses.retain(|used| used.name != name);
+            let accesses = batch.uses.iter().map(|used| Access {
+                placement: used.placement,
+                kind: used.kind,
+            });
+            batch.accesses = accesses.collect();
+            return;
+        }
+        if self.choice.mistake(Place::Clean) {
+            self.note_zeros(name, batch.queue);
+        }
+        self.report(Outcome::ZeroingIssued {
+            queue: QueueId(batch.queue as u32),
+            heap,
+            offset,
+            bytes,
+        });
     }
 
     /// Reads wait for the last write, writes for every use.
@@ -845,6 +976,8 @@ impl Books {
                 }
             }
         }
+        self.ended += 1;
+        self.on_their_way.remove(&batch.number);
         if self.choice.mistake(Place::Count) {
             self.under_way = 0;
         } else if self.choice.moved(Place::Count) {

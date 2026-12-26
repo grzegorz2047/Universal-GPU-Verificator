@@ -1,6 +1,6 @@
 //! Packs slots into heaps. Everything here is behind the lock of the heaps.
 
-use crate::Config;
+use crate::{Choice, Config, Place};
 use std::collections::BTreeMap;
 use ugv_core::{BackendError, Harness};
 use ugv_trace::{HeapId, Memory, Outcome, PoolId, ResourceDesc, ResourceId};
@@ -45,6 +45,7 @@ pub struct Room {
     pub bytes: u64,
 }
 
+#[derive(Clone)]
 struct Heap {
     id: HeapId,
     bytes: u64,
@@ -83,7 +84,7 @@ impl Heap {
 }
 
 /// The heaps of one memory pool.
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Pool {
     heaps: BTreeMap<u64, Heap>,
     next: u64,
@@ -167,8 +168,47 @@ impl Pool {
     }
 }
 
+/// What a slot for a resource needs.
+#[derive(Clone, Copy)]
+struct Size {
+    bytes: u64,
+    alignment: u64,
+    /// It goes to a heap with others.
+    shared: bool,
+}
+
+/// A copy of the heaps of one pool, to look for room for one resource without the lock.
+pub struct View {
+    pool: Pool,
+    id: PoolId,
+    strategy: Strategy,
+    size: Size,
+    /// What all heaps had free, and how often they had changed, when it was made.
+    free_bytes: u64,
+    changes: u64,
+}
+
+impl View {
+    /// Room for the resource, if a heap has some.
+    pub fn find(&self) -> Option<Room> {
+        let Size {
+            bytes, alignment, ..
+        } = self.size;
+        let found = self.pool.find(self.strategy, bytes, alignment);
+        let (heap, id, offset) = found.filter(|_| self.size.shared)?;
+        Some(Room {
+            pool: self.id,
+            heap,
+            id,
+            offset,
+            bytes,
+        })
+    }
+}
+
 /// All heaps.
 pub struct Heaps {
+    choice: Choice,
     harness: Harness,
     strategy: Strategy,
     /// The size of a shared heap.
@@ -182,6 +222,8 @@ pub struct Heaps {
     pub heap_bytes: u64,
     /// Bytes in them that belong to no slot.
     pub free_bytes: u64,
+    /// How often anything in them was taken, given back, made or destroyed.
+    changes: u64,
 }
 
 impl Heaps {
@@ -189,6 +231,7 @@ impl Heaps {
         let settings = &harness.settings;
         let alignment = settings.alignment.max(settings.unit_bytes);
         Self {
+            choice: config.choice,
             strategy: config.strategy,
             shared_bytes: settings.heap_bytes.next_multiple_of(alignment),
             alignment,
@@ -196,6 +239,7 @@ impl Heaps {
             unwanted: Vec::new(),
             heap_bytes: 0,
             free_bytes: 0,
+            changes: 0,
             harness,
         }
     }
@@ -204,14 +248,27 @@ impl Heaps {
         &mut self.pools[pool.0 as usize]
     }
 
-    /// Finds room for a resource and occupies it. Returns it and how many bytes at its start
-    /// hold old contents.
-    pub fn reserve(&mut self, desc: &ResourceDesc) -> Option<(Room, u64)> {
+    fn size(&self, desc: &ResourceDesc) -> Option<Size> {
         let alignment = desc.alignment.max(self.alignment);
         let alignment = alignment.checked_next_power_of_two()?;
         let bytes = desc.bytes.max(1).checked_next_multiple_of(alignment)?;
-        let pool = desc.pool;
         let shared = desc.memory == Memory::Placed && bytes <= self.shared_bytes / SHARING;
+        Some(Size {
+            bytes,
+            alignment,
+            shared,
+        })
+    }
+
+    /// Finds room for a resource and occupies it. Returns it and how many bytes at its start
+    /// hold old contents.
+    pub fn reserve(&mut self, desc: &ResourceDesc) -> Option<(Room, u64)> {
+        let Size {
+            bytes,
+            alignment,
+            shared,
+        } = self.size(desc)?;
+        let pool = desc.pool;
         let strategy = self.strategy;
         let found = self.pool(pool).find(strategy, bytes, alignment);
         let (heap, id, offset) = match found.filter(|_| shared) {
@@ -229,8 +286,41 @@ impl Heaps {
             offset,
             bytes,
         };
-        self.free_bytes -= bytes;
-        Some((room, self.pool(pool).take(room)))
+        Some(self.occupy(room))
+    }
+
+    /// Occupies a room that is free.
+    pub fn occupy(&mut self, room: Room) -> (Room, u64) {
+        self.free_bytes -= room.bytes;
+        self.changes += 1;
+        (room, self.pool(room.pool).take(room))
+    }
+
+    /// A copy of the heaps in which a resource can be.
+    pub fn view(&self, desc: &ResourceDesc) -> Option<View> {
+        Some(View {
+            pool: self.pools[desc.pool.0 as usize].clone(),
+            id: desc.pool,
+            strategy: self.strategy,
+            size: self.size(desc)?,
+            free_bytes: self.free_bytes,
+            changes: self.changes,
+        })
+    }
+
+    /// Whether the heaps are as they were when the copy was made.
+    pub fn is_unchanged(&self, view: &View) -> bool {
+        if self.choice.mistake(Place::Stamp) {
+            return self.free_bytes == view.free_bytes;
+        }
+        self.changes == view.changes
+    }
+
+    /// Whether nobody has any part of this room.
+    pub fn is_free(&self, room: Room) -> bool {
+        let heap = self.pools[room.pool.0 as usize].heaps.get(&room.heap);
+        let range = heap.and_then(|h| h.free.range(..=room.offset).next_back());
+        range.is_some_and(|(start, length)| room.offset + room.bytes <= start + length)
     }
 
     /// Creates an empty heap. If memory is short, the spare one goes first.
@@ -251,6 +341,7 @@ impl Heaps {
         };
         self.heap_bytes += bytes;
         self.free_bytes += bytes;
+        self.changes += 1;
         let created = Outcome::HeapCreated {
             heap: id,
             pool,
@@ -285,6 +376,7 @@ impl Heaps {
             });
         }
         self.free_bytes += room.bytes;
+        self.changes += 1;
         if let Some(heap) = self.pool(room.pool).give_back(room, resource.is_some()) {
             self.destroy(heap);
         }
@@ -310,6 +402,7 @@ impl Heaps {
         }
         self.heap_bytes -= bytes;
         self.free_bytes -= bytes;
+        self.changes += 1;
         let destroyed = Outcome::HeapDestroyed { heap, bytes };
         self.harness.outcomes.report(destroyed);
     }
