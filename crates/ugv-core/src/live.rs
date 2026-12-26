@@ -317,7 +317,8 @@ fn split(script: &InputTrace, queues: u32) -> Vec<Vec<Task>> {
 ///
 /// # Panics
 ///
-/// If the code under test panics, with what it said first. The other threads stop soon then.
+/// If the code under test panics, with what it said first. The other threads then stop at
+/// their next input or step.
 pub fn run_and_record<W: Write + Send + 'static>(
     script: &InputTrace,
     config: LiveConfig,
