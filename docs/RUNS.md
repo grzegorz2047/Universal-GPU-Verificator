@@ -248,6 +248,62 @@ reads it in a wrong way, as a key that is not known was always an error. Without
 nothing about a file has changed. From this version on, `ugv runs compare` reads files with
 them, checks them, and does not use them.
 
+## What the report says
+
+1. **Where it went.** Each part with its first, last and highest value, how much was **taken
+   once**, and how much it **grows** with each unit of the axis; largest growth first. What the
+   parts leave over has a row of its own, `without a name`. If it is among the three that grow
+   most, this is the first thing that the report says. A value that is not known is `-`.
+2. **When it is used up,** as an interval and the most likely progress. The time is a side note.
+3. **What a change would bring.** Without an option, 100 units less and 10 % less growth for each
+   of the three parts that grow most. With `--what-if`, which can be given several times:
+
+   ```bash
+   ugv runs forecast now.jsonl --what-if 'textures -200' --what-if 'without a name growth -50%'
+   ```
+
+   A change holds from the beginning of the run: `growth -50%` also takes away half of what the
+   part has grown so far. This is arithmetic. A program that has more may also load more, and
+   then the change brings less.
+4. **What this rests on:** the runs, how far each one goes, and those that were not used.
+
+`--json FILE` writes the same as data, and `--html FILE` a page with curves. The exit status is 0
+if there is a report, also if it says "that cannot be said", and 2 if the files do not fit.
+
+## How it forecasts
+
+The known part of the run is cut into 40 equal steps of the axis. All that follows is about how
+much more is in use after each step.
+
+* **What was taken at once** is no growth: a step that is farther from the median step than eight
+  standard deviations, estimated from the median distance. If more than 15 of 100 steps are like
+  that, this is how the program grows, and none is left out.
+* **The rate** is the average of the other steps. What is taken once is what remains.
+* **Without earlier runs,** the rate goes on as it is, from the last known value.
+* **With earlier runs,** the forecast follows what they did at the same progress, on average. So
+  a large scene is expected where they had it. If this run has grown faster or slower than they
+  did, **half** of that difference goes on: some of it is chance. After the end of the last
+  earlier run, their usual rate and the whole difference go on.
+* **The interval** has two sources: how much the steps scatter, what was taken at once included,
+  and how far off the rate can be because of that. If steps next to each other tend to be off in
+  the same direction, two, four or five together show more scatter, and the largest counts. The
+  interval ends at one and a half standard deviations to both sides. It gets wider with the
+  distance, and faster where no run has been.
+* **If the program saves,** the steps from there on tell nothing about what it would like to have,
+  and are left out. No upper end is named then. It saves if a `saves` in the file says so. Without
+  that, the report says that it *seems* to save if less than a fifth of the budget is left up to
+  the end of the known part, at least four steps there took less than half of the usual, and the
+  parts still change.
+* **It cannot be said** if fewer than 10 steps are known, if nothing grows, or if the end would be
+  more than ten times as far away as what is known.
+
+A run that was closed early is never taken for an end. It shows what comes as far as it goes, and
+that is all. Earlier runs whose `settings` differ are named and not used, unless `--mix-settings`
+is given.
+
+If the limit is on a figure that is not the budget, such as the largest free piece, the same is
+done with that figure. There is no what-if then: how it depends on the parts is not known.
+
 ## Try it
 
 [`examples/compare-runs`](../examples/compare-runs) has a script that turns lines like
@@ -259,4 +315,19 @@ python3 examples/compare-runs/program.py 1 > log.txt
 
 ```bash
 python3 examples/compare-runs/to_runs.py log.txt build=old > old.jsonl
+```
+
+[`examples/forecast-runs`](../examples/forecast-runs) has a program that uses up a budget. This is
+the first half of one run, and an earlier one:
+
+```bash
+python3 examples/forecast-runs/program.py 1 0.5 > now.jsonl
+```
+
+```bash
+python3 examples/forecast-runs/program.py 2 > earlier.jsonl
+```
+
+```bash
+ugv runs forecast now.jsonl earlier.jsonl --html forecast.html
 ```
