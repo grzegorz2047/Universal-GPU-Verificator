@@ -1,4 +1,4 @@
-use crate::record::{Words, encode_input, encode_outcome, encode_raw};
+use crate::record::{Words, encode_input, encode_outcome, encode_raw, set_thread};
 use crate::{Input, Outcome, Settings, TraceWriter};
 use std::fs::File;
 use std::io::{self, BufWriter, Write};
@@ -171,6 +171,15 @@ impl<W: Write + Send + 'static> Recorder<W> {
     pub fn input(&self, at_ns: u64, input: &Input) {
         let seq = self.shared.next_seq.fetch_add(1, Ordering::Relaxed);
         self.push(&encode_input(seq, at_ns, input));
+    }
+
+    /// The same with the thread on which it happened, a number from 1 that you choose. With it,
+    /// `ugv explore` does not have to guess which thread did what.
+    pub fn input_on(&self, thread: u16, at_ns: u64, input: &Input) {
+        let seq = self.shared.next_seq.fetch_add(1, Ordering::Relaxed);
+        let mut words = encode_input(seq, at_ns, input);
+        set_thread(&mut words, thread);
+        self.push(&words);
     }
 
     /// Records what the code under test decided.

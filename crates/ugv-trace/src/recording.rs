@@ -3,6 +3,7 @@ use crate::{
     Content, Contents, Input, OtherRecord, Outcome, QueueId, Recorded, Settings, Snapshot,
     TraceError,
 };
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 /// The inputs of a recording, in sequence order, with its settings. Clones share
@@ -12,6 +13,8 @@ pub struct InputTrace {
     settings: Arc<Settings>,
     records: Arc<[Recorded<Input>]>,
     dropped: u64,
+    /// By sequence number. Only those that the recording names.
+    threads: Arc<BTreeMap<u64, u16>>,
 }
 
 /// The outcomes of a recording, in sequence order.
@@ -33,7 +36,22 @@ impl InputTrace {
             settings: settings.into(),
             records: records.into(),
             dropped,
+            threads: Arc::default(),
         }
+    }
+
+    /// Says on which thread of the program some inputs happened: a number from 1 for each
+    /// sequence number. Only `ugv explore` uses it.
+    #[must_use]
+    pub fn with_threads(mut self, mut threads: BTreeMap<u64, u16>) -> Self {
+        threads.retain(|_, thread| *thread != 0);
+        self.threads = threads.into();
+        self
+    }
+
+    /// The threads by sequence number, as far as the recording names them.
+    pub fn threads(&self) -> &BTreeMap<u64, u16> {
+        &self.threads
     }
 
     /// The settings of the recording.
