@@ -31,7 +31,7 @@ extern "C" {
 
 typedef enum ugv_record_status {
     UGV_RECORD_OK = 0,
-    /* A null pointer, too little memory, or settings that are no JSON object. */
+    /* A null pointer, too little memory, or settings that do not begin with `{`. */
     UGV_RECORD_INVALID = 1,
     /* `write` failed. The recording ends there: all later calls return this, too, later
      * records count as dropped, and what was still in the queue is lost. What was written
@@ -55,7 +55,8 @@ typedef struct ugv_recorder_config {
     void *memory;
     size_t memory_bytes;
     /* The settings of the recording as JSON text, or NULL for the defaults. Read only by
-     * ugv_recorder_open. For example:
+     * ugv_recorder_open, which only copies them: a mistake in them shows when the recording
+     * is read, and then all of it is refused. So try yours once with `ugv judge`. Example:
      * {"ugv":1,"contains":["allocations","submissions","fences"]} */
     const char *settings;
     /* Writes all bytes and returns 0, or anything else if it failed. Called by

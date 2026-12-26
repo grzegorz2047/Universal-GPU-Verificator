@@ -295,7 +295,7 @@ ugv_record_status ugv_recorder_open(ugv_recorder **recorder, const ugv_recorder_
         return UGV_RECORD_INVALID;
     }
     settings = config->settings ? config->settings : "{\"ugv\":1}";
-    if (settings[0] != '{') {
+    if (settings[strspn(settings, " \t\r\n")] != '{') {
         return UGV_RECORD_INVALID;
     }
     length = strlen(settings);
