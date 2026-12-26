@@ -515,7 +515,16 @@ fn one(args: &[String]) -> Result<(), String> {
     let checker = Checker::new(&Planted, planted.config, Some(planted.name), &rules)?;
     let clock = SystemClock::new();
     let (what, runs) = if method == "real-time" {
-        (real_time(&checker, planted.workload, seed, &rules)?, 1)
+        let what = real_time(&checker, planted.workload, seed, &rules)?;
+        // The steps end with the last input, but a queue can be busy for seconds after that. Then
+        // correct code breaks rule 3, too, and nobody would take that for a hint.
+        let right = format!("{}:fixed", planted.name);
+        let right = Checker::new(&Planted, planted.config, Some(&right), &rules)?;
+        let same = match &what {
+            Some(_) => real_time(&right, planted.workload, seed, &rules)?,
+            None => None,
+        };
+        (what.filter(|what| same.as_ref() != Some(what)), 1)
     } else {
         thread_switches(&checker, planted.workload, seed, seconds)
     };

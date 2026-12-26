@@ -3,9 +3,10 @@
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use ugv_cli::Target;
 use ugv_core::{Factory, Harness, MemoryReport, Subject};
-use ugv_trace::{Input, Outcome};
+use ugv_trace::{Input, Outcome, QueueId};
 
 fn file(name: &str) -> PathBuf {
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("explore");
@@ -152,25 +153,23 @@ struct NoLock {
 struct NoLockCode {
     harness: Harness,
     announces: bool,
-    busy: std::sync::atomic::AtomicBool,
+    created: AtomicU64,
 }
 
 impl Subject for NoLockCode {
     fn input(&self, input: &Input) {
-        use std::sync::atomic::Ordering::Relaxed;
         if let Input::ResourceCreated { id: resource, .. } = *input {
-            self.busy.store(true, Relaxed);
-            let _ = self.harness.backend.completed(ugv_trace::QueueId(0));
-            self.harness
-                .outcomes
-                .report(Outcome::ResourceEnded { resource });
-            self.busy.store(false, Relaxed);
+            self.created.fetch_add(1, Relaxed);
+            let outcome = Outcome::ResourceEnded { resource };
+            self.harness.outcomes.report(outcome);
         }
     }
 
     fn maintain(&self) {
-        let busy = self.busy.load(std::sync::atomic::Ordering::Relaxed);
-        assert!(!busy, "somebody is busy");
+        let before = self.created.load(Relaxed);
+        let _ = self.harness.backend.completed(QueueId(0));
+        let after = self.created.load(Relaxed);
+        assert_eq!(before, after, "somebody came in between");
     }
 
     fn announces_all_locks(&self) -> bool {
@@ -199,7 +198,7 @@ impl Target for NoLock {
             Box::new(NoLockCode {
                 harness,
                 announces,
-                busy: false.into(),
+                created: 0.into(),
             })
         }))
     }
@@ -224,9 +223,10 @@ fn a_panic_is_found_and_reports_without_a_lock_are_named() {
     assert_eq!(finding["what"], "panic");
     assert_eq!(finding["switches"], 1);
     let message = finding["message"].as_str().unwrap();
-    assert!(message.contains("somebody is busy"), "{message}");
-    // Two calls overlap in the finding, but nothing is reported while both are open.
-    assert_eq!(finding["steps"].as_array().unwrap().len(), 4, "{finding:#}");
+    assert!(message.contains("somebody came in between"), "{message}");
+    // The report came while the step was open, and no lock kept it in order.
+    let reports = &finding["unordered_reports"];
+    assert_eq!(reports[0], "resource-ended", "{finding:#}");
 }
 
 /// Then a thread is held up only between two calls, and the report says so.
