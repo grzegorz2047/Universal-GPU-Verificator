@@ -1,0 +1,1014 @@
+//! A small renderer for the CPU, only for the tests. It draws balls on a floor in about ten kinds
+//! of passes, and faults can be planted in each of them.
+//!
+//! It uses only `+ - * /` and `sqrt`, so that every platform computes the same bytes.
+#![allow(dead_code, clippy::cast_lossless)]
+
+pub mod pixels;
+pub mod record;
+
+use pixels::{Image, hash, noise, norm, unit};
+use record::{Pass, ReadRecord, Texture, WriteRecord};
+use std::sync::Arc;
+use ugv_frames::{Format, Kind};
+
+/// What goes wrong in a pass.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Fault {
+    /// One pixel is NaN.
+    Nan,
+    /// All 0.
+    Zero,
+    /// Twice as bright.
+    Double,
+    /// Red and blue are exchanged.
+    Swapped,
+    /// Every second pixel is missing.
+    Dots,
+    /// A square still has its old content.
+    OldSquare,
+    /// The rows are in the wrong order.
+    UpsideDown,
+    /// A wrong tile of the atlas, listed as it happened or as intended.
+    WrongTile(Listed),
+    /// A read of another texture.
+    WrongRead(Listed),
+    /// Nothing is written.
+    NoWrite,
+    /// The first texture that it reads was overwritten by one in the same memory.
+    SharedMemory,
+    /// One that a helper made up, who does not know the comparison.
+    Unforeseen(usize),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Listed {
+    AsHappened,
+    AsIntended,
+}
+
+impl Fault {
+    pub const ALL: [Self; 13] = [
+        Self::Nan,
+        Self::Zero,
+        Self::Double,
+        Self::Swapped,
+        Self::Dots,
+        Self::OldSquare,
+        Self::UpsideDown,
+        Self::WrongTile(Listed::AsHappened),
+        Self::WrongTile(Listed::AsIntended),
+        Self::WrongRead(Listed::AsHappened),
+        Self::WrongRead(Listed::AsIntended),
+        Self::NoWrite,
+        Self::SharedMemory,
+    ];
+}
+
+/// How a program is set up for a run.
+#[derive(Clone, Debug)]
+pub struct Setup {
+    /// Selects the balls, the lights and the camera.
+    pub scene: u64,
+    /// Seconds since the program began.
+    pub time: f32,
+    /// Selects the noise.
+    pub noise: u64,
+    /// Moves the camera, in pixels.
+    pub shift: f32,
+    pub size: [usize; 2],
+    /// The format of the lit picture.
+    pub hdr: Format,
+    /// The number of a pass in the frame, from 0, and its fault.
+    pub faults: Vec<(usize, Fault)>,
+    /// Passes for which the content of all reads is recorded.
+    pub saw: Vec<usize>,
+}
+
+impl Setup {
+    /// Whether a fault makes sense in a pass.
+    pub fn allows(&self, pass: usize, fault: Fault, run: &Run) -> bool {
+        let record = run
+            .passes
+            .iter()
+            .find(|p| p.frame == 1 && p.number == pass)
+            .unwrap();
+        let format = run.textures[record.writes[0].texture].image.format;
+        let float = matches!(format, Format::R11g11b10f | Format::Rgba16f | Format::R32f);
+        let reads: Vec<usize> = record.reads.iter().map(|read| read.listed).collect();
+        let writes: Vec<usize> = record.writes.iter().map(|write| write.texture).collect();
+        match fault {
+            Fault::Nan => float,
+            Fault::Swapped => format.channels() > 2,
+            Fault::WrongTile(_) => (1..=TILES).contains(&pass) || pass == 7,
+            Fault::WrongRead(_) => other_texture(&reads, &writes).is_some(),
+            Fault::SharedMemory => sharing(&run.passes, pass).is_some(),
+            _ => true,
+        }
+    }
+
+    pub fn new(scene: u64) -> Self {
+        Self {
+            scene,
+            time: 3.0,
+            noise: 1,
+            shift: 0.0,
+            size: [160, 96],
+            hdr: Format::Rgba16f,
+            faults: Vec::new(),
+            saw: Vec::new(),
+        }
+    }
+}
+
+type Vec3 = [f32; 3];
+
+fn add(a: Vec3, b: Vec3) -> Vec3 {
+    [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
+}
+
+fn scale(a: Vec3, s: f32) -> Vec3 {
+    a.map(|v| v * s)
+}
+
+fn dot(a: Vec3, b: Vec3) -> f32 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+fn cross(a: Vec3, b: Vec3) -> Vec3 {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+struct Ball {
+    at: Vec3,
+    radius: f32,
+    colour: Vec3,
+    speed: Vec3,
+}
+
+struct Light {
+    /// Towards the light.
+    towards: Vec3,
+    right: Vec3,
+    up: Vec3,
+    colour: Vec3,
+}
+
+pub struct Scene {
+    balls: Vec<Ball>,
+    lights: Vec<Light>,
+    eye: Vec3,
+    aim: Vec3,
+}
+
+/// The lights see this far to each side.
+const REACH: f32 = 9.0;
+pub const TILES: usize = 4;
+
+impl Scene {
+    fn new(seed: u64) -> Self {
+        let r = |i: u64| unit(hash(seed, i, 77));
+        let balls = (0..6 + hash(seed, 0, 1) % 5).map(|i| {
+            let r = |j: u64| unit(hash(seed, 100 + i, j));
+            let radius = 0.5 + r(0) * 0.9;
+            Ball {
+                at: [r(1) * 10.0 - 5.0, radius + r(2) * 1.2, r(3) * 8.0 - 2.0],
+                radius,
+                colour: [0.15 + 0.8 * r(4), 0.15 + 0.8 * r(5), 0.15 + 0.8 * r(6)],
+                speed: [r(7) * 0.8 - 0.4, 0.0, r(8) * 0.8 - 0.4],
+            }
+        });
+        let lights = (0..TILES as u64).map(|i| {
+            let r = |j: u64| unit(hash(seed, 200 + i, j));
+            let towards = norm([r(0) * 2.0 - 1.0, 0.9 + r(1), r(2) * 2.0 - 1.0]);
+            let right = norm(cross([0.0, 0.0, 1.0], towards));
+            let colour = [0.5 + r(3), 0.5 + r(4), 0.5 + r(5)];
+            Light {
+                towards,
+                right,
+                up: cross(towards, right),
+                colour,
+            }
+        });
+        Self {
+            balls: balls.collect(),
+            lights: lights.collect(),
+            eye: [r(1) * 6.0 - 3.0, 2.2 + r(2) * 1.5, -8.5 - r(3) * 1.5],
+            aim: [r(4) * 2.0 - 1.0, 0.8, 2.0],
+        }
+    }
+
+    /// The nearest ball or the floor: the distance, the normal and the ball.
+    fn hit(&self, time: f32, from: Vec3, ray: Vec3) -> Option<(f32, Vec3, Option<usize>)> {
+        let mut best = None;
+        if ray[1] < -1e-4 {
+            let t = -from[1] / ray[1];
+            let at = add(from, scale(ray, t));
+            if t > 1e-3 && at[0] * at[0] < 144.0 && at[2] * at[2] < 144.0 {
+                best = Some((t, [0.0, 1.0, 0.0], None));
+            }
+        }
+        for (i, ball) in self.balls.iter().enumerate() {
+            let at = add(ball.at, scale(ball.speed, time));
+            let to = add(at, scale(from, -1.0));
+            let along = dot(to, ray);
+            let inside = ball.radius * ball.radius - (dot(to, to) - along * along);
+            if inside <= 0.0 {
+                continue;
+            }
+            let t = along - inside.sqrt();
+            if t > 1e-3 && best.is_none_or(|(other, ..)| t < other) {
+                let normal = norm(add(add(from, scale(ray, t)), scale(at, -1.0)));
+                best = Some((t, normal, Some(i)));
+            }
+        }
+        best
+    }
+}
+
+/// The textures, by number.
+pub const GEOMETRY: usize = 0;
+pub const TILE_COLOURS: usize = 1;
+pub const ATLAS: usize = 2;
+pub const DEPTH: usize = 3;
+pub const NORMAL: usize = 4;
+pub const ALBEDO: usize = 5;
+pub const OCCLUSION: usize = 6;
+pub const HDR: usize = 7;
+pub const BLOOM_A: usize = 8;
+pub const BLOOM_B: usize = 9;
+pub const EXPOSURE: usize = 10;
+pub const HISTORY: usize = 11;
+pub const SMOOTH: usize = 12;
+pub const MAP: usize = 13;
+pub const LDR: usize = 14;
+pub const PICTURE: usize = 15;
+
+const NAMES: [&str; 16] = [
+    "geometry",
+    "floor",
+    "shadow atlas",
+    "depth",
+    "normals",
+    "colours",
+    "occlusion",
+    "light",
+    "bloom a",
+    "bloom b",
+    "exposure",
+    "history",
+    "smooth",
+    "map",
+    "toned",
+    "picture",
+];
+
+/// The names of the passes of a frame, in their order.
+pub const PASSES: [&str; 22] = [
+    "clear shadows",
+    "shadow",
+    "shadow",
+    "shadow",
+    "shadow",
+    "surfaces",
+    "occlusion",
+    "light",
+    "fog",
+    "bright",
+    "blur",
+    "blur",
+    "blur",
+    "blur",
+    "blur",
+    "blur",
+    "exposure",
+    "smooth",
+    "keep",
+    "map",
+    "tone",
+    "final",
+];
+
+/// Everything that a run left: the textures and the passes, in the order of their submission.
+pub struct Run {
+    pub textures: Vec<Texture>,
+    pub passes: Vec<Pass>,
+}
+
+struct Renderer<'a> {
+    setup: &'a Setup,
+    /// A run without faults. What does not depend on a fault is taken from it, to save time.
+    like: Option<&'a Run>,
+    /// Which textures have the same content as at this point of the other run.
+    same: Vec<bool>,
+    scene: Scene,
+    textures: Vec<Texture>,
+    passes: Vec<Pass>,
+    frame: u64,
+    number: usize,
+}
+
+/// What a pass gets: images in the order of its reads.
+type In<'a> = &'a [Arc<Image>];
+
+struct Spec<'a> {
+    kind: Kind,
+    reads: &'a [usize],
+    /// These reads get what the last frame left.
+    last_frame: &'a [usize],
+    writes: &'a [usize],
+    /// The tile of the atlas that it writes.
+    tile: Option<usize>,
+    replaces: bool,
+    blends: bool,
+    constants: Vec<(&'static str, serde_json::Value)>,
+}
+
+impl Default for Spec<'_> {
+    fn default() -> Self {
+        Self {
+            kind: Kind::Draw,
+            reads: &[],
+            last_frame: &[],
+            writes: &[],
+            tile: None,
+            replaces: true,
+            blends: false,
+            constants: Vec::new(),
+        }
+    }
+}
+
+/// Runs the program for three frames. The first one shows something else and is not recorded.
+pub fn render(setup: &Setup) -> Run {
+    draw(setup, None)
+}
+
+/// The same as [`render`], if `like` is the same run without the faults.
+pub fn render_like(setup: &Setup, like: &Run) -> Run {
+    draw(setup, Some(like))
+}
+
+fn draw(setup: &Setup, like: Option<&Run>) -> Run {
+    let [w, h] = setup.size;
+    let half = [w / 2, h / 2];
+    // The atlas has the size of the picture on both sides, so it is smaller in a smaller run.
+    let atlas = [w - w % 2, w - w % 2];
+    let formats = [
+        (Format::Rgba16f, [8, 8]),
+        (Format::Rgba8, [64, 64]),
+        (Format::R32f, atlas),
+        (Format::R32f, [w, h]),
+        (Format::Rgba8, [w, h]),
+        (Format::Rgba8, [w, h]),
+        (Format::R8, [w, h]),
+        (setup.hdr, [w, h]),
+        (Format::R11g11b10f, half),
+        (Format::R11g11b10f, half),
+        (Format::R32f, [1, 1]),
+        (Format::Rgba16f, [w, h]),
+        (Format::Rgba16f, [w, h]),
+        (Format::Rgba8, [48, 48]),
+        (Format::Rgba8, [w, h]),
+        (Format::Rgba8, [w, h]),
+    ];
+    let mut offset = 0;
+    let textures = NAMES.iter().zip(formats).map(|(name, (format, [w, h]))| {
+        let bytes = (w * h * format.bytes()) as u64;
+        offset += bytes;
+        Texture {
+            name,
+            image: Arc::new(Image::new(format, w, h)),
+            offset: offset - bytes,
+            bytes,
+        }
+    });
+    let mut renderer = Renderer {
+        setup,
+        like,
+        same: vec![like.is_some(); NAMES.len()],
+        scene: Scene::new(setup.scene ^ 0x5555),
+        textures: textures.collect(),
+        passes: Vec::new(),
+        frame: 0,
+        number: 0,
+    };
+    let tiles = Image::draw(Format::Rgba8, 64, 64, |x, y| {
+        let light = if (x / 16 + y / 16) % 2 == 0 {
+            0.75
+        } else {
+            0.35
+        };
+        let grain = 0.1 * unit(hash(9, x as u64, y as u64));
+        [light + grain, light, light - grain, 1.0]
+    });
+    renderer.textures[TILE_COLOURS].image = Arc::new(tiles);
+    renderer.textures[GEOMETRY].image = Image::draw(Format::Rgba16f, 8, 8, |x, y| {
+        [x as f32, y as f32, (x * y) as f32, 1.0]
+    })
+    .into();
+    renderer.textures[EXPOSURE].image = Image::draw(Format::R32f, 1, 1, |_, _| [0.8; 4]).into();
+    for frame in 0..3 {
+        // The first frame is from another place, so that old contents are really old.
+        if frame == 1 {
+            renderer.scene = Scene::new(setup.scene);
+        }
+        (renderer.frame, renderer.number) = (frame, 0);
+        renderer.frame();
+    }
+    let memory = |fault: &&(usize, Fault)| fault.1 == Fault::SharedMemory;
+    for (pass, _) in setup.faults.iter().filter(memory) {
+        if let Some((lost, other)) = sharing(&renderer.passes, *pass) {
+            renderer.textures[lost].offset = renderer.textures[other].offset;
+        }
+    }
+    Run {
+        textures: renderer.textures,
+        passes: renderer.passes,
+    }
+}
+
+impl Renderer<'_> {
+    fn fault(&self, what: impl Fn(Fault) -> bool) -> Option<Fault> {
+        let faults = self.setup.faults.iter();
+        // The frame that is not recorded is a correct one.
+        let mut faults = faults.filter(|(pass, _)| *pass == self.number && self.frame > 0);
+        faults
+            .find(|(_, fault)| what(*fault))
+            .map(|(_, fault)| *fault)
+    }
+
+    fn pass(&mut self, spec: Spec<'_>, shader: impl Fn(In<'_>, usize, usize, usize) -> [f32; 4]) {
+        let used = spec.reads.iter().chain(spec.writes);
+        let saw = self.frame > 0 && self.setup.saw.contains(&self.number);
+        if let Some(like) = self.like
+            && self.fault(|_| true).is_none()
+            && used.clone().all(|texture| self.same[*texture])
+            && !saw
+        {
+            let pass = like.passes[self.passes.len()].clone();
+            for write in &pass.writes {
+                self.textures[write.texture].image = write.image.clone();
+            }
+            self.passes.push(pass);
+            self.number += 1;
+            return;
+        }
+        let listed_wrong = |fault: Fault| match fault {
+            Fault::WrongRead(listed) => Some(listed),
+            _ => None,
+        };
+        let mut reads = spec.reads.to_vec();
+        let mut listed = reads.clone();
+        if let Some(fault) = self.fault(|fault| listed_wrong(fault).is_some())
+            && let Some(other) = other_texture(&reads, spec.writes)
+        {
+            reads[0] = other;
+            if listed_wrong(fault) == Some(Listed::AsHappened) {
+                listed[0] = other;
+            }
+        }
+        let mut images: Vec<Arc<Image>> = reads
+            .iter()
+            .map(|t| self.textures[*t].image.clone())
+            .collect();
+        if self.fault(|fault| fault == Fault::SharedMemory).is_some() {
+            let shared = self.sharing_now(spec.reads);
+            if let Some((at, other)) = shared {
+                images[at] = images[at].filled_from(&self.textures[other].image).into();
+            }
+        }
+        let records = listed
+            .iter()
+            .zip(&images)
+            .enumerate()
+            .map(|(i, (texture, image))| ReadRecord {
+                slot: i,
+                listed: *texture,
+                last_frame: spec.last_frame.contains(&spec.reads[i]),
+                content: saw.then(|| image.measure(image.all())),
+            });
+        let reads: Vec<ReadRecord> = records.collect();
+        // Other faults come from a list that is made elsewhere.
+        let unforeseen = self.fault(|fault| matches!(fault, Fault::Unforeseen(_)));
+        let mut writes = Vec::new();
+        for (output, texture) in spec.writes.iter().enumerate() {
+            let old = &*self.textures[*texture].image;
+            let mut tile = spec.tile;
+            let area = |tile: Option<usize>| tile.map_or(old.all(), |tile| old.tile(tile));
+            let mut intended = area(tile);
+            if let (Some(t), Some(Fault::WrongTile(listed))) = (
+                tile,
+                self.fault(|fault| matches!(fault, Fault::WrongTile(_))),
+            ) {
+                tile = Some((t + 1) % TILES);
+                if listed == Listed::AsHappened {
+                    intended = area(tile);
+                }
+            }
+            let [left, top, w, h] = area(tile);
+            let mut new = Image::clone(old);
+            let part = Image::draw(old.format, w, h, |x, y| shader(&images, output, x, y));
+            for y in 0..h {
+                for x in 0..w {
+                    new.put(left + x, top + y, part.at(x, y));
+                }
+            }
+            if output == 0 && self.fault(|_| true).is_some() {
+                self.damage(&mut new, [left, top, w, h], old);
+            }
+            if let Some(Fault::Unforeseen(number)) = unforeseen
+                && output == 0
+            {
+                pixels::unforeseen(number, &mut new, [left, top, w, h], old);
+            }
+            let new = Arc::new(new);
+            writes.push(WriteRecord {
+                texture: *texture,
+                part: spec.tile.map(|_| intended),
+                replaces: spec.replaces,
+                blends: spec.blends,
+                content: (self.frame > 0).then(|| new.measure(intended)),
+                bytes: new.hash(),
+                image: new.clone(),
+            });
+            self.textures[*texture].image = new;
+        }
+        for (i, write) in writes.iter().enumerate() {
+            let like = self
+                .like
+                .map(|like| like.passes[self.passes.len()].writes[i].bytes);
+            self.same[write.texture] = like == Some(write.bytes);
+        }
+        let (kind, name) = (spec.kind, PASSES[self.number]);
+        self.passes.push(Pass {
+            frame: self.frame,
+            number: self.number,
+            kind,
+            name,
+            constants: spec.constants,
+            reads,
+            writes,
+        });
+        self.number += 1;
+    }
+
+    /// Like `sharing`, but while the frame is drawn: the read, and the texture that is in its
+    /// place.
+    fn sharing_now(&self, reads: &[usize]) -> Option<(usize, usize)> {
+        let start = self.passes.len() - self.number;
+        let passes = &self.passes[start..];
+        for (i, lost) in reads.iter().enumerate() {
+            let writes = |pass: &Pass| pass.writes.iter().any(|write| write.texture == *lost);
+            let Some(writer) = passes.iter().rposition(writes) else {
+                continue;
+            };
+            let others = passes[writer + 1..].iter().rev();
+            let mut others = others.flat_map(|pass| pass.writes.iter().map(|w| w.texture));
+            if let Some(other) = others.find(|other| other != lost && !reads.contains(other)) {
+                return Some((i, other));
+            }
+        }
+        None
+    }
+
+    /// Changes what a pass has drawn.
+    fn damage(&self, new: &mut Image, [left, top, w, h]: [usize; 4], old: &Image) {
+        let right = new.clone();
+        for y in 0..h {
+            for x in 0..w {
+                let (u, v) = (left + x, top + y);
+                let mut pixel = right.at(u, v);
+                let square = (w / 4).max(1);
+                let inside = |at: usize, size: usize| at >= size / 3 && at < size / 3 + square;
+                match self.fault(|_| true) {
+                    Some(Fault::Nan) if (x, y) == (w / 2, h / 2) => pixel[0] = f32::NAN,
+                    Some(Fault::Zero) => pixel = [0.0; 4],
+                    Some(Fault::Double) => pixel = pixel.map(|v| v * 2.0),
+                    Some(Fault::Swapped) if new.format.channels() > 2 => pixel.swap(0, 2),
+                    Some(Fault::Dots) if (x + y) % 2 == 1 => pixel = [0.0; 4],
+                    Some(Fault::OldSquare) if inside(x, w) && inside(y, h) => pixel = old.at(u, v),
+                    Some(Fault::UpsideDown) => pixel = right.at(u, top + h - 1 - y),
+                    Some(Fault::NoWrite) => pixel = old.at(u, v),
+                    _ => {}
+                }
+                new.put(u, v, pixel);
+            }
+        }
+    }
+
+    fn frame(&mut self) {
+        let setup = self.setup.clone();
+        let time = setup.time + self.frame as f32 / 30.0;
+        let [w, h] = setup.size;
+        let scene = std::mem::replace(
+            &mut self.scene,
+            Scene {
+                balls: Vec::new(),
+                lights: Vec::new(),
+                eye: [0.0; 3],
+                aim: [0.0; 3],
+            },
+        );
+        // The ray through a pixel.
+        let front = norm(add(scene.aim, scale(scene.eye, -1.0)));
+        let right = norm(cross([0.0, 1.0, 0.0], front));
+        let up = cross(front, right);
+        let (width, height) = (w as f32, h as f32);
+        let ray = |x: usize, y: usize| {
+            let u = (x as f32 + 0.5 + setup.shift) / width * 2.0 - 1.0;
+            let v = 1.0 - (y as f32 + 0.5) / height * 2.0;
+            norm(add(front, add(scale(right, u * 0.9), scale(up, v * 0.54))))
+        };
+        let uv = |x: usize, y: usize| ((x as f32 + 0.5) / width, (y as f32 + 0.5) / height);
+        self.pass(
+            Spec {
+                kind: Kind::Clear,
+                writes: &[ATLAS],
+                ..Spec::default()
+            },
+            |_, _, _, _| [1.0; 4],
+        );
+        let tile = self.textures[ATLAS].image.width / 2;
+        for i in 0..TILES {
+            let light = &scene.lights[i];
+            self.pass(
+                Spec {
+                    reads: &[GEOMETRY],
+                    writes: &[ATLAS],
+                    tile: Some(i),
+                    replaces: false,
+                    constants: vec![
+                        ("towards", serde_json::json!(light.towards)),
+                        ("time", time.into()),
+                    ],
+                    ..Spec::default()
+                },
+                |images, _, x, y| {
+                    let u = (x as f32 + 0.5) / tile as f32 * 2.0 - 1.0;
+                    let v = (y as f32 + 0.5) / tile as f32 * 2.0 - 1.0;
+                    let across = add(scale(light.right, u * REACH), scale(light.up, v * REACH));
+                    let from = add(across, scale(light.towards, 20.0));
+                    let hit = scene.hit(time, from, scale(light.towards, -1.0));
+                    // The geometry has nothing but the size of everything.
+                    let size = images[0].sample(0.99, 0.5)[3];
+                    [hit.map_or(1.0, |(t, ..)| (t * size / 40.0).min(1.0)); 4]
+                },
+            );
+        }
+        self.pass(
+            Spec {
+                reads: &[GEOMETRY, TILE_COLOURS],
+                writes: &[DEPTH, NORMAL, ALBEDO],
+                constants: vec![
+                    ("time", time.into()),
+                    ("eye", serde_json::json!(scene.eye)),
+                    ("shift", setup.shift.into()),
+                ],
+                ..Spec::default()
+            },
+            |images, output, x, y| {
+                let ray = ray(x, y);
+                let size = images[0].sample(0.99, 0.5)[3];
+                let Some((t, normal, ball)) = scene.hit(time, scene.eye, ray) else {
+                    return [[1.0; 4], [0.5; 4], [0.35, 0.5, 0.8, 0.0]][output];
+                };
+                match output {
+                    0 => [t * size / (t * size + 6.0); 4],
+                    1 => [
+                        normal[0] * 0.5 + 0.5,
+                        normal[1] * 0.5 + 0.5,
+                        normal[2] * 0.5 + 0.5,
+                        1.0,
+                    ],
+                    _ => match ball {
+                        Some(ball) => {
+                            let [r, g, b] = scene.balls[ball].colour;
+                            [r, g, b, 1.0]
+                        }
+                        None => {
+                            let at = add(scene.eye, scale(ray, t));
+                            let turn = |v: f32| (v + 12.0) / 8.0 - ((v + 12.0) / 8.0).floor();
+                            let [r, g, b, _] = images[1].sample(turn(at[0]), turn(at[2]));
+                            [r, g, b, 1.0]
+                        }
+                    },
+                }
+            },
+        );
+        let seed = setup.noise * 1000 + self.frame;
+        self.pass(
+            Spec {
+                kind: Kind::Dispatch,
+                reads: &[DEPTH, NORMAL],
+                writes: &[OCCLUSION],
+                constants: vec![("seed", seed.into())],
+                ..Spec::default()
+            },
+            |images, _, x, y| {
+                let (u, v) = uv(x, y);
+                let here = images[0].sample(u, v)[0];
+                let up = images[1].sample(u, v)[1];
+                let mut open = 0.0;
+                for i in 0..8 {
+                    let a = noise(seed, x, y, i * 2) - 0.5;
+                    let b = noise(seed, x, y, i * 2 + 1) - 0.5;
+                    let there = images[0].sample(u + a * 0.08, v + b * 0.08)[0];
+                    let nearer = here - there;
+                    open += if nearer > 0.004 && nearer < 0.1 {
+                        0.0
+                    } else {
+                        0.125
+                    };
+                }
+                [open * (0.6 + 0.4 * up); 4]
+            },
+        );
+        let wrong_tile = self.fault(|fault| matches!(fault, Fault::WrongTile(_)));
+        let shift = usize::from(wrong_tile.is_some());
+        let listed = usize::from(wrong_tile == Some(Fault::WrongTile(Listed::AsHappened)));
+        let tiles: Vec<usize> = (0..TILES).map(|i| (i + listed) % TILES).collect();
+        self.pass(
+            Spec {
+                reads: &[DEPTH, NORMAL, ALBEDO, OCCLUSION, ATLAS],
+                writes: &[HDR],
+                constants: vec![
+                    ("tiles", serde_json::json!(tiles)),
+                    ("eye", serde_json::json!(scene.eye)),
+                ],
+                ..Spec::default()
+            },
+            |images, _, x, y| {
+                let (u, v) = uv(x, y);
+                let depth = images[0].sample(u, v)[0];
+                let [r, g, b, _] = images[2].sample(u, v);
+                if depth >= 0.9999 {
+                    return [r, g, b, 1.0];
+                }
+                let at = add(scene.eye, scale(ray(x, y), depth * 6.0 / (1.0 - depth)));
+                let normal = images[1].sample(u, v).map(|n| n * 2.0 - 1.0);
+                let normal = [normal[0], normal[1], normal[2]];
+                let open = images[3].sample(u, v)[0];
+                let mut sum = [0.12 * open; 3];
+                for (i, light) in scene.lights.iter().enumerate() {
+                    let facing = dot(normal, light.towards);
+                    if facing <= 0.0 {
+                        continue;
+                    }
+                    let far = (20.0 - dot(at, light.towards)) / 40.0;
+                    let a = dot(at, light.right) / REACH * 0.5 + 0.5;
+                    let b = dot(at, light.up) / REACH * 0.5 + 0.5;
+                    let tile = (i + shift) % TILES;
+                    let inside = |v: f32| v.clamp(0.002, 0.998) * 0.5;
+                    let a = inside(a) + 0.5 * (tile % 2) as f32;
+                    let b = inside(b) + 0.5 * (tile / 2) as f32;
+                    // A not-a-number is not nearer than anything.
+                    let lit = !(images[4].sample(a, b)[0] < far - 0.008);
+                    let light = if lit { facing * open } else { 0.0 };
+                    sum = add(sum, scale(scene.lights[i].colour, light));
+                }
+                [r * sum[0], g * sum[1], b * sum[2], 1.0]
+            },
+        );
+        self.pass(
+            Spec {
+                reads: &[DEPTH],
+                writes: &[HDR],
+                replaces: false,
+                blends: true,
+                constants: vec![("density", 0.25.into())],
+                ..Spec::default()
+            },
+            {
+                let old = self.old(HDR);
+                move |images, _, x, y| {
+                    let (u, v) = uv(x, y);
+                    let far = images[0].sample(u, v)[0];
+                    let fog = far * far * 0.25;
+                    let [r, g, b, _] = old.at(x, y);
+                    let mix = |c: f32, f: f32| c * (1.0 - fog) + f * fog;
+                    [mix(r, 0.6), mix(g, 0.7), mix(b, 0.9), 1.0]
+                }
+            },
+        );
+        let half = |x: usize, y: usize| {
+            let image = &[w / 2, h / 2];
+            (
+                (x as f32 + 0.5) / image[0] as f32,
+                (y as f32 + 0.5) / image[1] as f32,
+            )
+        };
+        self.pass(
+            Spec {
+                reads: &[HDR],
+                writes: &[BLOOM_A],
+                constants: vec![("from", 0.7.into())],
+                ..Spec::default()
+            },
+            |images, _, x, y| {
+                let (u, v) = half(x, y);
+                images[0]
+                    .smooth(u, v)
+                    .map(|c| if c < 0.7 { 0.0 } else { c - 0.7 })
+            },
+        );
+        for i in 0..6 {
+            let (from, to) = if i % 2 == 0 {
+                (BLOOM_A, BLOOM_B)
+            } else {
+                (BLOOM_B, BLOOM_A)
+            };
+            let step = (1 + i / 2) as f32 / 80.0;
+            let direction = if i % 2 == 0 {
+                [step, 0.0]
+            } else {
+                [0.0, step * 1.6]
+            };
+            self.pass(
+                Spec {
+                    kind: Kind::Dispatch,
+                    reads: &[from],
+                    writes: &[to],
+                    ..Spec::default()
+                },
+                |images, _, x, y| {
+                    let (u, v) = half(x, y);
+                    let mut sum = [0.0; 4];
+                    for (at, weight) in
+                        [(-2.0, 0.1), (-1.0, 0.2), (0.0, 0.4), (1.0, 0.2), (2.0, 0.1)]
+                    {
+                        let c = images[0].smooth(u + direction[0] * at, v + direction[1] * at);
+                        (0..4).for_each(|i| sum[i] += c[i] * weight);
+                    }
+                    sum
+                },
+            );
+        }
+        self.pass(
+            Spec {
+                kind: Kind::Dispatch,
+                reads: &[HDR, EXPOSURE],
+                last_frame: &[EXPOSURE],
+                writes: &[EXPOSURE],
+                ..Spec::default()
+            },
+            |images, _, _, _| {
+                let (mut sum, image) = (0.0, &images[0]);
+                for y in 0..image.height {
+                    for x in 0..image.width {
+                        let [r, g, b, _] = image.at(x, y);
+                        sum += r * 0.3 + g * 0.6 + b * 0.1;
+                    }
+                }
+                let mean = sum / (image.width * image.height) as f32;
+                [images[1].at(0, 0)[0] * 0.6 + 0.4 * 0.5 / (mean + 0.02); 4]
+            },
+        );
+        self.pass(
+            Spec {
+                reads: &[HDR, HISTORY],
+                last_frame: &[HISTORY],
+                writes: &[SMOOTH],
+                ..Spec::default()
+            },
+            |images, _, x, y| {
+                let (u, v) = uv(x, y);
+                let (new, old) = (images[0].sample(u, v), images[1].sample(u, v));
+                [0, 1, 2, 3].map(|i| new[i] * 0.4 + old[i] * 0.6)
+            },
+        );
+        self.pass(
+            Spec {
+                kind: Kind::Copy,
+                reads: &[SMOOTH],
+                writes: &[HISTORY],
+                ..Spec::default()
+            },
+            |images, _, x, y| {
+                let (u, v) = uv(x, y);
+                images[0].sample(u, v)
+            },
+        );
+        self.pass(
+            Spec {
+                reads: &[GEOMETRY],
+                writes: &[MAP],
+                constants: vec![("time", time.into())],
+                ..Spec::default()
+            },
+            |images, _, x, y| {
+                let size = images[0].sample(0.99, 0.5)[3];
+                let at = [
+                    (x as f32 + 0.5) / 4.0 - 6.0,
+                    20.0,
+                    7.0 - (y as f32 + 0.5) / 4.0,
+                ];
+                match scene.hit(time, at, [0.0, -1.0, 0.0]) {
+                    Some((t, _, Some(ball))) => {
+                        let [r, g, b] = scale(scene.balls[ball].colour, (24.0 - t * size) / 8.0);
+                        [r, g, b, 1.0]
+                    }
+                    _ => [0.1, 0.15, 0.1, 1.0],
+                }
+            },
+        );
+        self.pass(
+            Spec {
+                reads: &[SMOOTH, BLOOM_A, EXPOSURE],
+                writes: &[LDR],
+                ..Spec::default()
+            },
+            |images, _, x, y| {
+                let (u, v) = uv(x, y);
+                let (light, glow) = (images[0].sample(u, v), images[1].smooth(u, v));
+                let exposure = images[2].sample(0.5, 0.5)[0];
+                let c = [0, 1, 2].map(|i| (light[i] + glow[i] * 0.6) * exposure);
+                [
+                    c[0] / (1.0 + c[0]),
+                    c[1] / (1.0 + c[1]),
+                    c[2] / (1.0 + c[2]),
+                    1.0,
+                ]
+            },
+        );
+        self.pass(
+            Spec {
+                reads: &[LDR, MAP],
+                writes: &[PICTURE],
+                ..Spec::default()
+            },
+            |images, _, x, y| {
+                let (u, v) = uv(x, y);
+                let (a, b) = ((u - 0.75) * 4.5, (v - 0.05) * 3.0);
+                if (0.0..1.0).contains(&a) && (0.0..1.0).contains(&b) {
+                    images[1].sample(a, b)
+                } else {
+                    images[0].sample(u, v)
+                }
+            },
+        );
+        self.scene = scene;
+    }
+
+    /// The old content of a texture that a pass blends with.
+    fn old(&self, texture: usize) -> Arc<Image> {
+        self.textures[texture].image.clone()
+    }
+}
+
+/// The first texture that a pass reads in this frame, and one that is written in between.
+fn sharing(passes: &[Pass], pass: usize) -> Option<(usize, usize)> {
+    let of_frame = |pass: &&Pass| pass.frame == 1;
+    let passes: Vec<&Pass> = passes.iter().filter(of_frame).collect();
+    let reads = passes.get(pass)?.reads.iter();
+    for lost in reads
+        .filter(|read| !read.last_frame)
+        .map(|read| read.listed)
+    {
+        let writes = |at: &usize, texture: usize| {
+            passes[*at]
+                .writes
+                .iter()
+                .any(|write| write.texture == texture)
+        };
+        let Some(writer) = (0..pass).rev().find(|at| writes(at, lost)) else {
+            continue;
+        };
+        let between = passes[writer + 1..pass].iter().rev();
+        let mut others = between.flat_map(|pass| pass.writes.iter().map(|w| w.texture));
+        let used = |texture: &usize| {
+            passes[pass]
+                .reads
+                .iter()
+                .any(|read| read.listed == *texture)
+        };
+        if let Some(other) = others.find(|other| *other != lost && !used(other)) {
+            return Some((lost, other));
+        }
+    }
+    None
+}
+
+/// Another texture that a pass could read by mistake.
+fn other_texture(reads: &[usize], writes: &[usize]) -> Option<usize> {
+    let other = match reads.first()? {
+        &GEOMETRY => TILE_COLOURS,
+        &DEPTH => OCCLUSION,
+        &HDR => ALBEDO,
+        &BLOOM_A => HDR,
+        &BLOOM_B => BLOOM_A,
+        &SMOOTH => HDR,
+        &LDR => ALBEDO,
+        _ => return None,
+    };
+    let other = if writes.contains(&other) {
+        NORMAL
+    } else {
+        other
+    };
+    Some(other)
+}
