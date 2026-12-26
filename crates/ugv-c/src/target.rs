@@ -1,7 +1,7 @@
 //! Code in C as a [`Target`] and a [`Subject`] of the harness.
 
 use crate::abi::{self, OK, Status};
-use crate::border::{Handle, keep, list, sized, stop, text};
+use crate::border::{Handle, keep, keep_list, list, sized, stop, text};
 use std::ffi::{CString, OsString, c_char, c_int, c_void};
 use std::io::Write as _;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -186,8 +186,7 @@ unsafe fn read_bug(bug: &abi::Bug) -> Result<KnownBug, String> {
         rule: rule.ok_or_else(|| in_bug(format!("there is no rule {}", bug.rule)))?,
         scenario: named(workload, &Scenario::ALL, |s| s.name()).map_err(in_bug)?,
         profile: named(faults, &Profile::ALL, |p| p.name()).map_err(in_bug)?,
-        // As the names, only once for each run of the program.
-        configs: Box::leak(configs.into_boxed_slice()),
+        configs: keep_list(&configs),
         blind: false,
     })
 }

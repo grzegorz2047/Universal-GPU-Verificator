@@ -201,19 +201,35 @@ pub unsafe fn text<'a>(pointer: *const c_char, what: &str) -> Result<&'a str, St
     text.to_str().map_err(|_| format!("`{what}` is not UTF-8"))
 }
 
+/// What stays until the end of the program, each only once.
+type Kept<T> = RwLock<BTreeSet<&'static T>>;
+
 /// Keeps a name until the end of the program, once. There are only a few.
 pub fn keep(name: &str) -> &'static str {
-    static NAMES: RwLock<BTreeSet<&'static str>> = RwLock::new(BTreeSet::new());
-    let known = NAMES.read().unwrap_or_else(PoisonError::into_inner);
-    if let Some(name) = known.get(name) {
-        return name;
+    static NAMES: Kept<str> = RwLock::new(BTreeSet::new());
+    keep_in(&NAMES, name)
+}
+
+/// The same for a list of such names.
+pub fn keep_list(names: &[&'static str]) -> &'static [&'static str] {
+    static LISTS: Kept<[&'static str]> = RwLock::new(BTreeSet::new());
+    keep_in(&LISTS, names)
+}
+
+fn keep_in<T: Ord + ?Sized>(kept: &Kept<T>, value: &T) -> &'static T
+where
+    for<'a> Box<T>: From<&'a T>,
+{
+    let known = kept.read().unwrap_or_else(PoisonError::into_inner);
+    if let Some(known) = known.get(value) {
+        return known;
     }
     drop(known);
-    let mut names = NAMES.write().unwrap_or_else(PoisonError::into_inner);
-    if let Some(name) = names.get(name) {
-        return name;
+    let mut kept = kept.write().unwrap_or_else(PoisonError::into_inner);
+    if let Some(known) = kept.get(value) {
+        return known;
     }
-    let name: &'static str = Box::leak(name.into());
-    names.insert(name);
-    name
+    let value: &'static T = Box::leak(value.into());
+    kept.insert(value);
+    value
 }

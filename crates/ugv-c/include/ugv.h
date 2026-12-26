@@ -8,7 +8,7 @@
  *
  * - Every call returns a status. A call with a null pointer, an unknown number or a structure
  *   of a wrong size returns UGV_INVALID and does nothing else, and the run fails with a
- *   message.
+ *   message. Only if `harness` is null is there no run that could fail.
  * - Your functions can be called from any thread, `input` and `maintain` also at the same time.
  *   They must not throw, and must not leave with longjmp.
  * - Pointers that a function gets are valid until it returns, but `harness` until `destroy`
@@ -52,8 +52,12 @@ typedef struct ugv_harness ugv_harness;
 /* ---- The GPU ----
  *
  * Every queue has one fence, a 64-bit number that starts at 0. You choose the values that you
- * signal; they should increase. Every call can fail, and calls fail on purpose if faults are
- * injected. Queues and pools count from 0. */
+ * signal; they should increase. Queues and pools count from 0. All offsets are multiples of
+ * `unit_bytes` in ugv_setup.
+ *
+ * Injected faults let these fail on purpose: ugv_create_heap, ugv_place, ugv_submit, ugv_signal,
+ * ugv_queue_wait and ugv_copy_zeros. The others only fail if they are called in a wrong way, or
+ * if the run has failed already. */
 
 /* Creates a heap. Its memory starts out as zeros. */
 ugv_status ugv_create_heap(const ugv_harness *harness, uint32_t pool, uint64_t bytes,
@@ -185,7 +189,8 @@ typedef struct ugv_input {
 /* ---- For threads (optional) ---- */
 
 /* A dangerous moment, for example between submitting and signalling: the harness may run
- * another thread before this returns. Hold no lock that `input` or `maintain` needs. */
+ * another thread before this returns. Hold no lock that `input` or `maintain` needs. So a step
+ * that has such a moment in it cannot be under one lock as a whole, as `records_inputs` wants. */
 ugv_status ugv_point(const ugv_harness *harness, const char *name);
 /* Records an input in a live run, see `records_inputs`. Call it with the pointer that `input`
  * got, right after taking your lock. */
@@ -245,7 +250,8 @@ typedef struct ugv_bug {
     /* The number of the rule that has to be named, 1 to 5. */
     uint32_t rule;
     uint32_t reserved;
-    /* The workload in which it matters, "streaming" or "shared-queues". */
+    /* The workload in which it matters, "streaming" or "shared-queues". Rule 5 has one of its
+     * own, so it does not matter there which of them this says. */
     const char *workload;
     /* The faults under which it matters, a name of `replay --faults`, or NULL. */
     const char *faults;

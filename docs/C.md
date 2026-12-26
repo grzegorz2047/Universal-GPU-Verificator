@@ -177,6 +177,7 @@ What to know:
   library never reaches your code as a crash or an exception.
 * **Your functions** may be called from several threads. They must not throw, and must not
   leave with `longjmp`: that cannot be caught.
+* **An `assert` of your code ends the whole program**, not only the run, and there is no report.
 * **What cannot be noticed:** a pointer that is neither null nor valid, a count that is too
   large, and a harness that is used after `destroy`.
 * **If a run fails, `destroy` is not called for it.** What it had is leaked, and
