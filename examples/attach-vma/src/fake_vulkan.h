@@ -27,6 +27,7 @@ class FakeDevice final : public Queues {
 public:
     explicit FakeDevice(const ugv_setup& setup);
 
+    VkInstance instance();
     VkPhysicalDevice physical_device();
     VkDevice device();
     /// What VulkanMemoryAllocator calls instead of a driver.

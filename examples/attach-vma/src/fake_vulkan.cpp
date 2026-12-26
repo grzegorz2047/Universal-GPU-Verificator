@@ -197,17 +197,22 @@ FakeDevice::FakeDevice(const ugv_setup& setup)
     memory.memoryTypeCount = memory.memoryHeapCount;
     for (uint32_t i = 0; i < memory.memoryHeapCount; ++i) {
         const uint32_t access = setup.pools[i].access;
-        const bool on_device = access != UGV_CPU_VISIBLE;
-        memory.memoryHeaps[i].size = setup.pools[i].bytes;
-        memory.memoryHeaps[i].flags = on_device ? VK_MEMORY_HEAP_DEVICE_LOCAL_BIT : 0u;
-        memory.memoryTypes[i].heapIndex = i;
-        VkMemoryPropertyFlags flags = on_device ? VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT : 0u;
+        VkMemoryPropertyFlags flags = 0;
+        if (access != UGV_CPU_VISIBLE) {
+            flags |= VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+            memory.memoryHeaps[i].flags = VK_MEMORY_HEAP_DEVICE_LOCAL_BIT;
+        }
         if (access != UGV_DEVICE_ONLY) {
             flags |= VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
         }
+        memory.memoryHeaps[i].size = setup.pools[i].bytes;
+        memory.memoryTypes[i].heapIndex = i;
         memory.memoryTypes[i].propertyFlags = flags;
     }
 }
+
+/// No function here takes it, but the allocator wants one.
+VkInstance FakeDevice::instance() { return reinterpret_cast<VkInstance>(this); }
 
 VkPhysicalDevice FakeDevice::physical_device() { return reinterpret_cast<VkPhysicalDevice>(this); }
 

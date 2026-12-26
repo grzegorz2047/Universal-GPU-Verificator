@@ -113,6 +113,7 @@ private:
             callbacks.pUserData = &gpu;
             VmaAllocatorCreateInfo info = {};
             info.flags = VMA_ALLOCATOR_CREATE_EXT_MEMORY_BUDGET_BIT;
+            info.instance = gpu.instance();
             info.physicalDevice = gpu.physical_device();
             info.device = gpu.device();
             info.preferredLargeHeapBlockSize = block_bytes;
