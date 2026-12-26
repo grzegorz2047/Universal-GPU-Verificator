@@ -4,10 +4,15 @@
 use order_mistakes::{Finding, PLANTED, Planted};
 use serde_json::Value;
 use std::collections::BTreeSet;
+use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use ugv_trace::{
+    Input, InputTrace, Kind, ListId, Memory, PoolId, QueueId, Recorded, Recording, ResourceDesc,
+    ResourceId, Settings, SubmissionId, UseKind,
+};
 
 /// Enough for each of them, and it takes only a second.
 const RUNS: &str = "1200";
@@ -155,6 +160,86 @@ fn every_planted_mistake_is_found_and_repeats_until_it_is_repaired() {
     let all: Vec<Value> = same.into_iter().map(|(_, all)| all).collect();
     let all = serde_json::to_string_pretty(&all).unwrap();
     std::fs::write(dir("results").join("explore.json"), all).unwrap();
+}
+
+/// Two lists for two queues, and nothing in common. The resource of the first one is not needed any
+/// more when it is submitted, so the next step may take its slot when that list is over.
+fn two_lists() -> InputTrace {
+    let desc = ResourceDesc {
+        bytes: 1 << 16,
+        alignment: 1 << 16,
+        kind: Kind::Texture,
+        memory: Memory::Placed,
+        pool: PoolId(0),
+        width: 128,
+        height: 128,
+        depth: 1,
+        mips: 1,
+        format: 0,
+    };
+    let used = |n: u32| Input::FirstUse {
+        id: ResourceId(n.into()),
+        queue: QueueId(n),
+        kind: UseKind::View,
+        list: ListId::new(n.into()),
+    };
+    let submitted = |n: u32| Input::Submitted {
+        queue: QueueId(n),
+        submission: SubmissionId(1),
+        list: ListId::new(n.into()),
+    };
+    let [first, second] = [1, 2].map(|n| Input::ResourceCreated {
+        id: ResourceId(n),
+        desc,
+    });
+    let id = ResourceId(1);
+    let all = [
+        first,
+        second,
+        used(1),
+        used(2),
+        Input::Released { id },
+        submitted(1),
+        submitted(2),
+        Input::Maintenance,
+    ];
+    let records = (0..).zip(all).map(|(seq, what)| Recorded {
+        seq,
+        at_ns: 1_000_000 * (seq + 1),
+        what,
+    });
+    InputTrace::new(Settings::default(), records.collect(), 0)
+}
+
+/// Each of the moved gaps that are missed above is there, only not in that workload.
+#[test]
+fn the_other_moved_gaps_are_there() {
+    let file = dir("orders").join("two-lists.ugvt");
+    let recording = Recording::of_inputs(two_lists());
+    recording
+        .write_binary(File::create(&file).unwrap())
+        .unwrap();
+    let file = file.to_str().unwrap();
+    for name in MISSED {
+        let planted = PLANTED.iter().find(|p| p.name == *name).unwrap();
+        let bug = format!("{name}:moved");
+        let workload: &[&str] = match *name {
+            "value-chosen-early" => &["--workload", "shared-queues", "--seed", "2"],
+            "too-young-to-be-done" => &["--workload", "streaming", "--seed", "1"],
+            _ => &[file],
+        };
+        let args = ["--bug", &bug, "--config", planted.config, "--runs", "30000"];
+        let (status, said, result) = explore(&bug.replace(':', "-"), &[&args, workload].concat());
+        assert_eq!(status, 1, "{bug}: {said}");
+        let finding = &result["finding"];
+        // As `NOTES.md` says: more than the one that is tried after a fix.
+        let two = *name == "flag-instead-of-count";
+        assert_eq!(
+            finding["switches"],
+            if two { 2 } else { 1 },
+            "{bug}: {said}"
+        );
+    }
 }
 
 /// The saved order holds up two threads during two inputs. If all orders are too many, only those are
