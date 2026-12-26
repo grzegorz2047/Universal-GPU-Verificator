@@ -102,7 +102,7 @@ fn mix(x: u64) -> u64 {
     (x ^ (x >> 29)) >> 1 | 1
 }
 
-/// Lets 8 threads record while another one flushes, and looks at every record. Returns how
+/// Lets 8 threads record while two others flush, and looks at every record. Returns how
 /// many there are, and how many were dropped.
 fn check_threads(program: &Path, each: u64, memory: u64) -> (u64, u64) {
     const THREADS: u64 = 8;
@@ -161,7 +161,7 @@ fn check_threads(program: &Path, each: u64, memory: u64) -> (u64, u64) {
 }
 
 #[test]
-fn eight_threads_record_while_another_one_flushes() {
+fn eight_threads_record_while_two_others_flush() {
     let Some(compiler) = any_compiler() else {
         return;
     };

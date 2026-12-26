@@ -1,4 +1,4 @@
-/* Records from several threads while another one flushes:
+/* Records from several threads while two others flush, which can get in each other's way:
  *
  *   record_threads THREADS RECORDS-PER-THREAD MEMORY-BYTES PAUSE-MS [OUT [ROOM]]
  *
@@ -11,7 +11,7 @@
 
 #include <inttypes.h>
 
-enum { MOST_THREADS = 8 };
+enum { MOST_THREADS = 8, FLUSHERS = 2 };
 
 typedef struct job {
     ugv_recorder *recorder;
@@ -68,7 +68,8 @@ static void flush_all(void *with)
     int last = 0;
     while (!last) {
         ugv_record_status status = ugv_recorder_flush(recorder);
-        CHECK(status == UGV_RECORD_OK || (status == UGV_RECORD_WRITE_FAILED && taken >= room));
+        CHECK(status == UGV_RECORD_OK || status == UGV_RECORD_BUSY
+              || (status == UGV_RECORD_WRITE_FAILED && taken >= room));
         if (pause_ms > 0) {
             sleep_ms(pause_ms);
         }
@@ -91,8 +92,8 @@ static int write_file(void *user, const void *bytes, size_t count)
 int main(int argc, char **argv)
 {
     static job jobs[MOST_THREADS];
-    static thread_start starts[MOST_THREADS + 1];
-    thread threads[MOST_THREADS + 1];
+    static thread_start starts[MOST_THREADS + FLUSHERS];
+    thread threads[MOST_THREADS + FLUSHERS];
     ugv_recorder_config config;
     ugv_recorder *recorder = NULL;
     uint64_t count, began, ended, i;
@@ -120,7 +121,7 @@ int main(int argc, char **argv)
     mutex_init(&start);
     mutex_init(&end);
     mutex_lock(&start);
-    for (i = 0; i <= count; i++) {
+    for (i = 0; i < count + FLUSHERS; i++) {
         if (i < count) {
             jobs[i].recorder = recorder;
             jobs[i].number = i;
@@ -141,7 +142,9 @@ int main(int argc, char **argv)
     mutex_lock(&end);
     over = 1;
     mutex_unlock(&end);
-    thread_join(threads[count]);
+    for (i = count; i < count + FLUSHERS; i++) {
+        thread_join(threads[i]);
+    }
     began = jobs[0].began;
     ended = jobs[0].ended;
     for (i = 0; i < count; i++) {
