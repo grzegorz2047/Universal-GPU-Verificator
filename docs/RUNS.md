@@ -311,6 +311,33 @@ is given.
 If the limit is on a figure that is not the budget, such as the largest free piece, the same is
 done with that figure. There is no what-if then: how it depends on the parts is not known.
 
+### How well this works
+
+This was measured on 2,000 generated programs of kinds, and with seeds, that were not known while
+the method was chosen, next to two trivial methods: a straight line through the last third of what
+is known, and "it ends where the earlier runs ended". The number is how far the most likely end is
+from the real one, as the median, and what 95 of 100 programs stay below.
+
+| Earlier runs | Known | `ugv` | A straight line | As the earlier runs |
+|---|---|---|---|---|
+| 1 to 5 of them used up | 25 % | 4.6 %, 27.6 % | 23.4 %, 141.3 % | 5.2 %, 33.2 % |
+| | 50 % | 3.6 %, 22.9 % | 12.0 %, 79.5 % | 5.2 %, 33.5 % |
+| | 75 % | 2.6 %, 17.4 % | 6.3 %, 39.3 % | 5.2 %, 28.1 % |
+| none used up | 25 % | 19.9 %, 55.2 % | 24.9 %, 164.5 % | - |
+| | 50 % | 12.1 %, 36.5 % | 10.7 %, 80.4 % | - |
+| | 75 % | 6.4 %, 22.7 % | 6.5 %, 38.9 % | - |
+
+So an earlier run helps far more than a better method. Without one, a straight line is as good
+in the usual case, and much worse in the bad ones.
+
+The interval is meant to hold in 80 of 100 cases. It held in 84 to 89, and of the intervals with
+both ends in 82 to 86. For programs that begin to save when little is left, it held in 86 to 89;
+but without earlier runs only in 73 to 75 up to half of the way, and of those with both
+ends in 62 to 66. Such a program lasts longer than its beginning lets one expect.
+
+How alike the runs of a real program are decides how well this works for it, and the generator can
+only guess that.
+
 ## Try it
 
 [`examples/compare-runs`](../examples/compare-runs) has a script that turns lines like
