@@ -1,6 +1,6 @@
 //! Without calls that overlap, nothing is wrong with any variant.
 
-use order_mistakes::{PLANTED, Planted, Variant, correct, factory};
+use order_mistakes::{PLANTED, Planted, SECOND, Variant, correct, factory};
 use std::sync::Arc;
 use ugv_core::explore::frames;
 use ugv_core::{Factory, FaultPlan, Observer, Profile, ReplayConfig, replay};
@@ -58,15 +58,24 @@ fn assert_short_ones_clean(make: &Factory<'_>, context: &str) {
     );
 }
 
-#[test]
-fn no_variant_breaks_a_rule() {
-    for planted in PLANTED {
+fn assert_all_variants_clean(all: &[Planted]) {
+    for planted in all {
         for variant in [Variant::Mistake, Variant::Fixed, Variant::GapMoved] {
             let make = factory(planted.name, variant, planted.config).unwrap();
             let Planted { name, config, .. } = planted;
             assert_short_ones_clean(&*make, &format!("{name} {variant:?}, {config}"));
         }
     }
+}
+
+#[test]
+fn no_variant_breaks_a_rule() {
+    assert_all_variants_clean(PLANTED);
+}
+
+#[test]
+fn no_variant_of_the_second_set_breaks_a_rule() {
+    assert_all_variants_clean(SECOND);
 }
 
 #[test]
@@ -110,7 +119,7 @@ fn the_correct_copy_passes_with_faults() {
 
 #[test]
 fn nonsense_is_refused() {
-    let names: Vec<_> = PLANTED.iter().map(|p| p.name).collect();
+    let names: Vec<_> = PLANTED.iter().chain(SECOND).map(|p| p.name).collect();
     let error = factory("nothing", Variant::Mistake, "first-fit").err();
     assert!(
         names

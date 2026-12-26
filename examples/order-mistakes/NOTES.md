@@ -80,3 +80,32 @@ What else they can show, by reasoning:
   broken, with rule 2 or, if nobody has written there before, without it.
 * `newcomers-by-position`: if another resource dies while the step is held, the step takes that one
   out instead, and does not panic. Then rule 3 is broken, unless it comes back.
+
+### What was different
+
+* No variant of the four breaks a rule in a plain replay of the 50 seeds, so the code is as it was
+  before the first run.
+* `tests/situations.rs` finds what they need in a different number of seeds than expected. As above,
+  this is an estimate from the inputs and a plain replay:
+
+| Mistake | Expected | Found |
+|---|---|---|
+| `same-sum-nothing-changed` | 35 | 44 |
+| `enough-batches-are-over` | 20 | 22 |
+| `clean-before-it-is` | 15 | 11 |
+| `newcomers-by-position` | 46 | 46 |
+
+* `newcomers-by-position` breaks rule 3 at least as easily as it panics: in almost every frame, a
+  resource dies soon after another one came back, so the step has to go on before that to panic.
+* `same-sum-nothing-changed` can break rule 2 as well as rules 4 and 1: the two resources in one
+  place overwrite each other.
+
+The author also looked whether the mistakes can happen at all, with code that is not kept: the calls
+of a frame, or of two, on real threads that sleep at random places, and for
+`enough-batches-are-over` the order of the three calls by hand. Each mistake was seen with the rule
+or the panic that is predicted, and each moved gap with the same, apart from the one of
+`newcomers-by-position`, which was only seen to break rule 3. `switches`, `moved_fences` and
+`threads` are found by reasoning alone. The repairs and the correct copy broke no rule there.
+
+All events of plain replays, also with calls that fail, are the same as before the second set was
+added, for the correct copy and for all variants of the first eleven.

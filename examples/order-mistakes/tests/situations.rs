@@ -1,7 +1,7 @@
 //! How many of the short workloads contain what each mistake needs. This looks only at the
 //! workload and at a plain replay of the correct copy. Nothing is held up.
 
-use order_mistakes::{PLANTED, correct};
+use order_mistakes::{PLANTED, Planted, SECOND, correct};
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 use ugv_core::explore::frames;
@@ -43,6 +43,15 @@ impl Sent {
     }
 }
 
+/// A slot that a resource gets in a list.
+struct Given {
+    frame: usize,
+    id: ResourceId,
+    list: Option<ListId>,
+    offset: u64,
+    bytes: u64,
+}
+
 #[derive(Default)]
 struct Run {
     /// The time of each frame.
@@ -56,6 +65,11 @@ struct Run {
     views: Vec<(usize, ResourceId, Option<ListId>)>,
     allocated: Vec<(usize, ResourceId, u64)>,
     freed: Vec<(usize, u64)>,
+    given: Vec<Given>,
+    /// Frame, offset and size of the slots that are given back.
+    given_back: Vec<(usize, u64, u64)>,
+    /// Which one of `sent` had to overwrite old contents, and where.
+    zeroed: Vec<(usize, u64)>,
 }
 
 impl Run {
@@ -80,6 +94,7 @@ impl Run {
             ..Self::default()
         };
         let mut lists: BTreeMap<Option<ListId>, Vec<(ResourceId, bool)>> = BTreeMap::new();
+        let mut recording = None;
         for event in events.0.lock().unwrap().iter() {
             let Some(frame) = run.at.iter().position(|at| event.at_ns <= *at) else {
                 break;
@@ -87,10 +102,12 @@ impl Run {
             match event.what {
                 Observed::Input(Input::WholeUpload { id, list, .. }) => {
                     lists.entry(list).or_default().push((id, true));
+                    recording = list;
                 }
                 Observed::Input(Input::FirstUse { id, list, .. }) => {
                     lists.entry(list).or_default().push((id, false));
                     run.views.push((frame, id, list));
+                    recording = list;
                 }
                 Observed::Input(Input::Submitted {
                     queue,
@@ -111,10 +128,27 @@ impl Run {
                     run.revived.push((frame, resource));
                 }
                 Observed::Outcome(Outcome::SlotAllocated {
-                    resource, offset, ..
-                }) => run.allocated.push((frame, resource, offset)),
-                Observed::Outcome(Outcome::SlotFreed { offset, .. }) => {
+                    resource,
+                    offset,
+                    bytes,
+                    ..
+                }) => {
+                    run.allocated.push((frame, resource, offset));
+                    run.given.push(Given {
+                        frame,
+                        id: resource,
+                        list: recording,
+                        offset,
+                        bytes,
+                    });
+                }
+                Observed::Outcome(Outcome::SlotFreed { offset, bytes, .. }) => {
                     run.freed.push((frame, offset));
+                    run.given_back.push((frame, offset, bytes));
+                }
+                // The input comes before what it leads to.
+                Observed::Outcome(Outcome::ZeroingIssued { offset, .. }) => {
+                    run.zeroed.push((run.sent.len() - 1, offset));
                 }
                 _ => {}
             }
@@ -146,6 +180,38 @@ impl Run {
         ready.flat_map(|(frame, id)| {
             let sent = self.sent_in(frame).filter(move |s| s.has(id));
             sent.map(move |s| (frame, id, s))
+        })
+    }
+
+    /// Whether `other` can run while `held` does not go on, in the same frame, or in the next one
+    /// if nothing in this one waits for the first.
+    fn passes(&self, held: &Sent, other: &Sent) -> bool {
+        if held.queue == other.queue || held.conflicts(other) {
+            return false;
+        }
+        let after = self.sent_in(held.frame);
+        let after = after.skip_while(|s| s.list != held.list).skip(1);
+        let mut after = after.filter(|s| s.queue == held.queue || s.conflicts(held));
+        other.frame == held.frame || other.frame == held.frame + 1 && after.next().is_none()
+    }
+
+    /// While a list is held up that has found a place for `held`, another one gets the same,
+    /// and a step gives back just as much.
+    fn sum_is_the_same(&self, held: &Given) -> bool {
+        let frames = held.frame..=held.frame + 1;
+        let mut others = self.given.iter().filter(|other| {
+            // Of the same size, so that it finds the same place.
+            let apart = other.id != held.id && other.list != held.list;
+            frames.contains(&other.frame) && apart && other.bytes == held.bytes
+        });
+        let step = |frame: usize| self.given_back.iter().filter(move |(f, ..)| *f == frame);
+        others.any(|other| {
+            frames.clone().any(|frame| {
+                let bytes: u64 = step(frame).map(|(.., bytes)| bytes).sum();
+                // If the step comes first, its place must not be the better one.
+                let behind = step(frame).all(|(_, offset, _)| *offset > held.offset);
+                bytes == other.bytes && (frame >= other.frame || behind)
+            })
         })
     }
 
@@ -208,15 +274,38 @@ impl Run {
                 let uploaded = self.sent.iter().any(|s| s.writes(*id) && s.frame == *frame);
                 !uploaded && views.count() > 1
             }),
+            "same-sum-nothing-changed" => self.given.iter().any(|held| self.sum_is_the_same(held)),
+            // As for the flag, but the other one must not have the resource open.
+            "enough-batches-are-over" => self.die_in_use().any(|(frame, id, held)| {
+                let back = self.uncovered.contains(&(frame + 1, id));
+                let mut others = self.sent.iter().filter(|s| s.frame == frame || !back);
+                others.any(|other| !other.has(id) && self.passes(held, other))
+            }),
+            // Old contents, and a reader on another queue.
+            "clean-before-it-is" => self.zeroed.iter().any(|(at, offset)| {
+                let held = &self.sent[*at];
+                let mut given = self.given.iter().filter(|given| {
+                    given.offset == *offset && given.frame <= held.frame && held.has(given.id)
+                });
+                given.next_back().is_some_and(|given| {
+                    let mut others = self.sent.iter().filter(|s| s.has(given.id));
+                    others.any(|other| self.passes(held, other))
+                })
+            }),
+            // Is covered, and comes back one or two frames later.
+            "newcomers-by-position" => self.died.iter().any(|(frame, id)| {
+                let mut back = self.uncovered.iter().filter(|(_, back)| back == id);
+                back.any(|(back, _)| (frame + 1..=frame + 2).contains(back))
+            }),
             _ => panic!("nobody knows what {name} needs"),
         }
     }
 }
 
-#[test]
-fn many_workloads_contain_what_a_mistake_needs() {
+/// The mistakes with less than 10 seeds.
+fn rare(all: &[Planted]) -> Vec<&'static str> {
     let mut rare = Vec::new();
-    for planted in PLANTED {
+    for planted in all {
         let runs = (1..=50).map(|seed| {
             let trace = frames(&planted.workload.short(seed));
             Run::new(&trace, planted.config)
@@ -227,5 +316,15 @@ fn many_workloads_contain_what_a_mistake_needs() {
             rare.push(planted.name);
         }
     }
-    assert!(rare.is_empty(), "{rare:?}");
+    rare
+}
+
+#[test]
+fn many_workloads_contain_what_a_mistake_needs() {
+    assert_eq!(rare(PLANTED), [""; 0]);
+}
+
+#[test]
+fn many_workloads_contain_what_the_second_set_needs() {
+    assert_eq!(rare(SECOND), [""; 0]);
 }
