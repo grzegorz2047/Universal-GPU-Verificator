@@ -391,7 +391,8 @@ UTF-8, one JSON object per line. Empty lines are skipped, and `\r\n` is fine.
   missing and is then the one before.
 * The last line is `{"type":"end","records":N,"dropped":D}` with the number of
   records and of dropped records. If it is missing, for example because the program
-  crashed, the recording can still be used, and reports say that it may be cut off.
+  crashed, the recording can still be used, and reports say that it may be cut off. They
+  also warn if sequence numbers before the last record are missing.
 * In a type that is defined here, an unknown field is an error, so that a typing
   mistake is not overlooked. An unknown type without a dot is kept and skipped, and
   reports mention it.

@@ -280,12 +280,8 @@ fn parse(bytes: &[u8]) -> Result<Recording, TraceError> {
         check(&what).map_err(bad)?;
         records.push(Recorded { seq, at_ns, what });
     }
-    let last = records.iter().map(|r| r.seq).max();
-    let missing = last.map_or(0, |seq| seq.saturating_add(1));
-    let missing = missing.saturating_sub(records.len() as u64);
     let dropped = if complete { word(footer, 2) } else { 0 };
     let mut recording = Recording::new(settings, records, dropped, complete)?;
-    recording.missing = if complete { 0 } else { missing };
     recording.zero_blocks = zero_blocks;
     Ok(recording)
 }

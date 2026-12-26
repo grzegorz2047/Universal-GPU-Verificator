@@ -108,8 +108,8 @@ pub struct Recording {
     pub others: Vec<Recorded<OtherRecord>>,
     /// False if the end is missing, mostly because the program crashed.
     pub complete: bool,
-    /// In a binary recording without its end, so many sequence numbers before the last record
-    /// are missing. With an end, it says itself how many records were dropped.
+    /// If the end is missing, so many sequence numbers before the last record are missing, too.
+    /// With an end, it says itself how many records were dropped.
     pub missing: u64,
     /// So many blocks of zeros were at the end of a binary file, and were left out.
     pub zero_blocks: u64,
@@ -129,6 +129,8 @@ impl Recording {
         if order.windows(2).any(|w| w[0] == w[1]) {
             return Err(TraceError::Damaged("a sequence number occurs twice"));
         }
+        let missing = order.last().map_or(0, |last| last.saturating_add(1));
+        let missing = missing.saturating_sub(order.len() as u64);
         let (mut inputs, mut outcomes, mut others) = (Vec::new(), Vec::new(), Vec::new());
         for r in records {
             let Recorded { seq, at_ns, what } = r;
@@ -162,7 +164,7 @@ impl Recording {
             outcomes: OutcomeTrace::new(outcomes, dropped),
             others,
             complete,
-            missing: 0,
+            missing: if complete { 0 } else { missing },
             zero_blocks: 0,
         })
     }

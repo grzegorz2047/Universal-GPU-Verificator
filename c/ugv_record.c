@@ -50,9 +50,9 @@ static int swap_u64(atomic_u64 *p, uint64_t *from, uint64_t to)
     return *from == expected;
 }
 
-#if defined(_M_X64)
+#if defined(_M_X64) && !defined(_M_ARM64EC)
 /* Every load of this processor acquires, and every store releases. Only the compiler has to
- * keep the order. */
+ * keep the order. ARM64EC says that it is x64, too, but does not do this. */
 static uint64_t load_u64(const atomic_u64 *p)
 {
     const uint64_t value = (uint64_t)__iso_volatile_load64(p);
