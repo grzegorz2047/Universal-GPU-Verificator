@@ -1,8 +1,9 @@
 //! The tables count what they say that they count.
 
 use serde_json::Value;
+use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
 
 fn table(args: &[&str]) -> Output {
     let mut command = Command::new(env!("CARGO_BIN_EXE_order-mistakes"));
@@ -23,11 +24,13 @@ fn a_right_repair_breaks_nothing_in_real_time() {
     std::thread::scope(|scope| {
         for name in ["locks-crossed:fixed", "value-chosen-early:fixed"] {
             scope.spawn(move || {
-                let one = one("real-time", name, "4");
+                let one = one("real-time", name, "8");
                 assert_eq!(one["what"], Value::Null, "{name}: {one}");
                 assert_eq!(one["hung"], 0, "{name}: {one}");
-                // Eight at once, and none that could not end in time.
-                assert_eq!(one["runs"], serde_json::json!([8, 0]), "{name}: {one}");
+                // Each takes 3 s, and a slow computer may end only some of them in time.
+                let runs = one["runs"].as_array().unwrap();
+                assert!(runs[0].as_u64().unwrap() > 0, "{name}: {one}");
+                assert_eq!(runs[1], 0, "{name}: {one}");
             });
         }
     });
@@ -74,6 +77,24 @@ fn orders_of_an_earlier_table_are_not_counted() {
     assert_eq!(row(&output)[1..], ["1", "0", "1", "0"]);
     let text = String::from_utf8(output.stdout).unwrap();
     assert!(text.contains("this is not a saved order"), "{text}");
+}
+
+/// Otherwise, `repeat` would take what is left for a part of the new table.
+#[test]
+fn a_table_that_is_interrupted_leaves_no_old_orders() {
+    let dir = dir("interrupted");
+    let last = dir.join("newcomers-by-position-1.order");
+    std::fs::write(&last, "of an earlier table").unwrap();
+    let mut command = Command::new(env!("CARGO_BIN_EXE_order-mistakes"));
+    command.args(["table", "explore", "--seeds", "1", "--seconds", "1"]);
+    let command = command.arg("--save").arg(&dir).stdout(Stdio::piped());
+    let mut running = command.spawn().unwrap();
+    let mut lines = BufReader::new(running.stdout.take().unwrap()).lines();
+    // The row of the first mistake is there, and the last one has not begun.
+    assert!(lines.any(|line| line.unwrap().starts_with("| `")));
+    running.kill().unwrap();
+    running.wait().unwrap();
+    assert!(!last.exists());
 }
 
 /// Every program is this one here, and it does not know the configurations of three of them.

@@ -13,15 +13,14 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, mpsc};
 use std::thread;
 use std::time::Duration;
-use ugv_cli::{Checker, RuleSettings};
+use ugv_cli::{Checker, RuleSettings, Target};
 use ugv_core::live::SystemClock;
 use ugv_core::{Clock, FaultPlan, Nanos, Profile, ReplayConfig, ReplayError};
 use ugv_judge::{JudgeConfig, Verdict};
 use ugv_trace::InputTrace;
 use ugv_trace::synth::Scenario;
 
-/// A search that takes so much longer than its time has got stuck. In this time, it also makes the
-/// finding small, which may take as long as the search, and repeats it.
+/// A search that takes so much longer than its time has got stuck.
 const STUCK: u64 = 60;
 
 /// Seeds for the repaired code in the table with what there was before. It only has to show
@@ -50,6 +49,8 @@ struct Hit {
     repeated: u64,
     /// Nothing more could be left out.
     small: bool,
+    /// What went wrong after that.
+    error: Option<String>,
 }
 
 fn options(args: &[String]) -> Result<Options, String> {
@@ -106,6 +107,8 @@ enum Failure {
 struct Failures {
     killed: usize,
     status_2: Vec<String>,
+    /// What went wrong later is no failure, but it should be seen.
+    after: Vec<String>,
 }
 
 impl Failures {
@@ -127,10 +130,17 @@ impl Failures {
     fn join(&mut self, other: Self) {
         self.killed += other.killed;
         self.status_2.extend(other.status_2);
+        self.after.extend(other.after);
     }
 
     /// The messages, below the table.
     fn print(&self) {
+        if !self.after.is_empty() {
+            println!("\nWhat went wrong after a mistake was found:\n");
+        }
+        for message in &self.after {
+            println!("* {message}");
+        }
         if !self.status_2.is_empty() {
             println!("\nWhat ended with status 2:\n");
         }
@@ -208,6 +218,9 @@ fn explore(args: &[String], seconds: u64) -> Result<Ended, Failure> {
             .map(|seconds| (number("/result/tried/orders"), seconds)),
         repeated: number("/result/finding/repeated"),
         small: report.pointer("/result/finding/cut_short") == Some(&Value::Bool(false)),
+        error: (report.pointer("/result/finding/error"))
+            .and_then(Value::as_str)
+            .map(str::to_owned),
     });
     let shown = report.pointer("/result/repeat/shown");
     Ok(Ended {
@@ -456,10 +469,13 @@ fn explored(options: &Options) -> Result<(), String> {
          |---|---|---|---|---|---|---|---|---|---|---|"
     );
     let mut all_failures = Failures::default();
+    // All at the beginning, or an interruption would leave those of the later ones.
     for planted in chosen(options) {
-        let mut hits = Vec::new();
-        let mut failures = Failures::default();
         remove_old(dir, planted.name).map_err(error)?;
+    }
+    for planted in chosen(options) {
+        let mut hits: Vec<Hit> = Vec::new();
+        let mut failures = Failures::default();
         for seed in 1..=options.seeds {
             let file = order_file(dir, planted.name, seed);
             let mut args: Vec<String> = vec![
@@ -479,8 +495,14 @@ fn explored(options: &Options) -> Result<(), String> {
             if options.without_points {
                 args.push("--without-points".into());
             }
-            match explore(&args, options.seconds) {
-                Ok(ended) => hits.extend(ended.hit),
+            // Making the finding small may take as long as the search.
+            match explore(&args, 2 * options.seconds) {
+                Ok(ended) => {
+                    let error = ended.hit.as_ref().and_then(|hit| hit.error.as_ref());
+                    let error = error.map(|e| format!("`{}`, seed {seed}: {e}", planted.name));
+                    failures.after.extend(error);
+                    hits.extend(ended.hit);
+                }
                 Err(failure) => {
                     // It can have found something before that.
                     hits.extend(written_down(&file));
@@ -646,9 +668,9 @@ fn others(method: &str, options: &Options) -> Result<(), String> {
             .collect();
         let bounds = (seconds.iter().min(), seconds.iter().max());
         println!(
-            "Each run is of the short workload that `explore` uses, too. One of the usual workload \
-             takes {} to {} s, so it would not fit several times, and it is left out for all seeds. \
-             The judge watches the run itself and applies rules 1 to 4, as in a replay.\n",
+            "Each run is of the short workload that `explore` uses, too. The usual one is left out for \
+             all seeds, however long the search is: one run of it takes {} to {} s. The judge \
+             watches the run itself and applies rules 1 to 4, as in a replay.\n",
             bounds.0.unwrap_or(&0),
             bounds.1.unwrap_or(&0)
         );
@@ -747,6 +769,7 @@ fn one(args: &[String]) -> Result<(), String> {
     let planted = planted.ok_or("unknown mistake")?;
     let number = |text: &String| text.parse::<u64>().map_err(|e| e.to_string());
     let task = Task {
+        target: &Planted,
         workload: planted.workload,
         config: planted.config,
         bug: name.clone(),
@@ -768,6 +791,7 @@ fn one(args: &[String]) -> Result<(), String> {
 
 /// What `table one` has to do.
 struct Task {
+    target: &'static dyn Target,
     workload: Scenario,
     config: &'static str,
     bug: String,
@@ -778,7 +802,7 @@ struct Task {
 
 impl Task {
     fn checker<'a>(&self, rules: &'a RuleSettings) -> Result<Checker<'a>, String> {
-        Checker::new(&Planted, self.config, Some(&self.bug), rules)
+        Checker::new(self.target, self.config, Some(&self.bug), rules)
     }
 
     fn is_over(&self) -> bool {
@@ -946,6 +970,26 @@ fn thread_switches(task: &Task) -> Result<One, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ugv_cli::ReferenceTarget;
+
+    /// This one does not depend on the order, so every run shows it.
+    #[test]
+    fn a_run_in_real_time_finds_a_mistake() {
+        let one = real_time(Task {
+            target: &ReferenceTarget,
+            workload: Scenario::Sharing,
+            config: "first-fit,grace-ms=1",
+            bug: "reuse-without-zeroing".to_owned(),
+            seed: 1,
+            until: 10_000_000_000,
+            clock: SystemClock::new(),
+        });
+        let one = one.unwrap();
+        assert_eq!(one.what.as_deref(), Some("clean-before-read"));
+        // Not at the end of the run, but when the judge saw it.
+        assert!(0.0 < one.found_after && one.found_after < 2.0);
+        assert_eq!((one.runs, one.hung), ([1, 0], 0));
+    }
 
     /// CI has only 4 seeds.
     #[test]

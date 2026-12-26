@@ -1,7 +1,7 @@
 //! `ugv explore` finds the planted mistakes, repeats them from a file, and says the right thing
 //! about both kinds of repairs.
 
-use order_mistakes::{Finding, PLANTED, Planted};
+use order_mistakes::{Finding, PLANTED, Planted, SECOND};
 use serde_json::Value;
 use std::collections::BTreeSet;
 use std::fs::File;
@@ -58,13 +58,13 @@ fn explore(name: &str, args: &[&str]) -> (i32, String, Value) {
     (status, said, report["result"].take())
 }
 
-fn each(run: impl Fn(&Planted) + Sync) {
+fn each(all: &[&Planted], run: impl Fn(&Planted) + Sync) {
     let next = AtomicUsize::new(0);
     // Each search takes all processors for itself, but not all of the time.
     std::thread::scope(|scope| {
         for _ in 0..2 {
             scope.spawn(|| {
-                while let Some(planted) = PLANTED.get(next.fetch_add(1, Ordering::Relaxed)) {
+                while let Some(planted) = all.get(next.fetch_add(1, Ordering::Relaxed)) {
                     run(planted);
                 }
             });
@@ -89,7 +89,8 @@ fn found(planted: &Planted, test: &str) -> (PathBuf, String, Value) {
 fn every_planted_mistake_is_found_and_repeats_until_it_is_repaired() {
     let same = Mutex::new(Vec::new());
     let again = Mutex::new(BTreeSet::new());
-    each(|planted| {
+    let all: Vec<&Planted> = PLANTED.iter().collect();
+    each(&all, |planted| {
         let name = planted.name;
         let (file, said, found) = found(planted, "found");
         let finding = &found["finding"];
@@ -211,7 +212,8 @@ fn two_lists() -> InputTrace {
     InputTrace::new(Settings::default(), records.collect(), 0)
 }
 
-/// Each of the moved gaps that are missed above is there, only not in that workload.
+/// Each of the moved gaps that are missed above is there, only not in that workload. Those of the
+/// second set are not above, so all four of them are here.
 #[test]
 fn the_other_moved_gaps_are_there() {
     let file = dir("orders").join("two-lists.ugvt");
@@ -220,26 +222,34 @@ fn the_other_moved_gaps_are_there() {
         .write_binary(File::create(&file).unwrap())
         .unwrap();
     let file = file.to_str().unwrap();
-    for name in MISSED {
-        let planted = PLANTED.iter().find(|p| p.name == *name).unwrap();
+    let search = |planted: &Planted| {
+        let name = planted.name;
         let bug = format!("{name}:moved");
-        let workload: &[&str] = match *name {
-            "value-chosen-early" => &["--workload", "shared-queues", "--seed", "2"],
-            "too-young-to-be-done" => &["--workload", "streaming", "--seed", "1"],
-            _ => &[file],
+        // Seeds with which it does not take long.
+        let (seed, runs) = match name {
+            "value-chosen-early" => ("2", "2000"),
+            "same-sum-nothing-changed" => ("7", "1000"),
+            "newcomers-by-position" => ("2", "1000"),
+            "enough-batches-are-over" | "clean-before-it-is" => ("1", "1000"),
+            _ => ("1", "30000"),
         };
-        let args = ["--bug", &bug, "--config", planted.config, "--runs", "30000"];
+        // As `NOTES.md` says: more than the one that is tried after a fix.
+        let two = name == "flag-instead-of-count";
+        let workload = ["--workload", planted.workload.name(), "--seed", seed];
+        let workload: &[&str] = if two { &[file] } else { &workload };
+        let args = ["--bug", &bug, "--config", planted.config, "--runs", runs];
         let (status, said, result) = explore(&bug.replace(':', "-"), &[&args, workload].concat());
         assert_eq!(status, 1, "{bug}: {said}");
-        let finding = &result["finding"];
-        // As `NOTES.md` says: more than the one that is tried after a fix.
-        let two = *name == "flag-instead-of-count";
-        assert_eq!(
-            finding["switches"],
-            if two { 2 } else { 1 },
-            "{bug}: {said}"
-        );
-    }
+        let least = if two || name == "enough-batches-are-over" {
+            2
+        } else {
+            1
+        };
+        assert_eq!(result["finding"]["switches"], least, "{bug}: {said}");
+    };
+    let missed = |p: &&Planted| MISSED.iter().any(|name| **name == p.name);
+    let all: Vec<&Planted> = PLANTED.iter().filter(missed).chain(SECOND).collect();
+    each(&all, search);
 }
 
 /// The saved order holds up two threads during two inputs. If all orders are too many, only those are

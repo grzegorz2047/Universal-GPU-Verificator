@@ -6,8 +6,13 @@ turned out to be different is listed here.
 
 ## What was different
 
-Nothing so far. No mistake and no repair breaks a rule in a plain replay of the 50 seeds, so the
-code is as it was before the first run, too.
+No mistake and no repair breaks a rule in a plain replay of the 50 seeds of its short workload, so the
+code is as it was before the first run. That is the workload in which `ugv explore` looks for them.
+
+In the **longer** workload of the same name, `room-before-unplace` breaks rule 4 in a plain replay of
+each of the 50 seeds, without any switch: "the heap still holds resources". The other 14 mistakes
+break no rule there. `thread-switch` runs that workload, too, so its 50 of 50 for this mistake say
+nothing about its switches.
 
 ## What was looked at by running it
 
@@ -144,9 +149,10 @@ submission, as the correct copy does, and nothing could be found in it. Now it i
 too, as `planted.rs` says. All other parts of the variant were there: a step does not signal while a
 batch is under way, and another queue that has to wait still does.
 
-The other 14 moved gaps were read again for this. Each of them has its gap. `tests/explore.rs` names
-the ones that are not found again in the small workload of the mistake, so that another variant
-without a gap would be noticed. It also shows that these three are found in another workload:
+The other 14 moved gaps were read again for this. Each of them has its gap. `tests/explore.rs` finds
+each of the 15, so that another variant without a gap would be noticed: eight of the first set in the
+small workload of the mistake, the four of the second set in a workload of their own, and also these
+three, which are not found again in the small one:
 
 * `value-chosen-early`: somebody has to make the queue signal in the middle of the submission, and only
   another queue that has to wait does that now. The small workload has nothing for it to wait for.
