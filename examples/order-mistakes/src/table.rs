@@ -76,6 +76,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
     match method.as_str() {
         "explore" => explored(&self::options(options)?),
         "repairs" => repairs(&self::options(options)?),
+        "repeat" => repeated(&self::options(options)?),
         "no-alarms" => no_alarms(&self::options(options)?),
         "thread-switch" | "real-time" => others(method, &self::options(options)?),
         "one" => one(options),
@@ -121,8 +122,14 @@ fn workload(scenario: Scenario) -> String {
     scenario.name().to_owned()
 }
 
+/// How a search ended.
+struct Ended {
+    hit: Option<Hit>,
+    verdict: String,
+}
+
 /// `explore` once. The error says what went wrong with the command.
-fn explore(args: &[String], seconds: u64) -> Result<(i32, Option<Hit>, u64), String> {
+fn explore(args: &[String], seconds: u64) -> Result<Ended, String> {
     let mut all = vec!["explore".to_owned(), "--json".to_owned(), "-".to_owned()];
     all.extend_from_slice(args);
     let Some((status, text)) = again(&all, seconds + STUCK)? else {
@@ -145,7 +152,9 @@ fn explore(args: &[String], seconds: u64) -> Result<(i32, Option<Hit>, u64), Str
             .unwrap_or(0.0),
         repeated: number("/result/finding/repeated"),
     });
-    Ok((status, hit, orders))
+    let verdict = report.pointer("/result/verdict").and_then(Value::as_str);
+    let verdict = verdict.unwrap_or_default().to_owned();
+    Ok(Ended { hit, verdict })
 }
 
 /// Correct programs: the name, the file next to this one, their configurations, and rules that they
@@ -331,9 +340,9 @@ fn explored(options: &Options) -> Result<(), String> {
                 let file = dir.join(format!("{}-{seed}.order", planted.name));
                 args.extend(["--save".into(), file.display().to_string()]);
             }
-            let (_, hit, _) = explore(&args, options.seconds)
+            let ended = explore(&args, options.seconds)
                 .map_err(|e| format!("{} with the seed {seed}: {e}", planted.name))?;
-            hits.extend(hit);
+            hits.extend(ended.hit);
         }
         let mut shown: BTreeMap<&str, u64> = BTreeMap::new();
         for hit in &hits {
@@ -366,71 +375,72 @@ fn explored(options: &Options) -> Result<(), String> {
     Ok(())
 }
 
-/// Finds each mistake, then runs the saved order on both repairs.
+/// The orders of a mistake that `table explore --save DIR` wrote.
+fn saved(options: &Options, name: &str) -> Result<Vec<String>, String> {
+    let dir = options.out.as_ref();
+    let dir = dir.ok_or("say with --save where `table explore --save DIR` put the orders")?;
+    let files = (1..=options.seeds).map(|seed| dir.join(format!("{name}-{seed}.order")));
+    let files = files.filter(|file| file.exists());
+    Ok(files.map(|file| file.display().to_string()).collect())
+}
+
+/// Runs the saved orders on both repairs.
 fn repairs(options: &Options) -> Result<(), String> {
-    let error = |e: std::io::Error| e.to_string();
-    let dir = std::env::temp_dir().join(format!("ugv-order-mistakes-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).map_err(error)?;
     println!(
-        "| Mistake | Saved orders | Right repair: found | Moved gap: found again | Moved gap: \
-         another finding | Moved gap: the file fitted | Moved gap: found by a new search |\n\
-         |---|---|---|---|---|---|---|"
+        "| Mistake | Saved orders | Right repair: found | Moved gap: the same found again | \
+         Moved gap: something else found | Moved gap: the file still fitted |\n\
+         |---|---|---|---|---|---|"
     );
     for planted in chosen(options) {
-        let [
-            mut saved,
-            mut right,
-            mut wrong,
-            mut other,
-            mut fitted,
-            mut anew,
-        ] = [0; 6];
-        for seed in 1..=options.seeds {
-            let file = dir.join("order").display().to_string();
-            let search = |bug: String| -> Vec<String> {
-                let args = [
-                    "--bug",
-                    &bug,
-                    "--config",
-                    planted.config,
-                    "--workload",
-                    planted.workload.name(),
-                    "--seed",
-                    &seed.to_string(),
-                    "--seconds",
-                    &options.seconds.to_string(),
-                ];
-                args.map(str::to_owned).into()
-            };
-            let mut args = search(planted.name.to_owned());
-            args.extend(["--save".to_owned(), file.clone()]);
-            let (_, Some(first), _) = explore(&args, options.seconds)? else {
-                continue;
-            };
-            saved += 1;
-            let repeat = |variant: &str| -> Result<(Option<Hit>, bool), String> {
+        let files = saved(options, planted.name)?;
+        let [mut right, mut wrong, mut other, mut fitted] = [0; 4];
+        for file in &files {
+            let repeat = |variant: &str| {
                 let bug = format!("{}:{variant}", planted.name);
-                let args = ["--repeat", &file, "--bug", &bug].map(str::to_owned);
-                let (_, hit, _) = explore(&args, 60)?;
-                let mut args = vec!["explore".to_owned()];
-                args.extend(["--repeat", &file, "--bug", &bug].map(str::to_owned));
-                let text = again(&args, 60)?.map(|(_, text)| text).unwrap_or_default();
-                Ok((hit, !text.contains("no longer fits")))
+                explore(&["--repeat", file, "--bug", &bug].map(str::to_owned), 120)
             };
-            right += u64::from(repeat("fixed")?.0.is_some());
-            let (hit, fits) = repeat("moved")?;
-            wrong += u64::from(hit.as_ref().is_some_and(|h| h.what == first.what));
-            other += u64::from(hit.as_ref().is_some_and(|h| h.what != first.what));
-            fitted += u64::from(fits);
-            let args = search(format!("{}:moved", planted.name));
-            anew += u64::from(explore(&args, options.seconds)?.1.is_some());
+            right += u64::from(repeat("fixed")?.hit.is_some());
+            let moved = repeat("moved")?;
+            if moved.hit.is_some() {
+                let says = |part: &str| moved.verdict.contains(part);
+                if says("shows it again") || says("The same rule broke in another order") {
+                    wrong += 1;
+                } else {
+                    other += 1;
+                }
+            }
+            fitted += u64::from(!moved.verdict.contains("no longer fits"));
         }
         println!(
-            "| `{}` | {saved} | {right} | {wrong} | {other} | {fitted} | {anew} |",
-            planted.name
+            "| `{}` | {} | {right} | {wrong} | {other} | {fitted} |",
+            planted.name,
+            files.len()
         );
     }
-    std::fs::remove_dir_all(&dir).map_err(error)
+    Ok(())
+}
+
+/// Runs each saved order 100 times.
+fn repeated(options: &Options) -> Result<(), String> {
+    println!("| Mistake | Saved orders | Showed it in all of 100 runs |\n|---|---|---|");
+    for planted in chosen(options) {
+        let files = saved(options, planted.name)?;
+        let mut always = 0;
+        for file in &files {
+            let mut times = 0;
+            // Each time, the report says how often it was in 10 runs.
+            for _ in 0..10 {
+                let args = ["--repeat", file].map(str::to_owned);
+                let ended = explore(&args, 60)?;
+                if ended.verdict.contains("shows it again") {
+                    times += ended.hit.map_or(0, |hit| hit.repeated);
+                }
+            }
+            always += u64::from(times == 100);
+        }
+        println!("| `{}` | {} | {always} |", planted.name, files.len());
+    }
+    Ok(())
 }
 
 /// The same mistakes with what there was before.

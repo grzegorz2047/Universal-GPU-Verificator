@@ -3,11 +3,12 @@
 //!
 //! ```text
 //! cargo run --release -p order-mistakes -- explore --bug locks-crossed --workload shared-queues
-//! cargo run --release -p order-mistakes -- table explore --seconds 10
+//! cargo run --release -p order-mistakes -- table explore --seconds 10 --save target/orders
 //! cargo run --release -p order-mistakes -- table explore --seconds 10 --without-points
 //! cargo run --release -p order-mistakes -- table thread-switch --seconds 10
 //! cargo run --release -p order-mistakes -- table real-time
-//! cargo run --release -p order-mistakes -- table repairs --seconds 10
+//! cargo run --release -p order-mistakes -- table repairs --save target/orders
+//! cargo run --release -p order-mistakes -- table repeat --save target/orders
 //! cargo run --release -p order-mistakes -- table no-alarms --seeds 8 --orders 2500
 //! ```
 
