@@ -493,10 +493,9 @@ fn other_scenes(pairs: u64) {
     }
 }
 
-/// Faults that somebody planted who did not know the comparison. It was finished before they were
-/// tried, and nothing was changed because of them. A wrong pass is counted here, and is no failure
-/// of the test, so that the table stays what it is: one was named in scene 1002. That is also why
-/// it still uses the scenes of the first try.
+/// Faults that somebody planted who did not know the comparison. Nothing was changed because of
+/// them. A wrong pass is counted here, and is no failure of the test, so that the table stays what
+/// it is: one was named in scene 1002 on the first try. That is why it still uses those scenes.
 fn unforeseen() {
     for told in TOLD {
         for (number, name) in NAMES.iter().enumerate() {
