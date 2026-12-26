@@ -291,6 +291,9 @@ fn a_saved_order_contains_the_settings_of_the_rules() {
     assert_eq!(status, 1, "{said}");
     assert!(said.contains("The saved order shows it again"), "{said}");
     // Others can be given.
-    let (status, said) = ugv(&["explore", "--repeat", saved, "--rules", usual]);
+    let args = [
+        "explore", "--repeat", saved, "--rules", usual, "--runs", "500",
+    ];
+    let (status, said) = ugv(&args);
     assert_eq!(status, 3, "{said}");
 }

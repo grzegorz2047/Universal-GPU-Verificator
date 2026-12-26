@@ -26,11 +26,12 @@ const MISSED: [&&str; 3] = [
     &"value-chosen-early",
 ];
 
-/// A workload that has the situation.
+/// A workload that has the situation, and in which it does not take long to make the finding small.
 fn seed(planted: &Planted) -> &'static str {
     match planted.name {
         "value-chosen-early" => "4",
-        "values-not-compared-again" | "never-below-the-start" | "only-uses-looked-at" => "2",
+        "values-not-compared-again" => "20",
+        "never-below-the-start" | "only-uses-looked-at" => "2",
         "flag-instead-of-count" => "6",
         "memory-made-twice" => "5",
         _ => "1",
