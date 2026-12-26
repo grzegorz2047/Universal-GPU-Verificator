@@ -23,6 +23,10 @@ use ugv_trace::synth::Scenario;
 /// A search that takes so much longer than it should has got stuck.
 const STUCK: u64 = 40;
 
+/// Seeds for the repaired code in the table with what there was before. It only has to show
+/// whether a finding means something.
+const REPAIR_SEEDS: u64 = 10;
+
 struct Options {
     seconds: u64,
     seeds: u64,
@@ -409,10 +413,11 @@ fn saved(options: &Options, name: &str) -> Result<Vec<String>, String> {
     Ok(files.map(|file| file.display().to_string()).collect())
 }
 
-/// Runs the saved orders on both repairs.
+/// Runs the saved orders on both repairs, and up to `--orders` others if one shows nothing.
 fn repairs(options: &Options) -> Result<(), String> {
+    let orders = options.orders.to_string();
     println!(
-        "| Mistake | Saved orders | Right repair: found | Moved gap: the same found again | \
+        "Up to {orders} orders for each file.\n\n| Mistake | Saved orders | Right repair: found | Moved gap: the same found again | \
          Moved gap: something else found | Moved gap: the file still fitted | Did not end |\n\
          |---|---|---|---|---|---|---|"
     );
@@ -422,7 +427,8 @@ fn repairs(options: &Options) -> Result<(), String> {
         for file in &files {
             let mut repeat = |variant: &str| {
                 let bug = format!("{}:{variant}", planted.name);
-                let ended = explore(&["--repeat", file, "--bug", &bug].map(str::to_owned), 120);
+                let args = ["--repeat", file, "--bug", &bug, "--runs", &orders];
+                let ended = explore(&args.map(str::to_owned), 120);
                 let ended = ended.map_err(|e| {
                     eprintln!("{file} with {bug}: {e}");
                     stopped += 1;
@@ -502,7 +508,7 @@ fn others(method: &str, options: &Options) -> Result<(), String> {
     let workers = if method == "real-time" { 4 } else { 1 };
     for planted in chosen(options) {
         // One search that is killed says nothing about the others.
-        let run = |variant: &str| -> (Vec<One>, u64) {
+        let run = |variant: &str, seeds: u64| -> (Vec<One>, u64) {
             let next = AtomicU64::new(1);
             let all = Mutex::new(Vec::new());
             thread::scope(|scope| {
@@ -510,7 +516,7 @@ fn others(method: &str, options: &Options) -> Result<(), String> {
                     scope.spawn(|| {
                         loop {
                             let seed = next.fetch_add(1, Ordering::Relaxed);
-                            if seed > options.seeds {
+                            if seed > seeds {
                                 break;
                             }
                             let bug = format!("{}{variant}", planted.name);
@@ -539,7 +545,10 @@ fn others(method: &str, options: &Options) -> Result<(), String> {
             });
             (ended.collect(), stopped)
         };
-        let ((mistake, stopped), (repair, stopped_too)) = (run(""), run(":fixed"));
+        let ((mistake, stopped), (repair, stopped_too)) = (
+            run("", options.seeds),
+            run(":fixed", options.seeds.min(REPAIR_SEEDS)),
+        );
         let mut shown: BTreeMap<&str, u64> = BTreeMap::new();
         for what in mistake.iter().filter_map(|one| one.what.as_deref()) {
             *shown.entry(what).or_default() += 1;
@@ -552,7 +561,7 @@ fn others(method: &str, options: &Options) -> Result<(), String> {
             .collect();
         let hits = mistake.iter().filter(|one| one.what.is_some());
         println!(
-            "| `{}` | {} of {} | {} | {:.1} | {} | {} | {} | {} | {} |",
+            "| `{}` | {} of {} | {} | {:.1} | {} | {} | {} of {} | {} | {} |",
             planted.name,
             found(&mistake),
             options.seeds,
@@ -561,6 +570,7 @@ fn others(method: &str, options: &Options) -> Result<(), String> {
             median(mistake.iter().map(|one| one.runs as f64).collect()),
             hung(&mistake),
             found(&repair),
+            options.seeds.min(REPAIR_SEEDS),
             hung(&repair),
             stopped + stopped_too
         );
