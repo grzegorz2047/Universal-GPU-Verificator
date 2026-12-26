@@ -30,10 +30,26 @@ const FAULTS: [(&str, Fault); 13] = [
     ("shared-memory", Fault::SharedMemory),
 ];
 
-fn main() -> Result<(), String> {
+fn main() -> std::process::ExitCode {
+    match draw() {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("{error}");
+            std::process::ExitCode::from(2)
+        }
+    }
+}
+
+fn draw() -> Result<(), String> {
     let mut args = std::env::args().skip(1);
-    let help = "draw_frames FILE [other-time] [other-machine] [other-order] [gaps] [scene N] [PASS FAULT]...";
-    let file = args.next().ok_or(help)?;
+    let words: Vec<&str> = FAULTS.iter().map(|(word, _)| *word).collect();
+    let help = format!(
+        "draw_frames FILE [other-time] [other-machine] [other-order] [gaps] [scene N] \
+         [PASS FAULT]...\nthe passes are {}\nthe faults are {}",
+        PASSES.join(", "),
+        words.join(", ")
+    );
+    let file = args.next().ok_or_else(|| help.clone())?;
     let (mut setup, mut recorder) = (Setup::new(1), Recorder::default());
     while let Some(word) = args.next() {
         match word.as_str() {
@@ -54,14 +70,9 @@ fn main() -> Result<(), String> {
                 let fault = args
                     .next()
                     .and_then(|fault| FAULTS.iter().find(|f| f.0 == fault));
-                let words: Vec<&str> = FAULTS.iter().map(|(word, _)| *word).collect();
                 let (Some(pass), Some((_, fault))) = (pass.filter(|p| *p < PASSES.len()), fault)
                 else {
-                    return Err(format!(
-                        "{help}\nthe passes are {}\nthe faults are {}",
-                        PASSES.join(", "),
-                        words.join(", ")
-                    ));
+                    return Err(help);
                 };
                 setup.faults.push((pass, *fault));
             }

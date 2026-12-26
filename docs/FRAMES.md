@@ -35,8 +35,8 @@ pass unnoticed. A complete example, with one frame:
 {"pass":"draw","frame":100,"name":"tone mapping","program":"p6","reads":[{"slot":"0","texture":"c"},{"slot":"1","texture":"b"},{"slot":"2","texture":"e"},{"slot":"3","empty":true}],"writes":[{"texture":"o","replaces":"all","content":{"pixels":2073600,"lowest":[0,0,0,1],"highest":[0.98,0.97,0.96,1],"mean":[0.38,0.37,0.35,1],"nan":[0,0,0,0],"infinite":[0,0,0,0],"negative":[0,0,0,0],"common":{"value":[0,0,0,1],"share":0.03},"neighbours":[0.012,0.012,0.011,0],"hash":"b3f0"}}]}
 ```
 
-There are four kinds of lines. The first line has `"ugv_frames":1` and, if you like, a `name`.
-The others are:
+There are four kinds of lines. The first line has `"ugv_frames":1` and, if you like, a `name`, and
+[`"repeats":true`](#files-that-promise-equal-bytes). The others are:
 
 ### A texture
 
@@ -69,7 +69,7 @@ the passes were submitted.
 | `frame` | the number of the frame; without it, the one of the pass before, and 0 at first |
 | `name` | optional |
 | `program` | a hash of what the application delivered, which is the same on both sides |
-| `built` | a hash of what really runs. It may differ, and is only shown |
+| `built` | a hash of what really runs. It may differ and blames nobody. It is shown, and used if both files [promise equal bytes](#files-that-promise-equal-bytes) |
 | `constants` | names with a number, a list of numbers, a text, `true` or `false` |
 | `programs` | for each program of the pass how often it ran |
 | `reads` | a list, see below. `[]` means that it reads nothing. Without the key, nobody knows, except for a `clear` |
@@ -121,48 +121,196 @@ function `ugv_frames::measure` computes all of this from rows of pixels.
 
 ## The report
 
-This is what the report on the example says, if in B one pixel of `light` is NaN. B is from a
-machine that draws at two thirds of the size, and has no names.
+This is the report on the example and [`bad.jsonl`](../crates/ugv-frames/tests/bad.jsonl), which
+comes from a machine that draws at two thirds of the size and gives no names. One pixel of `light`
+is NaN there.
 
 ```text
-A  good   1 frame, 6 passes
-B  bad    1 frame, 6 passes
+A  good: 1 frame, 6 passes
+B  bad: 1 frame, 6 passes
 
 FRAME 100
 
 HOW WELL THEY CAN BE COMPARED
-  passes: 6 of 6 matched, all of them certain (6 by program)
+  passes: 6 in A, 6 in B, 6 matched, 6 of them with certainty
+    how: 6 by program
   contents: 6 of 6 outputs are known on both sides
-  size: depth, colour, blurred, picture differ, such as 1920x1080 and 1280x720. Shares and the
-    relative area are compared there, and no hashes
-  scene: the same. Of 2 passes that depend on no other, 0 differ
+  size or format differs for 4 textures, so shares and the relative area are compared there, and no hashes
+    depth: 1920x1080 and 1280x720
+    colour: 1920x1080 and 1280x720
+    blurred: 960x540 and 640x360
+    picture: 1920x1080 and 1280x720
+  scene: of 3 passes that only get good inputs, 1 differs. One broken pass makes one of them differ, another scene most
 
 IT BEGINS HERE
-  pass 3 "light" (3 in B), matched by program
-    No input shows a difference, but the output does.
-                                  A             B             difference / tolerance
-    in  0  depth, from pass 2     no difference seen          0.1
-    in  1  shadow map, from 1     equal hash                  0
-    out 0  colour                 differs                     never within it
-             NaN, red             0             1             never within it
-             mean, red            0.41          0.409         0.1
-    What it could be: what really runs is another one (x77, y12). That is usual on another
-      machine, so it proves nothing. The program and the constants are equal.
+  pass 3 "light", matched by program
+      no input shows a difference, but the output does
+      in  0, depth, from pass 2 "depth": no difference seen, 0.0 x
+      in  1, shadow map, from pass 1 "shadow": equal hash
+      out output 0, colour: differs, never within it
+          NaN, share, red: 0 in A, 0.000001085 in B; never within it
+      what it could be: what really runs is another one: x77 in A, y12 in B. That is usual on another machine
 
-IT GETS MUCH WORSE HERE (suspicions, sorted; no verdict)
-  1. pass 5 "exposure" (5 in B), matched by program
-    One input differs in 1 of 2,073,600 pixels, the output in all of them.
-  2. pass 4 "blur" (4 in B), matched by program
-    NaN in 1 of 2,073,600 pixels of the input, and in 81 of 230,400 of the output.
-
-TOO LITTLE IS KNOWN
-  nowhere on the way to these passes
+IT GETS MUCH WORSE HERE (suspicions, the strongest first; no verdict)
+  1. pass 6 "tone mapping", matched by program
+      the output is one single colour in B, and no known input is
+      in  0, colour, from pass 3 "light": differs, never within it
+          NaN, share, red: 0 in A, 0.000001085 in B; never within it
+      in  1, blurred, from pass 4 "blur": differs, never within it
+          NaN, share, red: 0 in A, 0.0003516 in B; never within it
+      in  2, exposure, from pass 5 "exposure": differs, never within it
+          NaN, share, red: 0 in A, 1 in B; never within it
+      in  3, nothing: empty on both sides
+      out output 0, picture: differs, never within it
+          NaN, share, red: 0 in A, 1 in B; never within it
+          NaN, share, green: 0 in A, 1 in B; never within it
+          NaN, share, blue: 0 in A, 1 in B; never within it
+      not certain: 0 (colour) differs, too
+      not certain: 1 (blurred) differs, too
+      not certain: 2 (exposure) differs, too
+      what it could be: the file shows no reason. What is left is what it does not say: the state (blending, tests, samplers, viewport), or what really runs
+  2. pass 5 "exposure", matched by program
+      values that are not finite: 921600 times as many of the output as of the inputs
+      in  0, colour, from pass 3 "light": differs, never within it
+          NaN, share, red: 0 in A, 0.000001085 in B; never within it
+      out output 0, exposure: differs, never within it
+          NaN, share, red: 0 in A, 1 in B; never within it
+      not certain: 0 (colour) differs, too
+      what it could be: the file shows no reason. What is left is what it does not say: the state (blending, tests, samplers, viewport), or what really runs
+  3. pass 4 "blur", matched by program
+      values that are not finite: 324 times as many of the output as of the inputs
+      in  0, colour, from pass 3 "light": differs, never within it
+          NaN, share, red: 0 in A, 0.000001085 in B; never within it
+      out output 0, blurred: differs, never within it
+          NaN, share, red: 0 in A, 0.0003516 in B; never within it
+      not certain: 0 (colour) differs, too
+      what it could be: the file shows no reason. What is left is what it does not say: the state (blending, tests, samplers, viewport), or what really runs
 
 NOT CHECKED
-  - `e` of the last frame is read by pass 5, and nobody describes it: the file begins later
-  - whether another program or constant is wrong or meant to be different
-  - ...
+  - 3 more outputs differ and may only pass on an earlier difference
+  - 1 read could not be compared, as the files do not say where it comes from
 
-TOLERANCE (a guess; two correct frames differ, too)
-  ...
+TOLERANCE (a guess: two correct frames differ, too. "2 x" is twice as much)
+  mean=0.07 grid=0.06 cell=0.3 shift=0.25 extreme=0.5 neighbours=0.3 share=0.2 level=0.02
+  Change it with --tolerance NAME=NUMBER; docs/FRAMES.md says what they mean. A value that is not
+  finite is never within it if the other side has none.
+
+LIMITS
+  - it knows only what the files say. A read that a file forgets to mention is not noticed
+  - a fault that is within the tolerance is not seen where it begins, but perhaps where it grows
+  - it says where the pictures part, and not whether the code or the data is wrong
+  - work on several queues at the same time is read as if it was one after the other
+  - what a pass did between two contents, such as a single draw, is not visible
 ```
+
+`3.2 x` means 3.2 times the tolerance. `--json FILE` writes the same with all matches and more
+figures. The exit status is 0 if there is a report, whatever it says, and 2 if a file is refused or
+less than a fifth of the passes can be matched.
+
+`ugv frames check FILE` lists what is odd in one file alone: values that are not finite, outputs in
+one single colour, and reads of something that was never written. These are hints, not faults.
+
+## How it decides
+
+**Matching.** Handles are never compared. Passes belong together by their name; without one by
+`program`, then by the kind of pass and the formats of its outputs, then by the kind alone. If
+several are alike, those that certainly read from or write for the same matched passes, or that
+write to the same part of a texture, belong together. If that does not tell them apart, they are
+one group and get one verdict. The report says how each match was made. Without a name and a
+program, a match is certain only if its neighbours confirm it.
+
+**What a pass depends on.** Each read is followed back to the writes that it can see. A pass and
+everything that feeds it through the last frame are one unit, a loop.
+
+**It begins here** needs all of this:
+
+* the output differs by at least 1.5 times the tolerance, or goes to another place,
+* the lists of reads are complete on both sides, every input is described and known, and none of
+  them differs by more than 0.7 of the tolerance,
+* the match is certain,
+* no pass before it is under suspicion.
+
+If an input is the same, but A and B read it from different passes, or a slot is empty, or the
+memory was overwritten in between, that is no difference of the input. It is the reason that the
+report gives.
+
+**It gets much worse here** lists passes that miss one of these conditions, or whose output differs
+far more than each input or in a way that no input does.
+
+**Another scene.** The report counts the passes that only get good inputs. One broken pass makes
+one of them differ. If at least three differ, and at least half of all, this is another scene, and
+no pass is blamed. If something differs and no known output is the same on both sides, nobody can
+tell, and no pass is blamed either; only the range and what to record next remain. A clear, a single
+pixel and one single colour do not count as the same, because they look alike in many scenes. If
+you know that it is the same scene, use `--same-scene`.
+
+**Loops.** What a loop got from its own last turn does not explain anything. If all else that enters
+it is the same, the damage begins in it.
+
+### The tolerance
+
+Two correct frames differ, too. The numbers were chosen on pairs of the test renderer, and are
+guesses for any other program. Change them with `--tolerance cell=0.4`, as often as you like.
+"Spread" is the distance between the lowest and the highest cell of the grid or, without a grid,
+between the lowest and the highest value.
+
+| Name | Default | What may differ by how much |
+|---|---|---|
+| `mean` | 0.07 | the mean, as a part of the spread |
+| `grid` | 0.06 | the cells of the grid on average, as a part of the spread |
+| `cell` | 0.3 | the worst cell, as a part of the spread |
+| `shift` | 0.25 | how far the picture may have moved, as a part of a cell. The two above count only what is left after that |
+| `extreme` | 0.5 | the lowest and the highest value, as a part of the distance between them |
+| `neighbours` | 0.3 | the difference between neighbours, as a part of the larger one |
+| `share` | 0.2 | shares of pixels: the most frequent value, negative values, and values that are not finite if both sides have some |
+| `level` | 0.02 | is added to all but the shares: a part of the mean |
+
+NaN and infinite values are never within the tolerance if the other side has none.
+
+### Files that promise equal bytes
+
+Two runs of the same program on the same machine often give the same bytes. Then even a difference
+that no figure shows is a trace. But the bytes also change with the time or the seed of a noise,
+and a file may not list those. So this is used only if **both** files say `"repeats":true` in their
+first line: whatever changes the bytes between two runs, apart from a fault, is listed as a constant
+or as something from outside. If then the same is `built` everywhere, with the same constants, sizes
+and formats, every other byte counts as a difference.
+
+Do not write it if you are not sure. Without it, faults that change little are missed; with a wrong
+promise, a correct pass can be named.
+
+## How well it works
+
+Measured with a small renderer in [the tests](../crates/ugv-frames/tests/renderer/mod.rs): 22 passes
+in each of two frames, with a shadow atlas, depth, light, fog, a blur that uses one program six
+times, exposure and smoothing over frames, and tone mapping. No data from a real program was used, so
+**these numbers say nothing about yours**. The tolerances were chosen on other scenes than those that
+are counted here.
+
+@@TABLES@@
+
+## What it cannot see
+
+* It knows only what the files say. If a file lists what the program intended to read, and not what
+  it really read, the report can still name the pass, but not the reason.
+* A difference within the tolerance is not seen where it begins, but perhaps where it grows.
+* It says where the pictures part, and not whether the code or the data is wrong.
+* Work on several queues at the same time is read as if it was one after the other.
+* `measure` knows six formats: `r8`, `rgba8`, `rgb10a2`, `r11g11b10f`, `rgba16f` and `r32f`. For others,
+  compute the figures yourself.
+
+## Try it
+
+```bash
+cargo run --release -p ugv-frames --example draw_frames -- good.jsonl
+```
+
+```bash
+cargo run --release -p ugv-frames --example draw_frames -- bad.jsonl other-machine blur dots
+```
+
+```bash
+cargo run --release -p ugv-cli -- frames compare good.jsonl bad.jsonl
+```
+
+`draw_frames` without anything else lists the passes, the faults and the other differences.

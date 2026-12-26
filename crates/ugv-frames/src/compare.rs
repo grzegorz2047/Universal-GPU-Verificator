@@ -285,12 +285,11 @@ fn judge(
         }
     }
     let [beginnings, bad] = report.beginnings;
-    let witness = |i: usize| all.facts[i].good() && all.kind(first + i) != Kind::Clear;
     report.scene = if options.same_scene || report.differ == 0 {
         Scene::Same
     } else if bad >= BEGINNINGS && bad * 2 >= beginnings {
         Scene::Another
-    } else if !(0..all.facts.len()).any(witness) {
+    } else if !all.frame.witness() {
         Scene::NotKnown
     } else {
         Scene::Same
@@ -306,6 +305,7 @@ fn judge(
     if report.scene == Scene::NotKnown {
         report.begins.clear();
         report.worse.clear();
+        all.without_witness(&verdicts, &mut report);
     }
     all.unchecked(&mut report);
     report
@@ -908,6 +908,37 @@ impl Judge<'_, '_> {
             report.unchecked.push(format!(
                 "{explained} more outputs differ and may only pass on an earlier difference"
             ));
+        }
+    }
+
+    /// If nobody knows whether it is the same scene, passes that would be named otherwise are
+    /// ranges. An output that does not depend on them can tell.
+    fn without_witness(&self, verdicts: &[Verdict], report: &mut FrameReport) {
+        for (unit, _) in self.units.iter().zip(verdicts).filter(|(_, v)| v.begins) {
+            let mut after: BTreeSet<usize> = unit.nodes.iter().copied().collect();
+            let nodes = self.frame.first..self.frame.nodes.len();
+            // The units have the order in which they depend on each other.
+            for other in &self.units {
+                let needs = |n: &usize| !self.facts(*n).before.is_disjoint(&after);
+                if other.nodes.iter().any(needs) {
+                    after.extend(&other.nodes);
+                }
+            }
+            let known = |n: &usize| self.facts(*n).output().ratio().is_some();
+            let open = nodes.filter(|n| !after.contains(n) && !known(n));
+            let next = open.take(NEXT).map(|n| Next {
+                pass: self.frame.names(n),
+                reads: false,
+            });
+            let between: Vec<PassNames> = unit.nodes.iter().map(|n| self.frame.names(*n)).collect();
+            report.ranges.push(Range {
+                last_good: None,
+                first_bad: between[0].clone(),
+                next: next.collect(),
+                between,
+                earlier: Vec::new(),
+                doubts: vec!["it is not known whether both show the same scene".to_owned()],
+            });
         }
     }
 

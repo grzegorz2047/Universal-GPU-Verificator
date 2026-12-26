@@ -327,13 +327,17 @@ fn frame(text: &mut String, frame: &FrameReport) {
         for shape in frame.other_shape.iter().take(LISTED) {
             let _ = writeln!(text, "    {shape}");
         }
+        if let Some(more) = frame.other_shape.len().checked_sub(LISTED + 1) {
+            let _ = writeln!(text, "    and {} more", more + 1);
+        }
     }
     let [beginnings, bad] = frame.beginnings;
     let _ = writeln!(
         text,
-        "  scene: of {} that only get{} good inputs, {bad} differ{}",
+        "  scene: of {} that only get{} good inputs, {bad} differ{}{}",
         count(beginnings, "pass", "passes"),
         if beginnings == 1 { "s" } else { "" },
+        if bad == 1 { "s" } else { "" },
         if frame.scene == Scene::Another {
             ""
         } else {

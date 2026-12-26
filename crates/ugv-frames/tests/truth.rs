@@ -4,6 +4,7 @@ mod renderer;
 
 use renderer::pixels::hash;
 use renderer::record::Recorder;
+use renderer::unforeseen::NAMES;
 use renderer::{Fault, PASSES, Run, Setup, render, render_like};
 use std::collections::BTreeMap;
 use std::sync::Mutex;
@@ -464,14 +465,14 @@ fn record_next(seeds: std::ops::Range<u64>) {
 }
 
 /// Chosen by the caller, as in `SEEDS=0..3`, to look for better tolerances. The seeds that count
-/// begin at 1000.
+/// begin at 2000.
 fn seeds(count: u64) -> std::ops::Range<u64> {
     let given = std::env::var("SEEDS").ok();
     let given = given.map(|text| {
         let (from, to) = text.split_once("..").expect("SEEDS=0..3");
         from.parse().unwrap()..to.parse().unwrap()
     });
-    given.unwrap_or(1000..1000 + count)
+    given.unwrap_or(2000..2000 + count)
 }
 
 fn tables(scenes: u64) {
@@ -489,6 +490,19 @@ fn correct_pairs(pairs: u64) {
 fn other_scenes(pairs: u64) {
     for told in TOLD {
         another_scene(told, seeds(pairs));
+    }
+}
+
+/// Faults that somebody planted who did not know the comparison. It was finished before they were
+/// tried, and nothing was changed because of them. A wrong pass is counted here, and is no failure
+/// of the test, so that the table stays what it is: one was named in scene 1002. That is also why
+/// it still uses the scenes of the first try.
+fn unforeseen() {
+    for told in TOLD {
+        for (number, name) in NAMES.iter().enumerate() {
+            println!("{name}");
+            table(told, 1000..1003, &[Fault::Unforeseen(number)]);
+        }
     }
 }
 
@@ -523,6 +537,12 @@ fn recording_what_the_report_asks_for_leads_to_the_pass() {
 #[ignore = "takes minutes"]
 fn full_tables() {
     tables(5);
+}
+
+#[test]
+#[ignore = "takes minutes"]
+fn full_unforeseen() {
+    unforeseen();
 }
 
 #[test]

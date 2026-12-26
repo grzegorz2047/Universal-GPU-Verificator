@@ -238,6 +238,23 @@ impl<'a> Frame<'a> {
         self.sides.iter().all(|side| side.repeats)
     }
 
+    /// Whether something was drawn that is the same on both sides and could show another scene. A
+    /// clear, a single pixel and one single colour look alike in many scenes.
+    pub fn witness(&self) -> bool {
+        let passes = self.nodes[self.first..].iter().flat_map(|node| &node.b);
+        let drawn = passes.filter(|pass| self.pass(1, **pass).kind != Kind::Clear);
+        let mut writes =
+            drawn.flat_map(|b| (0..self.pass(1, *b).writes.len()).map(move |i| (*b, i)));
+        writes.any(|(b, i)| {
+            let content = self.pass(1, b).writes[i].content.as_ref();
+            let flat = content.is_some_and(|content| {
+                let one = content.common.as_ref();
+                content.pixels == Some(1) || one.is_some_and(|common| common.share >= 1.0)
+            });
+            !flat && self.contents.get(&(b, i)).is_some_and(State::clean)
+        })
+    }
+
     fn direct(&self, a: Source, b: Source) -> State {
         self.compare(self.located(0, a), self.located(1, b))
     }
