@@ -37,6 +37,28 @@ fn build(compiler: Compiler, vma: PathBuf) -> PathBuf {
 /// README of the example says why this one hides. It is not made easier to find.
 const RARE: [&str; 1] = ["freed-after-coming-back"];
 
+/// How often each mistake was found, and in how many seeds, as the README of the example says it
+/// in its table.
+fn found_in_the_readme() -> (u64, Vec<(String, u64)>) {
+    let readme = root().join("examples/attach-vma/README.md");
+    let readme = std::fs::read_to_string(readme).unwrap();
+    let mut lines = readme.lines().skip_while(|l| *l != "## The mistakes");
+    let row = |line: &str| {
+        let cells = line.trim().trim_matches('|').split('|');
+        let cells: Vec<String> = cells
+            .map(|c| c.trim_matches([' ', '*', '`']).into())
+            .collect();
+        (cells[0].clone(), cells.last().unwrap().clone())
+    };
+    let (first, last) = row(lines.find(|l| l.starts_with('|')).unwrap());
+    assert_eq!(first, "Mistake");
+    let seeds = last.strip_prefix("Found in ");
+    let seeds = seeds.and_then(|s| s.strip_suffix(" seeds")).unwrap();
+    let rows = lines.skip(1).take_while(|l| l.starts_with('|')).map(row);
+    let rows = rows.map(|(name, found)| (name, found.parse().unwrap()));
+    (seeds.parse().unwrap(), rows.collect())
+}
+
 #[test]
 fn a_cache_on_a_foreign_allocator() {
     let Some(vma) = vma() else {
@@ -106,14 +128,19 @@ fn check(result: &Value) {
         assert_eq!(rule["runs_checked"], expected, "{rule}");
     }
 
+    let (all_seeds, in_the_readme) = found_in_the_readme();
+    let mut found = Vec::new();
     let mut rare = Vec::new();
     for bug in list(&result["bugs"]) {
         let (caught, seeds) = (number(&bug["caught"]), number(&bug["seeds"]));
         eprintln!("{}: {caught} of {seeds} seeds", bug["name"]);
         assert!(caught > 0 && bug["stopped"] == 0, "{bug:#}");
+        assert_eq!(seeds, all_seeds, "the seeds of the table in the README");
+        found.push((bug["name"].as_str().unwrap().to_owned(), caught));
         if caught * 100 < seeds * 80 {
             rare.push(bug["name"].clone());
         }
     }
     assert_eq!(rare, RARE);
+    assert_eq!(found, in_the_readme, "the table in the README");
 }
