@@ -258,6 +258,13 @@ snapshot stood behind that input. With threads held up there, dead memory at a s
 differed now and then, by up to 0.94 MiB. The live run now asks again. Each of these has a
 test that fails without the fix.
 
+A fourth gap could only be seen by code that clears memory with a copy of its own. A step was
+recorded with one time, and the fences stood still from the first look of the step on. A fence
+that passed in between was seen by the live step. If no submission of the application ended
+with it, no record told the replay. Now it is the same moment, and the test
+`a_fence_that_passes_before_the_first_look_of_a_step_is_not_seen_by_the_step` puts a fence there
+each time.
+
 **What cannot be compared exactly**, also for code that records its inputs:
 
 * Code that clears memory with a copy of its own and gives the memory back before other work

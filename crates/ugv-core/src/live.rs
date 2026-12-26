@@ -25,7 +25,7 @@ use ugv_trace::{
 };
 
 /// What a live run did, besides the recording.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LiveSummary {
     /// The measured duration.
     pub duration_ns: Nanos,
@@ -35,6 +35,9 @@ pub struct LiveSummary {
     /// The sequence number with which the shutdown began. The application did nothing any
     /// more, and the last maintenance step was over.
     pub shutdown_seq: u64,
+    /// Every fence that was reached. A recording only has those that end a submission of the
+    /// application. The sequence number is the one of the record that came next.
+    pub fences: Vec<Event>,
 }
 
 /// The time since this clock was made.
@@ -101,6 +104,7 @@ struct Tap<W: Write + Send + 'static> {
     logged: Count,
     /// Held while the code records an input, and while a snapshot is recorded.
     logging: Mutex<()>,
+    fences: Mutex<Vec<Event>>,
 }
 
 #[derive(Default)]
@@ -217,6 +221,12 @@ impl<W: Write + Send + 'static> Observer for Tap<W> {
                 at_ns,
                 ..
             }) => {
+                let mut fences = self.fences.lock().unwrap_or_else(PoisonError::into_inner);
+                fences.push(Event {
+                    seq: self.recorder.next_seq(),
+                    ..event.clone()
+                });
+                drop(fences);
                 let mut list = self.submissions(queue);
                 while list.running.front().is_some_and(|(p, ..)| *p <= point) {
                     let Some((_, submission, since)) = list.running.pop_front() else {
@@ -333,6 +343,7 @@ pub fn run_and_record<W: Write + Send + 'static>(
         last_step: AtomicU64::new(0),
         logged: Count::default(),
         logging: Mutex::default(),
+        fences: Mutex::default(),
     });
     let journal = Arc::new(Journal::new(clock.clone(), vec![tap.clone()]));
     let backend = Arc::new(FakeBackend::new(
@@ -354,13 +365,15 @@ pub fn run_and_record<W: Write + Send + 'static>(
         inputs: InputLog::new({
             let (tap, clock, backend) = (tap.clone(), clock.clone(), backend.clone());
             Arc::new(move |input| {
-                let logging = tap.logging();
+                let _logging = tap.logging();
                 tap.logged.add(input);
-                tap.record(clock.now(), input);
-                drop(logging);
-                if *input == Input::Maintenance {
-                    backend.fix_fences(true);
-                }
+                let step = *input == Input::Maintenance;
+                let now = if step {
+                    backend.fix_fences()
+                } else {
+                    clock.now()
+                };
+                tap.record(now, input);
             })
         }),
     });
@@ -407,6 +420,7 @@ pub fn run_and_record<W: Write + Send + 'static>(
             duration_ns: end,
             records_inputs: announced,
             shutdown_seq,
+            fences: std::mem::take(&mut *tap.fences.lock().unwrap_or_else(PoisonError::into_inner)),
         })
     } else {
         Err(WrongInputLog {
@@ -504,11 +518,11 @@ impl<W: Write + Send + 'static> Live<'_, W> {
             self.clock.sleep_until(step * config.step_ns);
             self.handed.add(&Input::Maintenance);
             if !self.subject.records_inputs() {
-                self.tap.record(self.clock.now(), &Input::Maintenance);
-                self.backend.fix_fences(true);
+                self.tap
+                    .record(self.backend.fix_fences(), &Input::Maintenance);
             }
             self.subject.maintain();
-            self.backend.fix_fences(false);
+            self.backend.free_fences();
             // A replay decides by the recorded beginning of the step, too. The end
             // can be past the mark in a step that began before it.
             if self.tap.last_step.load(Ordering::SeqCst) >= snapshots * config.snapshot_ns {

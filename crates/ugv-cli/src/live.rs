@@ -3,6 +3,7 @@
 use crate::report::mib;
 use crate::{Checker, Deviation, Limits, Tolerance, largest_difference};
 use serde::Serialize;
+use std::collections::BTreeMap;
 use std::fmt::{self, Write as _};
 use std::io;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -41,6 +42,8 @@ pub struct LiveRun {
     records_inputs: bool,
     /// From this record on, the code gave everything back.
     shutdown_seq: u64,
+    /// Every fence that was reached, with the sequence number of the next record.
+    fences: Vec<Event>,
 }
 
 /// How a replay compares with the live run that it repeats.
@@ -82,6 +85,11 @@ pub struct FirstDifference {
     pub live: Vec<String>,
     /// The same for the replay and its decision in that place.
     pub replayed: Vec<String>,
+    /// For each queue, the last two fences that the live run had reached there, and the next
+    /// one, marked `+`. Also those that no record tells of.
+    pub live_fences: Vec<String>,
+    /// The same for the replay.
+    pub replayed_fences: Vec<String>,
 }
 
 /// So many lines before and after a difference.
@@ -100,6 +108,32 @@ fn around<T>(
     let mark = |i| if Some(i) == place { ">" } else { " " };
     let lines = lines.map(|(i, one)| format!("{} {}", mark(i), line(one)));
     lines.collect()
+}
+
+/// Of each queue, the last two fences before a place and the one after it.
+fn fences_around(before: &[&Event], after: &[&Event]) -> Vec<String> {
+    let queue = |event: &Event| match event.what {
+        Observed::Op(BackendOp::FenceReached { queue, .. }) => Some(queue),
+        _ => None,
+    };
+    let mut lines = Vec::new();
+    for (mark, count, events) in [
+        (" ", 2, before.iter().rev().collect::<Vec<_>>()),
+        ("+", 1, after.iter().collect()),
+    ] {
+        let mut seen = BTreeMap::new();
+        for event in events {
+            let Some(queue) = queue(event) else { continue };
+            let seen: &mut u32 = seen.entry(queue).or_default();
+            *seen += 1;
+            if *seen <= count {
+                let text = line(event.seq, event.at_ns, &format!("{:?}", event.what));
+                lines.push((event.at_ns, queue, format!("{mark} {text}")));
+            }
+        }
+    }
+    lines.sort();
+    lines.into_iter().map(|(_, _, line)| line).collect()
 }
 
 fn line(seq: u64, at_ns: Nanos, what: &str) -> String {
@@ -186,6 +220,7 @@ impl LiveRun {
             file,
             records_inputs: summary.records_inputs,
             shutdown_seq: summary.shutdown_seq,
+            fences: summary.fences,
         })
     }
 
@@ -243,7 +278,14 @@ impl LiveRun {
         let finish = format!("{:?}", Stage::Finish);
         all.insert(shutdown, (self.shutdown_seq, at_ns, finish));
         let place = live.map(|seq| all.partition_point(|r| r.0 < seq));
+        let live_place = live.unwrap_or(self.shutdown_seq);
+        let live_fences: Vec<&Event> = self.fences.iter().collect();
+        let passed = live_fences.partition_point(|e| e.seq <= live_place);
+        let (before, after) = notes.split_at(replayed.unwrap_or(end));
+        let [before, after] = [before, after].map(|notes| notes.iter().collect::<Vec<_>>());
         FirstDifference {
+            live_fences: fences_around(&live_fences[..passed], &live_fences[passed..]),
+            replayed_fences: fences_around(&before, &after),
             live: around(&all, place, shutdown, |(seq, at, what)| {
                 line(*seq, *at, what)
             }),
@@ -353,9 +395,16 @@ impl LiveRun {
 
 impl fmt::Display for FirstDifference {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        for (name, lines) in [("live run", &self.live), ("replay", &self.replayed)] {
+        for (name, lines, fences) in [
+            ("live run", &self.live, &self.live_fences),
+            ("replay", &self.replayed, &self.replayed_fences),
+        ] {
             writeln!(f, "  the first difference in the {name} (`>`):")?;
             for line in lines {
+                writeln!(f, "    {line}")?;
+            }
+            writeln!(f, "  the fences around it in the {name} (`+`: later):")?;
+            for line in fences {
                 writeln!(f, "    {line}")?;
             }
         }

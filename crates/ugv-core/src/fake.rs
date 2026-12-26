@@ -105,8 +105,6 @@ type QueuePlaces = Vec<(QueueId, u64)>;
 enum Sight {
     /// All until now.
     Now,
-    /// All until now, and later calls the same ones.
-    Fix,
     /// Those until then.
     Fixed(Nanos),
 }
@@ -242,11 +240,21 @@ impl FakeBackend {
         self.lock().run_until(now, &self.journal);
     }
 
-    /// From the next call on, no further fence is reached until this is switched off or
-    /// the code waits for one. In a run in real time, a maintenance step then sees the
-    /// same fences at each of its looks, as in a replay, where a step takes no time.
-    pub(crate) fn fix_fences(&self, on: bool) {
-        self.lock().sight = if on { Sight::Fix } else { Sight::Now };
+    /// From now on, no further fence is reached until [`free_fences`](Self::free_fences) or
+    /// until the code waits for one. In a run in real time, a maintenance step then sees the
+    /// same fences at each of its looks, as in a replay, where a step takes no time. Returns
+    /// the time of the last fence that it can see, which has to be the recorded beginning of
+    /// the step: the replay lets it see all fences until then.
+    pub(crate) fn fix_fences(&self) -> Nanos {
+        let mut state = self.lock();
+        let now = self.clock.now();
+        state.sight = Sight::Fixed(now);
+        now
+    }
+
+    /// Time goes on for the fences.
+    pub(crate) fn free_fences(&self) {
+        self.lock().sight = Sight::Now;
     }
 
     /// From now on, time goes on while the code asks for fences without news. In a replay
@@ -352,10 +360,7 @@ impl State {
         q.ok_or(invalid("unknown queue"))
     }
 
-    fn sight(&mut self, now: Nanos) -> Nanos {
-        if let Sight::Fix = self.sight {
-            self.sight = Sight::Fixed(now);
-        }
+    fn sight(&self, now: Nanos) -> Nanos {
         match self.sight {
             Sight::Fixed(seen) => seen,
             _ => now,
