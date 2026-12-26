@@ -23,6 +23,10 @@ const SLOW: f64 = 0.5;
 const SLOW_STEPS: usize = 4;
 const LOW: f64 = 0.2;
 
+/// Lines with all parts are enough if there is one for so many values of the part that has the
+/// fewest.
+const COMPLETE: usize = 10;
+
 /// Parts may be larger than their whole by this part of the budget, as not all figures are
 /// measured at the same moment.
 const EXCESS: f64 = 0.005;
@@ -69,8 +73,8 @@ fn worked_out(series: &Series, value: impl Fn(&Sample, f64) -> Option<f64>) -> S
 }
 
 /// What the parts leave over of their whole, against the time. Only lines with all of them count,
-/// as between two values of a part, it could have been anything. Nothing if most lines do not have
-/// all of them.
+/// as between two values of a part, it could have been anything. Nothing if there are too few of
+/// these lines.
 fn rest(run: &Run, whole: &Series, parts: &[&Series]) -> Option<Curve> {
     let mut rest = Vec::new();
     let mut passed = vec![0; parts.len()];
@@ -102,7 +106,7 @@ fn rest(run: &Run, whole: &Series, parts: &[&Series]) -> Option<Curve> {
     let count = |samples: &[Sample]| samples.iter().filter(|s| s.value.is_some()).count();
     let rarest = parts.iter().map(|part| count(&part.samples)).min();
     let all = count(&whole.samples).min(rarest.unwrap_or(usize::MAX));
-    if count(&rest) == 0 || 2 * count(&rest) < all {
+    if count(&rest) == 0 || COMPLETE * count(&rest) < all {
         return None;
     }
     let rest = Series {
@@ -119,7 +123,7 @@ fn rest(run: &Run, whole: &Series, parts: &[&Series]) -> Option<Curve> {
     })
 }
 
-/// The same with values between two samples, if most lines do not have all of them.
+/// The same with values between two samples.
 fn rest_between(run: &Run, whole: &Series, parts: &[&Series]) -> Curve {
     let parts: Vec<Curve> = parts
         .iter()

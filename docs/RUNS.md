@@ -302,9 +302,9 @@ much more is in use after each step.
   would be more than ten times as far away as what is known, or if the run already got further than
   the whole interval.
 
-What is **without a name** is worked out only in lines that have a value for every part, if most
-lines are like that. A part that is written less often makes it known less often, too. If the
-figures are mostly in lines of their own, the values between two of them count instead.
+What is **without a name** is worked out only in lines that have a value for every part. A part that
+is written less often makes it known less often, too. If there are hardly any such lines, less than
+one for ten values of the part that has the fewest, the values between two lines count instead.
 
 **If the budget of an earlier run had another size,** the report says so. What counts then is where
 that run reached the limit of *this* run. If it never did, it only lasted at least that long. If the
