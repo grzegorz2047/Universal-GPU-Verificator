@@ -90,3 +90,40 @@ fn orders_of_an_earlier_table_are_not_counted() {
     let text = String::from_utf8(output.stdout).unwrap();
     assert!(text.contains("this is not a saved order"), "{text}");
 }
+
+/// Every program is this one here, and it does not know the configurations of three of them.
+#[test]
+fn a_search_that_fails_does_not_end_the_table_about_correct_code() {
+    let dir = dir("programs").join("here");
+    std::fs::create_dir_all(&dir).unwrap();
+    let place = |name: &str| dir.join(format!("{name}{}", std::env::consts::EXE_SUFFIX));
+    let own = place("order-mistakes");
+    for name in [
+        "ugv",
+        "order-mistakes",
+        "attach-gpu-alloc",
+        "attach-regions",
+    ] {
+        std::fs::copy(env!("CARGO_BIN_EXE_order-mistakes"), place(name)).unwrap();
+    }
+    std::fs::copy(&own, place("../attach-vma")).unwrap();
+    let mut command = Command::new(own);
+    let output = command.args(["table", "no-alarms", "--seeds", "2", "--orders", "20"]);
+    let output = output.output().unwrap();
+    let text = String::from_utf8(output.stdout).unwrap();
+    let failed = |name: &str| {
+        let row = text.lines().find(|l| l.starts_with(&format!("| {name} |")));
+        let row = row.unwrap_or_else(|| panic!("{name} is missing: {text}"));
+        row.split('|').nth_back(2).unwrap().trim().to_owned()
+    };
+    assert_eq!(failed("copy without a mistake"), "0");
+    for name in ["attach-gpu-alloc", "attach-regions", "attach-vma"] {
+        assert_eq!(failed(name), "4", "{text}");
+    }
+    assert_eq!(output.status.code(), Some(2));
+    let errors = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        errors.contains("12 searches did not come to their end"),
+        "{errors}"
+    );
+}

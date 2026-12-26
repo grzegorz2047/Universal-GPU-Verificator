@@ -286,6 +286,7 @@ fn no_alarms(options: &Options) -> Result<(), String> {
     let here = here.parent().unwrap_or(&here);
     let mut pairs: BTreeMap<String, BTreeMap<&str, u64>> = BTreeMap::new();
     let mut alarms = Vec::new();
+    let mut without_reuse = Vec::new();
     let mut all_failures = Failures::default();
     for (name, file, configs, rules) in CORRECT {
         let file = here.join(format!("{file}{}", std::env::consts::EXE_SUFFIX));
@@ -369,9 +370,7 @@ fn no_alarms(options: &Options) -> Result<(), String> {
         );
         all_failures.join(failures);
         if reused == 0 {
-            return Err(format!(
-                "{name} never used memory again, so this says nothing"
-            ));
+            without_reuse.push(name);
         }
     }
     println!(
@@ -391,10 +390,17 @@ fn no_alarms(options: &Options) -> Result<(), String> {
     if !alarms.is_empty() {
         return Err(format!("something was found in: {}", alarms.join("; ")));
     }
-    match all_failures.killed + all_failures.status_2.len() {
-        0 => Ok(()),
-        n => Err(format!("{n} searches did not come to their end")),
+    let failed = all_failures.killed + all_failures.status_2.len();
+    if failed > 0 {
+        return Err(format!("{failed} searches did not come to their end"));
     }
+    if !without_reuse.is_empty() {
+        let names = without_reuse.join(", ");
+        return Err(format!(
+            "no memory was used again, so this says nothing: {names}"
+        ));
+    }
+    Ok(())
 }
 
 fn median(mut all: Vec<f64>) -> f64 {
