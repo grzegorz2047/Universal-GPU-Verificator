@@ -430,23 +430,24 @@ const SETS: [Programs; 4] = [
     },
 ];
 
-/// Seeds that nobody had looked at begin so much later.
-const UNSEEN: u64 = 1_280_000;
+/// Seeds that nobody had looked at begin so much later. The first ones decided before the last
+/// change of the command, the others after it. docs/RUNS.md has their table.
+const UNSEEN: [u64; 2] = [640_000, 1_280_000];
 
-/// They were run once with 2,000 programs each, after the last change of the command, and decided
-/// how well it works. docs/RUNS.md has the table.
-const FRESH: [Programs; 2] = [
-    Programs {
-        name: "fresh programs of the kinds that decided first",
-        first: apart2::FIRST + UNSEEN,
-        ..SETS[2]
-    },
-    Programs {
-        name: "fresh programs that take most at the beginning",
-        first: early::FIRST + UNSEEN,
-        ..SETS[3]
-    },
-];
+const fn fresh(later: u64) -> [Programs; 2] {
+    [
+        Programs {
+            name: "fresh programs of the kinds that decided first",
+            first: apart2::FIRST + later,
+            ..SETS[2]
+        },
+        Programs {
+            name: "fresh programs that take most at the beginning",
+            first: early::FIRST + later,
+            ..SETS[3]
+        },
+    ]
+}
 
 /// Prints how well each method finds the ends of these programs, and gives back what is not as it
 /// should be. So all tables are there, whatever they say.
@@ -544,10 +545,22 @@ fn the_command_next_to_the_trivial_methods() {
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
-/// With 2,000 programs, these decided after the last change of the command, and nothing failed.
+/// With 2,000 programs, these decided before the last change of the command.
 #[test]
 fn the_fresh_programs() {
-    let wrong: Vec<String> = FRESH.iter().flat_map(|set| compare(set, 400)).collect();
+    let sets = fresh(UNSEEN[0]);
+    let wrong: Vec<String> = sets.iter().flat_map(|set| compare(set, 400)).collect();
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// These decided after it, and nothing failed. Of the first 400 of them, too few have no earlier
+/// run: the line is better at its worst there in 2 of 12 rows, where five programs decide. So all
+/// 2,000 are asked.
+#[test]
+#[ignore = "takes long without --release; the CI runs it"]
+fn the_programs_that_decided_last() {
+    let sets = fresh(UNSEEN[1]);
+    let wrong: Vec<String> = sets.iter().flat_map(|set| compare(set, 2_000)).collect();
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 

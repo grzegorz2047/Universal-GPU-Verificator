@@ -52,6 +52,8 @@ jobs:
         run: cargo test -p ugv-core --no-default-features --locked
       - name: Build
         run: cargo build --release --workspace --locked
+      - name: How well a forecast finds the end, with the programs that decided last
+        run: cargo test --release -p ugv-runs --test forecast --locked -- --ignored
       - name: Calibrate the harness with the reference implementation
         run: ./target/release/ugv calibrate --json calibrate.json --live-recording live-reference.ugv
       - name: Check the two attached examples
