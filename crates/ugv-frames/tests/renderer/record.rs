@@ -55,6 +55,9 @@ pub struct Recorder {
     pub order: u64,
     /// What really runs is different on another machine.
     pub machine: &'static str,
+    /// Whether the file lists the constants, and promises that nothing else changes the bytes.
+    pub constants: bool,
+    pub repeats: bool,
     /// If this is not 0, nine of ten passes do not list all reads, and one output of ten is
     /// measured, and the last one of each frame.
     pub gaps: u64,
@@ -70,6 +73,8 @@ impl Default for Recorder {
             names: true,
             order: 0,
             machine: "m1",
+            constants: true,
+            repeats: true,
             gaps: 0,
             reads: BTreeSet::new(),
             outputs: BTreeSet::new(),
@@ -129,7 +134,7 @@ impl Recorder {
             shuffled(run, self.order)
         };
         let handle = |texture: usize| format!("{:x}", hash(self.order, texture as u64, 11) >> 44);
-        let mut lines = vec![json!({"ugv_frames": 1})];
+        let mut lines = vec![json!({"ugv_frames": 1, "repeats": self.repeats})];
         for (i, texture) in run.textures.iter().enumerate() {
             let mut line = json!({
                 "texture": handle(i),
@@ -175,7 +180,7 @@ impl Recorder {
                 format!("{}-{:x}", self.machine, program >> 48).into(),
             );
         }
-        if !pass.constants.is_empty() {
+        if self.constants && !pass.constants.is_empty() {
             let constants = pass
                 .constants
                 .iter()

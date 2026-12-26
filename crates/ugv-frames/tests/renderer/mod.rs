@@ -6,6 +6,7 @@
 
 pub mod pixels;
 pub mod record;
+pub mod unforeseen;
 
 use pixels::{Image, hash, noise, norm, unit};
 use record::{Pass, ReadRecord, Texture, WriteRecord};
@@ -524,7 +525,7 @@ impl Renderer<'_> {
             if let Some(Fault::Unforeseen(number)) = unforeseen
                 && output == 0
             {
-                pixels::unforeseen(number, &mut new, [left, top, w, h], old);
+                unforeseen::unforeseen(number, &mut new, [left, top, w, h], old);
             }
             let new = Arc::new(new);
             writes.push(WriteRecord {

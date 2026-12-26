@@ -139,6 +139,8 @@ pub struct Frames {
     pub(crate) textures: Vec<Texture>,
     pub(crate) outside: Vec<Outside>,
     pub(crate) passes: Vec<Pass>,
+    /// Two runs give the same bytes, unless something differs that the file lists.
+    pub(crate) repeats: bool,
     pub(crate) notes: Vec<String>,
 }
 
@@ -148,6 +150,7 @@ pub struct Frames {
 struct Head {
     ugv_frames: Option<u64>,
     name: Option<String>,
+    repeats: Option<bool>,
 }
 
 /// Any other line. Which fields go together is checked later.
@@ -632,6 +635,7 @@ impl Frames {
         let short = file.rsplit(['/', '\\']).next().unwrap_or(file);
         let short = short.strip_suffix(".jsonl").unwrap_or(short);
         Ok(Self {
+            repeats: head.repeats == Some(true),
             name: head.name.map_or_else(|| short.to_owned(), one_line),
             textures: reader.textures,
             outside: reader.outside,

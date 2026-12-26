@@ -1,7 +1,7 @@
 //! Compares two frames and finds out where the damage begins.
 
 use crate::diff::{LOUD, QUIET, State};
-use crate::facts::{Facts, Frame, Input, Writers, show};
+use crate::facts::{Facts, Frame, Input, Writers, same_built, show};
 use crate::matching::matching;
 use crate::read::{Frames, Kind, Pass};
 use crate::report::{
@@ -472,10 +472,7 @@ impl Judge<'_, '_> {
             input.state.other_bytes() && !input.from.iter().all(|n| began.contains(n))
         };
         let bytes = same && equal && !own.iter().any(old) && output.other_bytes();
-        let built = pairs().flatten().all(|(a, b)| {
-            a.built == b.built
-                && (a.built.is_some() || a.kind == Kind::Clear || a.kind == Kind::Copy)
-        });
+        let built = self.frame.repeats() && pairs().flatten().all(|(a, b)| same_built(a, b));
         verdict.odd = odd.is_some() || bytes && built && ratio <= 1.0;
         if certain && verdict.bad && loud {
             verdict.begins = true;

@@ -184,6 +184,3 @@ impl Image {
         })
     }
 }
-
-/// Faults of a helper who does not know the comparison.
-pub fn unforeseen(_number: usize, _new: &mut Image, _area: [usize; 4], _old: &Image) {}

@@ -30,6 +30,17 @@ const KINDS: [Kind; 6] = [
     Kind::LastFour,
 ];
 
+/// What the files say about bytes that do not repeat.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Told {
+    /// All constants, and that nothing else changes the bytes.
+    All,
+    /// Neither the constants, nor such a promise.
+    Nothing,
+}
+
+const TOLD: [Told; 2] = [Told::All, Told::Nothing];
+
 /// Two correct runs of a kind, and who records them.
 fn pair(kind: Kind, seed: u64) -> ([Setup; 2], [Recorder; 2]) {
     let mut setups = [Setup::new(seed), Setup::new(seed)];
@@ -56,6 +67,15 @@ fn pair(kind: Kind, seed: u64) -> ([Setup; 2], [Recorder; 2]) {
         recorders
             .iter_mut()
             .for_each(|recorder| recorder.gaps = seed + 1);
+    }
+    (setups, recorders)
+}
+
+fn pair_that_tells(kind: Kind, told: Told, seed: u64) -> ([Setup; 2], [Recorder; 2]) {
+    let (setups, mut recorders) = pair(kind, seed);
+    for recorder in &mut recorders {
+        recorder.repeats = told == Told::All;
+        recorder.constants = told == Told::All;
     }
     (setups, recorders)
 }
@@ -130,8 +150,13 @@ fn outcome(report: &Report, pass: usize) -> Outcome {
 }
 
 /// Plants one fault at a time in a scene. Faults that change nothing are only counted.
-fn plant(kind: Kind, seed: u64, faults: &[Fault]) -> (Vec<(usize, Fault, Outcome)>, usize) {
-    let (setups, recorders) = pair(kind, seed);
+fn plant(
+    kind: Kind,
+    told: Told,
+    seed: u64,
+    faults: &[Fault],
+) -> (Vec<(usize, Fault, Outcome)>, usize) {
+    let (setups, recorders) = pair_that_tells(kind, told, seed);
     let runs = setups.each_ref().map(render);
     let (mut outcomes, mut same) = (Vec::new(), 0);
     for pass in 0..PASSES.len() {
@@ -169,13 +194,14 @@ fn percent(part: usize, all: usize) -> String {
 }
 
 /// Prints a row for each kind, and returns how often a wrong pass was named.
-fn table(seeds: std::ops::Range<u64>, faults: &[Fault]) -> usize {
+fn table(told: Told, seeds: std::ops::Range<u64>, faults: &[Fault]) -> usize {
     let work: Vec<(Kind, u64)> = KINDS
         .iter()
         .flat_map(|k| seeds.clone().map(|s| (*k, s)))
         .collect();
-    let results = each(&work, |(kind, seed)| plant(*kind, *seed, faults));
+    let results = each(&work, |(kind, seed)| plant(*kind, told, *seed, faults));
     let mut wrong = 0;
+    println!("What the files tell: {told:?}");
     println!(
         "| | Faults | Named | Among five | In a range | Its length | Wrong | Nothing | No change |"
     );
@@ -217,11 +243,13 @@ fn table(seeds: std::ops::Range<u64>, faults: &[Fault]) -> usize {
 
 #[test]
 fn the_right_pass_is_named_and_never_a_wrong_one() {
-    assert_eq!(table(seeds(1), &Fault::ALL), 0);
+    for told in TOLD {
+        assert_eq!(table(told, seeds(1), &Fault::ALL), 0);
+    }
 }
 
 /// Runs all six kinds of correct pairs for a seed. `other` selects another scene for B.
-fn correct(seed: u64, other: u64) -> Vec<Report> {
+fn correct(told: Told, seed: u64, other: u64) -> Vec<Report> {
     let mut like: Vec<(Setup, Run)> = Vec::new();
     let run = |setup: &Setup, like: &mut Vec<(Setup, Run)>| {
         let same = |(old, _): &(Setup, Run)| format!("{old:?}") == format!("{setup:?}");
@@ -231,7 +259,7 @@ fn correct(seed: u64, other: u64) -> Vec<Report> {
         })
     };
     let one = |kind: &Kind| {
-        let (mut setups, recorders) = pair(*kind, seed);
+        let (mut setups, recorders) = pair_that_tells(*kind, told, seed);
         setups[1].scene += other;
         let [a, b] = setups.each_ref().map(|setup| run(setup, &mut like));
         report([&like[a].1, &like[b].1], &recorders)
@@ -247,11 +275,11 @@ fn count(reports: &[Vec<Report>], kind: usize, what: impl Fn(&FrameReport) -> bo
         .count()
 }
 
-fn no_false_alarm(seeds: std::ops::Range<u64>) {
+fn no_false_alarm(told: Told, seeds: std::ops::Range<u64>) {
     let seeds: Vec<u64> = seeds.collect();
-    let reports = each(&seeds, |seed| correct(*seed, 0));
+    let reports = each(&seeds, |seed| correct(told, *seed, 0));
     println!(
-        "| {} correct pairs of each kind | Begins | Much worse | Range | Another scene |",
+        "What the files tell: {told:?}\n| {} correct pairs of each kind | Begins | Much worse | Range | Another scene |",
         seeds.len()
     );
     for (i, kind) in KINDS.iter().enumerate() {
@@ -266,11 +294,11 @@ fn no_false_alarm(seeds: std::ops::Range<u64>) {
     }
 }
 
-fn another_scene(seeds: std::ops::Range<u64>) {
+fn another_scene(told: Told, seeds: std::ops::Range<u64>) {
     let seeds: Vec<u64> = seeds.collect();
-    let reports = each(&seeds, |seed| correct(*seed, 100_000));
+    let reports = each(&seeds, |seed| correct(told, *seed, 100_000));
     println!(
-        "| {} pairs with another scene | Noticed | Begins | Much worse | Range |",
+        "What the files tell: {told:?}\n| {} pairs with another scene | Noticed | Begins | Much worse | Range |",
         seeds.len()
     );
     for (i, kind) in KINDS.iter().enumerate() {
@@ -455,12 +483,16 @@ fn seeds(count: u64) -> std::ops::Range<u64> {
 
 #[test]
 fn correct_pairs_blame_no_pass() {
-    no_false_alarm(seeds(8));
+    for told in TOLD {
+        no_false_alarm(told, seeds(8));
+    }
 }
 
 #[test]
 fn another_scene_blames_no_pass() {
-    another_scene(seeds(6));
+    for told in TOLD {
+        another_scene(told, seeds(6));
+    }
 }
 
 #[test]

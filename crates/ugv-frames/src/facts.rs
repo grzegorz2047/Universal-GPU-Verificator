@@ -86,8 +86,8 @@ impl Facts {
 pub(crate) struct Frame<'a> {
     pub sides: [&'a Frames; 2],
     pub tolerance: &'a Tolerance,
-    /// The same programs really run on both sides, with the same constants and sizes. Then every
-    /// other byte is a difference.
+    /// The same programs really run on both sides, with the same constants and sizes, and both
+    /// files say that this repeats the bytes. Then every other byte is a difference.
     pub exact: bool,
     pub nodes: Vec<Node>,
     /// The nodes of all passes, also in earlier frames, by the number of the pass.
@@ -108,6 +108,11 @@ pub(crate) fn show(value: &Constant) -> String {
         }
         Constant::Text(text) => format!("\"{text}\""),
     }
+}
+
+/// Whether the same program really ran.
+pub(crate) fn same_built(a: &Pass, b: &Pass) -> bool {
+    a.built == b.built && (a.built.is_some() || matches!(a.kind, Kind::Clear | Kind::Copy))
 }
 
 impl<'a> Frame<'a> {
@@ -189,10 +194,11 @@ impl<'a> Frame<'a> {
     /// Finds out whether equal inputs have to give equal bytes in this frame.
     pub fn is_exact(&self) -> bool {
         let pairs = self.nodes[self.first..].iter().filter_map(Node::pair);
-        let mut same = 0;
+        if !self.repeats() {
+            return false;
+        }
         for (a, b) in pairs {
             let (x, y) = (self.pass(0, a), self.pass(1, b));
-            same += usize::from(x.built.is_some());
             let shape = |side: usize, pass: &Pass| {
                 let writes = pass.writes.iter().enumerate();
                 let source = |i| Source::Pass([a, b][side], i);
@@ -204,11 +210,16 @@ impl<'a> Frame<'a> {
                 };
                 writes.map(|(i, _)| shape(i)).collect::<Vec<_>>()
             };
-            if x.built != y.built || x.constants != y.constants || shape(0, x) != shape(1, y) {
+            if !same_built(x, y) || x.constants != y.constants || shape(0, x) != shape(1, y) {
                 return false;
             }
         }
-        same > 0
+        true
+    }
+
+    /// Whether both files say that a second run gives the same bytes.
+    pub fn repeats(&self) -> bool {
+        self.sides.iter().all(|side| side.repeats)
     }
 
     fn direct(&self, a: Source, b: Source) -> State {
