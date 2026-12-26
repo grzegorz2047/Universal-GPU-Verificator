@@ -150,7 +150,7 @@ impl State {
 
     /// No difference that comes near the tolerance.
     pub fn clean(&self) -> bool {
-        self.ratio().is_some_and(|ratio| ratio <= QUIET)
+        !self.differs() && self.ratio().is_some_and(|ratio| ratio <= QUIET)
     }
 
     pub fn other_bytes(&self) -> bool {

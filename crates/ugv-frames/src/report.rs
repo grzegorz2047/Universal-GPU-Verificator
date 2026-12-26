@@ -65,8 +65,8 @@ pub struct FrameReport {
     /// Passes whose known inputs show no difference, and how many of them have an output that
     /// differs.
     pub beginnings: [usize; 2],
-    /// Whether it looks like another scene. Then no pass is blamed.
-    pub other_scene: bool,
+    /// Whether both show the same scene. If not, or if that is not known, no pass is blamed.
+    pub scene: Scene,
     /// Where the damage begins.
     pub begins: Vec<Finding>,
     /// Where it gets much worse. The most suspicious one comes first.
@@ -77,6 +77,19 @@ pub struct FrameReport {
     pub differ: usize,
     /// What was not checked.
     pub unchecked: Vec<String>,
+}
+
+/// Whether two frames show the same scene.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Scene {
+    /// Nothing speaks against it, and something for it.
+    #[default]
+    Same,
+    /// Too many passes differ that do not depend on each other.
+    Another,
+    /// Something differs, and there is no output that is the same.
+    NotKnown,
 }
 
 /// Passes that belong together.

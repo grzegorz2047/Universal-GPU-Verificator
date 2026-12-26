@@ -20,5 +20,5 @@ pub use diff::{Area, Figure, Tolerance};
 pub use read::{Constant, Frames, Kind};
 pub use report::{
     Compared, Comparison, Finding, FrameReport, MatchReport, Next, Options, PassNames, Range,
-    Report, SideReport, What,
+    Report, Scene, SideReport, What,
 };

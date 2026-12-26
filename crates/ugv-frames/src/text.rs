@@ -3,7 +3,7 @@
 use crate::content::CELLS;
 use crate::diff::{Area, Figure};
 use crate::report::{
-    Compared, Comparison, Finding, FrameReport, PassNames, Range, SideReport, What,
+    Compared, Comparison, Finding, FrameReport, PassNames, Range, Scene, SideReport, What,
 };
 use std::fmt::Write as _;
 
@@ -334,19 +334,26 @@ fn frame(text: &mut String, frame: &FrameReport) {
         "  scene: of {} that only get{} good inputs, {bad} differ{}",
         count(beginnings, "pass", "passes"),
         if beginnings == 1 { "s" } else { "" },
-        if frame.other_scene {
+        if frame.scene == Scene::Another {
             ""
         } else {
             ". One broken pass makes one of them differ, another scene most"
         }
     );
-    if frame.other_scene {
+    if frame.scene == Scene::Another {
         text.push_str(
             "\nTHE FRAMES SHOW ANOTHER SCENE\n  Too many passes differ that do not depend on each other. One \
              broken pass does not do that, so no pass\n  is blamed. Record the same moment on both sides. If it \
              is the same, use --same-scene.\n",
         );
         return;
+    }
+    if frame.scene == Scene::NotKnown {
+        text.push_str(
+            "\nIS IT THE SAME SCENE?\n  Something differs, and no known output is the same on both sides. \
+             This can be one broken pass at the\n  beginning, or another scene, so no pass is blamed. If it is \
+             the same scene, use --same-scene.\n",
+        );
     }
     text.push_str("\nIT BEGINS HERE\n");
     if frame.begins.is_empty() {

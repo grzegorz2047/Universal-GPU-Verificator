@@ -20,6 +20,8 @@ pub(crate) struct Input {
     /// pass, or of a pass that is missing.
     pub wired: Option<Wired>,
     pub doubt: Option<String>,
+    /// The state is that of what the pass saw, and not of what was written.
+    pub seen: bool,
 }
 
 pub(crate) struct Wired {
@@ -412,6 +414,7 @@ impl<'a> Frame<'a> {
             earlier: a.last_frame || b.last_frame,
             wired: None,
             doubt: None,
+            seen: false,
         };
         for (side, read) in [(0, a), (1, b)] {
             input.from.extend(
@@ -459,13 +462,21 @@ impl<'a> Frame<'a> {
                     };
                     let seen = self.compare(located(0, x, a), located(1, y, b));
                     if !matches!(seen, State::Unknown) {
+                        input.doubt = None;
                         if seen.clean() {
                             input.wired = None;
                         }
-                        if input.wired.is_none() {
+                        let text = "it saw something else there than what was written, so another \
+                                    texture is bound, or the content was overwritten";
+                        if input.wired.is_none() && seen.differs() && input.state.clean() {
+                            input.wired = Some(Wired {
+                                text: format!("slot {}: {text}", input.slot),
+                                instead: None,
+                            });
+                        } else if input.wired.is_none() {
                             input.state = seen;
+                            input.seen = true;
                         }
-                        input.doubt = None;
                     }
                 }
             }
@@ -591,6 +602,7 @@ impl<'a> Frame<'a> {
                     slot,
                     state: State::Unknown,
                     possible: read.possible,
+                    seen: false,
                     earlier: read.last_frame,
                     wired: None,
                 });
@@ -655,6 +667,7 @@ impl<'a> Frame<'a> {
             from,
             state,
             possible: false,
+            seen: false,
             wired,
             doubt,
         }
@@ -711,6 +724,7 @@ impl<'a> Frame<'a> {
             from,
             state,
             possible,
+            seen: false,
             wired,
             doubt,
         });

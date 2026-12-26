@@ -6,7 +6,7 @@ use crate::matching::matching;
 use crate::read::{Frames, Kind, Pass};
 use crate::report::{
     Compared, Comparison, Finding, FrameReport, MatchReport, Next, Options, PassNames, Range,
-    Report, SideReport, What,
+    Report, Scene, SideReport, What,
 };
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -285,14 +285,27 @@ fn judge(
         }
     }
     let [beginnings, bad] = report.beginnings;
-    report.other_scene = !options.same_scene && bad >= BEGINNINGS && bad * 2 >= beginnings;
-    if !report.other_scene {
+    let witness = |i: usize| all.facts[i].good() && all.kind(first + i) != Kind::Clear;
+    report.scene = if options.same_scene || report.differ == 0 {
+        Scene::Same
+    } else if bad >= BEGINNINGS && bad * 2 >= beginnings {
+        Scene::Another
+    } else if !(0..all.facts.len()).any(witness) {
+        Scene::NotKnown
+    } else {
+        Scene::Same
+    };
+    if report.scene != Scene::Another {
         all.findings(&verdicts, &mut report);
         for (unit, verdict) in all.units.iter().zip(&verdicts) {
             if verdict.begins && unit.turns {
                 began.extend(&unit.nodes);
             }
         }
+    }
+    if report.scene == Scene::NotKnown {
+        report.begins.clear();
+        report.worse.clear();
     }
     all.unchecked(&mut report);
     report
@@ -814,7 +827,7 @@ impl Judge<'_, '_> {
         let mut explained = 0;
         for node in nodes.clone().filter(|n| self.facts(*n).bad()) {
             let verdict = &verdicts[self.unit_of[node - first]];
-            if verdict.begins || verdict.explained {
+            if verdict.begins {
                 continue;
             }
             // Walks back through everything whose content is not known.
@@ -824,15 +837,26 @@ impl Judge<'_, '_> {
             let mut limit: [Option<usize>; 2] = [None; 2];
             while let Some(at) = way.pop() {
                 let facts = self.facts(at);
-                if facts.complete != [true; 2] {
+                // If one input certainly differs, the damage came that way.
+                let sure = |input: &&Input| input.state.differs() && !input.possible;
+                let one = facts.inputs.iter().any(|input| sure(&input));
+                if facts.complete != [true; 2] && !one {
                     for (limit, place) in limit.iter_mut().zip(self.places(at)) {
                         *limit = (*limit).max(place);
                     }
                 }
-                for input in facts.inputs.iter().filter(|input| !input.state.clean()) {
-                    for from in input.from.iter().filter(|n| **n >= first && !input.earlier) {
+                let inputs = facts.inputs.iter().filter(|input| !input.state.clean());
+                for input in inputs.filter(|input| !one || sure(input)) {
+                    let turns = facts.back.iter().filter(|_| input.earlier);
+                    let turns =
+                        turns.filter(|n| self.unit_of[**n - first] == self.unit_of[at - first]);
+                    let from = input.from.iter().filter(|n| **n >= first && !input.earlier);
+                    // It came from outside or from an earlier frame.
+                    bad_before |=
+                        sure(&input) && from.clone().next().is_none() && facts.back.is_empty();
+                    for from in from.chain(turns) {
                         let facts = self.facts(*from);
-                        bad_before |= facts.bad() && *from != node;
+                        bad_before |= facts.bad() && *from != node && !input.earlier;
                         if !facts.good() && seen.insert(*from) {
                             way.push(*from);
                         }
@@ -892,22 +916,50 @@ impl Judge<'_, '_> {
     /// What to record next, so that a range gets as small as possible.
     fn next(&self, bad: usize, between: &[usize], earlier: &[usize]) -> Vec<Next> {
         let mut next = Vec::new();
-        let doubted = |input: &Input| !input.state.clean();
+        let doubted = |input: &Input| !input.state.clean() && !input.seen;
         let facts = self.facts(bad);
-        if facts.complete != [true; 2] || facts.inputs.iter().any(doubted) {
-            next.push(Next {
-                pass: self.frame.names(bad),
-                reads: true,
-            });
+        // The passes of a loop are judged together, so the reads of all of them count.
+        let loop_ = &self.units[self.unit_of[bad - self.frame.first]].nodes;
+        for node in std::iter::once(&bad).chain(loop_.iter().filter(|n| **n != bad)) {
+            let facts = self.facts(*node);
+            if facts.complete != [true; 2] || facts.inputs.iter().any(doubted) {
+                next.push(Next {
+                    pass: self.frame.names(*node),
+                    reads: true,
+                });
+            }
         }
-        // Those in the middle divide the rest into equal pieces.
+        next.truncate(NEXT);
         let open = |nodes: &[usize]| -> Vec<usize> {
             let unknown = |n: &&usize| **n != bad && !self.facts(**n).good();
             nodes.iter().filter(unknown).copied().collect()
         };
-        let mut nodes = open(between);
+        // If it is known through which input the damage came, whoever wrote that comes first.
+        let direct = facts
+            .inputs
+            .iter()
+            .filter(|input| input.state.differs() && !input.earlier);
+        let mut direct = open(
+            &direct
+                .flat_map(|input| input.from.clone())
+                .collect::<Vec<_>>(),
+        );
+        direct.sort_unstable();
+        direct.dedup();
+        next.extend(direct.iter().take(2.min(NEXT - next.len())).map(|n| Next {
+            pass: self.frame.names(*n),
+            reads: false,
+        }));
+        // Those in the middle divide the rest into equal pieces.
+        let rest = |nodes: &[usize]| -> Vec<usize> {
+            open(nodes)
+                .into_iter()
+                .filter(|n| !direct.contains(n))
+                .collect()
+        };
+        let mut nodes = rest(between);
         if nodes.is_empty() {
-            nodes = open(earlier);
+            nodes = rest(earlier);
         }
         let pieces = NEXT - next.len();
         let mut chosen = BTreeSet::new();
