@@ -1,0 +1,17 @@
+[package]
+name = "order-mistakes"
+description = "An allocator with mistakes that show only in some orders of the threads, to test the search for them"
+publish = false
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+ugv-trace.workspace = true
+ugv-core.workspace = true
+ugv-judge.workspace = true
+
+[lints]
+workspace = true
