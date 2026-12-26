@@ -4,9 +4,9 @@ use super::shrink::Case;
 use super::trial::{Chosen, Decision, What};
 use crate::RuleSettings;
 use serde::{Deserialize, Serialize};
-use std::fs::File;
-use std::io::{BufWriter, Write as _};
-use std::path::Path;
+use std::fs::{self, File};
+use std::io::{self, BufWriter, Write as _};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use ugv_core::explore::Place;
 use ugv_core::{FaultPlan, Profile};
@@ -187,8 +187,7 @@ fn chosen(chosen: Chosen) -> String {
 
 /// Writes a finding.
 pub(crate) fn save(path: &Path, head: &Head, case: &Case) -> Result<(), String> {
-    let write = || -> std::io::Result<()> {
-        let mut out = BufWriter::new(File::create(path)?);
+    let write = |mut out: BufWriter<File>| {
         serde_json::to_writer(&mut out, head)?;
         writeln!(out)?;
         for d in &case.decisions {
@@ -205,7 +204,25 @@ pub(crate) fn save(path: &Path, head: &Head, case: &Case) -> Result<(), String> 
         let workload = Recording::of_inputs(case.inputs.clone());
         workload.write_text(out)?.flush()
     };
-    write().map_err(|e| format!("{}: {e}", path.display()))
+    replace(path, write).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+/// Writes a file under another name first. So what is there already stays as it is if that fails.
+fn replace(path: &Path, write: impl FnOnce(BufWriter<File>) -> io::Result<()>) -> io::Result<()> {
+    // Behind a link is the file that is meant.
+    let path = path.canonicalize().unwrap_or_else(|_| path.to_owned());
+    if path.exists() && !path.is_file() {
+        // For example `/dev/stdout`, which must not be replaced.
+        return write(BufWriter::new(File::create(path)?));
+    }
+    let mut new = path.clone().into_os_string();
+    new.push(".new");
+    let new = PathBuf::from(new);
+    let written = write(BufWriter::new(File::create(&new)?)).and_then(|()| fs::rename(&new, &path));
+    if written.is_err() {
+        let _ = fs::remove_file(&new);
+    }
+    written
 }
 
 /// Reads what [`save`] wrote.
@@ -260,6 +277,33 @@ fn parse(text: &str) -> Result<Saved, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Otherwise, a disk that is full would take the order that was saved before.
+    #[test]
+    fn what_cannot_be_written_leaves_the_old_file_as_it_is() {
+        let dir = std::env::temp_dir().join(format!("ugv-replace-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("found.order");
+        let good = |text: &'static str| {
+            move |mut out: BufWriter<File>| {
+                out.write_all(text.as_bytes())?;
+                out.flush()
+            }
+        };
+        replace(&path, good("the first one, which is long")).unwrap();
+        let failed = replace(&path, |mut out| {
+            out.write_all(b"half of")?;
+            out.flush()?;
+            Err(io::Error::other("the disk is full"))
+        });
+        assert_eq!(failed.unwrap_err().to_string(), "the disk is full");
+        let text = || fs::read_to_string(&path).unwrap();
+        assert_eq!(text(), "the first one, which is long");
+        replace(&path, good("the second one")).unwrap();
+        assert_eq!(text(), "the second one");
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+        fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn places_and_choices_can_be_read_again() {

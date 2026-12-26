@@ -148,7 +148,7 @@ struct FindingReport {
     fewest: bool,
     /// Making it small did not come to its end, so more could perhaps be left out.
     cut_short: bool,
-    /// What went wrong after it was found, while it was made small or run again.
+    /// What went wrong after it was found, while it was made small, run again or written down.
     #[serde(skip_serializing_if = "Option::is_none")]
     error: Option<String>,
     inputs: usize,
@@ -160,9 +160,19 @@ struct FindingReport {
     steps: Vec<StepReport>,
     #[serde(skip)]
     table: String,
-    /// It does not show without any of the inputs, as far as was tried.
-    #[serde(skip)]
-    needs_all: bool,
+}
+
+impl FindingReport {
+    /// A finding is not lost because something went wrong after it.
+    fn with(mut self, after: Result<(), String>) -> Self {
+        if let Err(new) = after {
+            self.error = Some(match self.error {
+                Some(old) => format!("{old}; {new}"),
+                None => new,
+            });
+        }
+        self
+    }
 }
 
 #[derive(Serialize)]
@@ -595,7 +605,7 @@ impl Context<'_> {
         let Some(found) = searched.found.take() else {
             let verdict = "Nothing was found in the orders that were tried.".to_owned();
             let report = self.outcome(verdict, None, &searched.checked, tries, &orders);
-            return self.show(&report, Ended::Nothing);
+            return self.show(report, Ended::Nothing);
         };
         let found_at = self.clock.now();
         self.found.set(Some(found_at));
@@ -608,7 +618,7 @@ impl Context<'_> {
             fewest: false,
             cut_short: true,
         };
-        self.save(&large, &what)?;
+        let mut saved = self.save(&large, &what);
         let as_found = self.as_found(&found, &large, &what);
         let time = limit.map(|seconds| {
             let nanos = seconds.max(1) as f64 * 1e9;
@@ -620,7 +630,7 @@ impl Context<'_> {
         let small = small.and_then(|orders| self.finding(&orders, &case, &what));
         let finding = match small {
             Ok(finding) => {
-                self.save(&case, &what)?;
+                saved = self.save(&case, &what);
                 FindingReport { error, ..finding }
             }
             Err(last) => FindingReport {
@@ -628,9 +638,10 @@ impl Context<'_> {
                 ..as_found
             },
         };
+        let finding = finding.with(saved);
         let verdict = headline(&finding);
         let report = self.outcome(verdict, Some(finding), &found.verdict, tries, &orders);
-        self.show(&report, Ended::Found)
+        self.show(report, Ended::Found)
     }
 
     fn repeat(&self, inputs: &ugv_trace::InputTrace, saved: &[Decision]) -> Result<Ended, String> {
@@ -716,7 +727,7 @@ impl Context<'_> {
             let checked = checked.unwrap_or(verdict_of_nothing());
             let mut report = self.outcome(verdict, None, &checked, tries, &orders);
             report.repeat = repeat(Shown::Nothing);
-            return self.show(&report, Ended::NotAgain);
+            return self.show(report, Ended::NotAgain);
         };
         let shown = found.findings.iter().find(|f| same(f));
         let is_same = shown.is_some();
@@ -726,16 +737,16 @@ impl Context<'_> {
             decisions: decisions(&found.ran.trail, plan),
             cost: found.cost(),
             fewest: false,
-            cut_short: self.head.cut_short,
+            // It was made small in this order, and in no other one.
+            cut_short: self.head.cut_short || !(again && is_same && misfit.is_none()),
         };
         self.found.set(Some(self.clock.now()));
         let finding = self.finding(&orders, &case, &what);
-        let mut finding = finding.unwrap_or_else(|error| FindingReport {
+        let finding = finding.unwrap_or_else(|error| FindingReport {
             error: Some(error),
             ..self.as_found(&found, &case, &what)
         });
-        // It was made small in this order, and in no other one.
-        finding.needs_all &= again && is_same && misfit.is_none();
+        let finding = finding.with(self.save(&case, &what));
         let (shown, verdict) = match (is_same, again) {
             (true, true) => (
                 Shown::Again,
@@ -763,10 +774,9 @@ impl Context<'_> {
             ),
         };
         let verdict = format!("{verdict}\n{}", headline(&finding));
-        self.save(&case, &what)?;
         let mut report = self.outcome(verdict, Some(finding), &found.verdict, tries, &orders);
         report.repeat = repeat(shown);
-        self.show(&report, Ended::Found)
+        self.show(report, Ended::Found)
     }
 
     /// The rule breaks when the inputs come one after the other, too.
@@ -802,7 +812,6 @@ impl Context<'_> {
             unordered_reports: Vec::new(),
             steps: Vec::new(),
             table: String::new(),
-            needs_all: false,
         };
         let mut report = Outcome {
             target: self.request.target.name().to_owned(),
@@ -821,7 +830,7 @@ impl Context<'_> {
         };
         report.limits.extend(BLIND);
         report.limits.extend(LIMITS);
-        self.show(&report, Ended::Found)
+        self.show(report, Ended::Found)
     }
 
     /// All that is known about a finding without running its order again.
@@ -844,7 +853,6 @@ impl Context<'_> {
             unordered_reports: found.ran.unlocked.keys().copied().collect(),
             steps: Vec::new(),
             table: String::new(),
-            needs_all: !case.cut_short,
         }
     }
 
@@ -947,12 +955,12 @@ impl Context<'_> {
         }
     }
 
-    fn show(&self, outcome: &Outcome, ended: Ended) -> Result<Ended, String> {
+    fn show(&self, mut outcome: Outcome, ended: Ended) -> Result<Ended, String> {
         let since = |at: Nanos| (at - self.started) as f64 / 1e9;
         let seconds = since(self.clock.now());
         let found_after = self.found.get().map(since);
         let report = Report {
-            result: outcome,
+            result: &outcome,
             timing: Timing {
                 seconds,
                 found_after,
@@ -963,13 +971,20 @@ impl Context<'_> {
             },
         };
         let json = self.request.json.as_deref();
-        if let Some(path) = json {
-            write_json(path, &report).map_err(|e| format!("{}: {e}", path.display()))?;
+        let written = json.map_or(Ok(()), |path| {
+            write_json(path, &report).map_err(|e| format!("{}: {e}", path.display()))
+        });
+        let is_written = written.is_ok();
+        match outcome.finding.take() {
+            Some(finding) => outcome.finding = Some(finding.with(written)),
+            None => written?,
         }
         if json != Some("-".as_ref()) {
-            print!("{}", text(outcome));
+            print!("{}", text(&outcome));
             // Not a part of the report, which is the same each time.
             eprintln!("This took {seconds:.1} s.");
+        } else if !is_written {
+            eprint!("{}", text(&outcome));
         }
         Ok(ended)
     }
@@ -1054,7 +1069,7 @@ fn headline(finding: &FindingReport) -> String {
         ""
     };
     let large = if finding.cut_short {
-        " It is not as small as it could be made, so less may be enough."
+        " Making it small did not come to its end, so less may be enough."
     } else {
         ""
     };
@@ -1097,7 +1112,7 @@ fn text(r: &Outcome) -> String {
                 f.repeats,
                 f.repeated,
                 count(f.inputs as u64, "input", "inputs"),
-                if f.needs_all { " that it needs" } else { "" },
+                if f.cut_short { "" } else { " that it needs" },
                 f.table.trim_end()
             );
         }

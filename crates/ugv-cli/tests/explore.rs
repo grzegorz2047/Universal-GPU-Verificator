@@ -96,6 +96,32 @@ fn a_mistake_that_no_replay_shows_is_found_shown_and_repeated() {
     assert_eq!(status, 1, "{said}");
     assert!(!said.contains(needs), "{said}");
     assert!(said.contains("so less may be enough"), "{said}");
+    // The inputs were only made small in the saved order, and what is saved now is another one.
+    let place = "\"place\":\"";
+    let other = file("other.order");
+    std::fs::write(&other, text.replacen(place, "\"place\":\"point gone, ", 1)).unwrap();
+    let (other, next) = (other.to_str().unwrap(), file("next.order"));
+    let next = next.to_str().unwrap();
+    let (status, said) = ugv(&["explore", "--repeat", other, "--save", next]);
+    assert_eq!(status, 1, "{said}");
+    assert!(said.contains("no longer fits"), "{said}");
+    assert!(!said.contains(needs), "{said}");
+    let (status, said) = ugv(&["explore", "--repeat", next]);
+    assert_eq!(status, 1, "{said}");
+    assert!(said.contains("The saved order shows it again"), "{said}");
+    assert!(!said.contains(needs), "{said}");
+    // What cannot be written down is reported all the same.
+    let nowhere = file("no such directory").join("x");
+    let nowhere = nowhere.to_str().unwrap();
+    for how in ["--save", "--json"] {
+        for found in [&REVIVED[..], &["explore", "--repeat", saved]] {
+            let (status, said) = ugv(&[found, &[how, nowhere]].concat());
+            assert_eq!(status, 1, "{how}: {said}");
+            assert!(said.contains("is free <-- HERE"), "{how}: {said}");
+            let error = format!("What went wrong after it was found: {nowhere}: ");
+            assert!(said.contains(&error), "{how}: {said}");
+        }
+    }
     let (status, said) = ugv(&["explore", "--repeat", saved, "--bug", "none"]);
     assert_eq!(status, 3, "{said}");
     assert!(said.contains("none of the "), "{said}");
