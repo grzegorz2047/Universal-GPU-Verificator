@@ -40,7 +40,10 @@ fn result(path: &Path) -> String {
 /// Runs the same command for both and compares. Returns the exit status and the result.
 fn both(c: &Path, name: &str, args: &[&str]) -> (u8, String) {
     let dir = scratch("verdicts");
-    let [of_c, of_rust] = ["c", "rust"].map(|l| dir.join(format!("{name}.{l}.json")));
+    // Two tests can run the same job at the same time.
+    static RUNS: AtomicUsize = AtomicUsize::new(0);
+    let run = RUNS.fetch_add(1, Ordering::Relaxed);
+    let [of_c, of_rust] = ["c", "rust"].map(|l| dir.join(format!("{name}.{run}.{l}.json")));
     let output = Command::new(c).args(args).arg("--json").arg(&of_c).output();
     let output = output.unwrap();
     let mut all = vec!["ugv".into()];

@@ -8,6 +8,7 @@ use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// The root of the repository.
 pub fn root() -> PathBuf {
@@ -120,10 +121,14 @@ impl Compiler {
         if self == Self::Msvc {
             return false;
         }
-        let source = scratch("sanitizers").join("empty.c");
-        std::fs::write(&source, "int main(void) { return 0; }\n").unwrap();
+        static SOURCE: OnceLock<PathBuf> = OnceLock::new();
+        let source = SOURCE.get_or_init(|| {
+            let source = scratch("sanitizers").join("empty.c");
+            std::fs::write(&source, "int main(void) { return 0; }\n").unwrap();
+            source
+        });
         let name = format!("sanitizer-{}", kind.replace(',', "-"));
-        let mut program = Program::new(&name, Language::C11, &[&source]);
+        let mut program = Program::new(&name, Language::C11, &[source]);
         program.flags.push(format!("-fsanitize={kind}"));
         match self.try_build(&program) {
             Ok(_) => true,
@@ -137,7 +142,10 @@ impl Compiler {
 
     /// Builds `program` and returns the path of the result, or what the compiler said.
     pub fn try_build(self, program: &Program) -> Result<PathBuf, String> {
-        let dir = scratch(&format!("{}-{self:?}", program.name));
+        // A directory for each, since several tests can build the same program at the same time.
+        static BUILDS: AtomicUsize = AtomicUsize::new(0);
+        let build = BUILDS.fetch_add(1, Ordering::Relaxed);
+        let dir = scratch(&format!("{}-{self:?}-{build}", program.name));
         let result = dir.join(format!("{}{}", program.name, std::env::consts::EXE_SUFFIX));
         let mut command = self.command(program.language);
         let ugv = || {
