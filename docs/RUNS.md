@@ -234,7 +234,8 @@ There are four additions:
 
 * **The limit** can be on any figure. For what is used, it is reached from below, and for what
   is free from above. Any other figure needs `better`, which tells the direction.
-  `--used-up-at 'free 100'` replaces the limit of the files.
+  `--used-up-at 'free 100'` replaces the limit of the files. The limit of the first file is used
+  for all of them. An earlier file without `budget` is read with that of the first one.
 * **`budget`** is no name for a figure in a file that has this key, just as `time` is none.
 * **What is used and has no name** is what the parts leave over. Nothing has to be written for
   it. A part can also have parts that do not add up to it.

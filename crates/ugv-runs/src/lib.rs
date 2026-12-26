@@ -22,6 +22,7 @@ mod curve;
 mod forecast;
 mod forecast_page;
 mod forecast_text;
+mod method;
 mod page;
 mod read;
 mod scatter;
