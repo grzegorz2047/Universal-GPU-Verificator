@@ -53,7 +53,7 @@ VKAPI_ATTR void VKAPI_CALL get_properties(VkPhysicalDevice, VkPhysicalDeviceProp
 
 VKAPI_ATTR void VKAPI_CALL get_memory_properties(VkPhysicalDevice device,
                                                  VkPhysicalDeviceMemoryProperties* out) {
-    *out = of(device).memory;
+    *out = of(device).properties;
 }
 
 /// With VK_EXT_memory_budget: a pool that gives out no memory now has a budget as large as what is
@@ -61,13 +61,13 @@ VKAPI_ATTR void VKAPI_CALL get_memory_properties(VkPhysicalDevice device,
 VKAPI_ATTR void VKAPI_CALL get_memory_properties_2(VkPhysicalDevice device,
                                                    VkPhysicalDeviceMemoryProperties2* out) {
     const FakeDevice& gpu = of(device);
-    out->memoryProperties = gpu.memory;
+    out->memoryProperties = gpu.properties;
     for (auto* next = static_cast<VkBaseOutStructure*>(out->pNext); next; next = next->pNext) {
         if (next->sType != VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT) {
             continue;
         }
         auto& budget = *reinterpret_cast<VkPhysicalDeviceMemoryBudgetPropertiesEXT*>(next);
-        for (uint32_t pool = 0; pool < gpu.memory.memoryHeapCount; ++pool) {
+        for (uint32_t pool = 0; pool < gpu.properties.memoryHeapCount; ++pool) {
             uint64_t left = 0;
             ugv_free_memory(gpu.harness, pool, &left);
             const uint64_t used = gpu.used[pool];
@@ -193,21 +193,24 @@ FakeDevice::FakeDevice(const ugv_setup& setup)
     if (setup.pool_count > VK_MAX_MEMORY_HEAPS) {
         throw std::runtime_error("Vulkan has no more than 16 memory heaps");
     }
-    memory.memoryHeapCount = static_cast<uint32_t>(setup.pool_count);
-    memory.memoryTypeCount = memory.memoryHeapCount;
-    for (uint32_t i = 0; i < memory.memoryHeapCount; ++i) {
+    for (auto& bytes : used) {
+        bytes = 0;
+    }
+    properties.memoryHeapCount = static_cast<uint32_t>(setup.pool_count);
+    properties.memoryTypeCount = properties.memoryHeapCount;
+    for (uint32_t i = 0; i < properties.memoryHeapCount; ++i) {
         const uint32_t access = setup.pools[i].access;
         VkMemoryPropertyFlags flags = 0;
         if (access != UGV_CPU_VISIBLE) {
             flags |= VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
-            memory.memoryHeaps[i].flags = VK_MEMORY_HEAP_DEVICE_LOCAL_BIT;
+            properties.memoryHeaps[i].flags = VK_MEMORY_HEAP_DEVICE_LOCAL_BIT;
         }
         if (access != UGV_DEVICE_ONLY) {
             flags |= VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
         }
-        memory.memoryHeaps[i].size = setup.pools[i].bytes;
-        memory.memoryTypes[i].heapIndex = i;
-        memory.memoryTypes[i].propertyFlags = flags;
+        properties.memoryHeaps[i].size = setup.pools[i].bytes;
+        properties.memoryTypes[i].heapIndex = i;
+        properties.memoryTypes[i].propertyFlags = flags;
     }
 }
 

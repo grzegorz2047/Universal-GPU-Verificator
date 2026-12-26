@@ -54,37 +54,37 @@ public:
 
     const ugv_harness* harness() const { return gpu_.harness; }
 
-    void input(const ugv_input& input) {
-        const List list(input.queue, input.list);
-        switch (input.type) {
+    void handle(const ugv_input& in) {
+        const List list(in.queue, in.list);
+        switch (in.type) {
         case UGV_RESOURCE_CREATED:
-            define(input);
+            define(in);
             break;
         case UGV_COVERED:
         case UGV_RELEASED:
-            cache_.want(input.id, false);
+            cache_.want(in.id, false);
             break;
         case UGV_UNCOVERED:
-            cache_.want(input.id, true);
+            cache_.want(in.id, true);
             break;
         case UGV_PINNED:
-            cache_.pin(input.id);
+            cache_.pin(in.id);
             break;
         case UGV_UNPINNED:
-            cache_.unpin(input.id);
+            cache_.unpin(in.id);
             break;
         case UGV_WHOLE_UPLOAD:
-            cache_.use(list, input.id, Access::Overwrite);
+            cache_.use(list, in.id, Access::Overwrite);
             break;
         case UGV_FIRST_USE:
-            cache_.use(list, input.id,
-                       input.use == UGV_USE_UPLOAD    ? Access::Write
-                       : input.use == UGV_USE_BARRIER ? Access::Barrier
-                                                      : Access::Read);
+            cache_.use(list, in.id,
+                       in.use == UGV_USE_UPLOAD    ? Access::Write
+                       : in.use == UGV_USE_BARRIER ? Access::Barrier
+                                                   : Access::Read);
             break;
         case UGV_SUBMITTED:
             cache_.submit(list);
-            if (input.list == 0) {
+            if (in.list == 0) {
                 // The next uses belong to another list, which has no number either.
                 cache_.reset(list);
             }
@@ -144,33 +144,32 @@ private:
                                   FakeDevice::heap_of(memory), size);
     }
 
-    void define(const ugv_input& input) {
+    void define(const ugv_input& in) {
         // An application can use a name again. From here on, nobody reads the old size.
-        cache_.forget(input.id);
-        if (input.memory == UGV_MEMORY_PAGE_MAPPED) {
+        cache_.forget(in.id);
+        if (in.memory == UGV_MEMORY_PAGE_MAPPED) {
             return; // The cache cannot do that, so it never hears of such resources.
         }
         VkImageCreateInfo info = {};
         info.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
         {
             std::lock_guard<std::mutex> lock(mutex_);
-            ImageSize& size = sizes_[input.id];
+            ImageSize& size = sizes_[in.id];
             size.sType = kImageSizeType;
-            size.bytes = input.bytes;
-            size.alignment = input.alignment;
-            size.pool = input.pool;
-            size.dedicated = input.memory == UGV_MEMORY_DEDICATED;
+            size.bytes = in.bytes;
+            size.alignment = in.alignment;
+            size.pool = in.pool;
+            size.dedicated = in.memory == UGV_MEMORY_DEDICATED;
             info.pNext = &size;
         }
         info.imageType = VK_IMAGE_TYPE_2D;
         info.format = VK_FORMAT_R8G8B8A8_UNORM; // Nobody looks at it.
-        info.extent = {std::max(input.width, 1u), std::max(input.height, 1u),
-                       std::max(input.depth, 1u)};
-        info.mipLevels = std::max(input.mips, 1u);
+        info.extent = {std::max(in.width, 1u), std::max(in.height, 1u), std::max(in.depth, 1u)};
+        info.mipLevels = std::max(in.mips, 1u);
         info.arrayLayers = 1;
         info.samples = VK_SAMPLE_COUNT_1_BIT;
         info.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
-        cache_.define(input.id, info);
+        cache_.define(in.id, info);
     }
 
     void allocated(TextureId id, const VmaAllocationInfo& memory) override {
@@ -208,28 +207,28 @@ Adapter& of(void* subject) { return *static_cast<Adapter*>(subject); }
 
 extern "C" {
 
-static ugv_status create(void*, const ugv_setup* setup, void** subject) {
+static ugv_status on_create(void*, const ugv_setup* setup, void** subject) {
     return guarded(setup->harness, [&] { *subject = new Adapter(*setup); });
 }
 
-static ugv_status input(void* subject, const ugv_input* input) {
-    return guarded(of(subject).harness(), [&] { of(subject).input(*input); });
+static ugv_status on_input(void* subject, const ugv_input* in) {
+    return guarded(of(subject).harness(), [&] { of(subject).handle(*in); });
 }
 
-static ugv_status maintain(void* subject) {
+static ugv_status on_maintain(void* subject) {
     return guarded(of(subject).harness(), [&] { of(subject).maintain(); });
 }
 
-static ugv_status memory(void* subject, ugv_memory* memory) {
+static ugv_status on_memory(void* subject, ugv_memory* out) {
     return guarded(of(subject).harness(), [&] {
-        const TextureCache::Figures figures = of(subject).figures();
-        memory->heap_bytes = figures.heaps;
-        memory->dead_bytes = figures.dead;
-        memory->free_bytes = figures.unused;
+        const TextureCache::Figures now = of(subject).figures();
+        out->heap_bytes = now.heaps;
+        out->dead_bytes = now.dead;
+        out->free_bytes = now.unused;
     });
 }
 
-static ugv_status destroy(void* subject) {
+static ugv_status on_destroy(void* subject) {
     delete &of(subject);
     return UGV_OK;
 }
@@ -260,10 +259,10 @@ int main(int argc, char** argv) {
     target.config_count = std::size(configs);
     target.bugs = kBugs;
     target.bug_count = std::size(kBugs);
-    target.create = create;
-    target.input = input;
-    target.maintain = maintain;
-    target.memory = memory;
-    target.destroy = destroy;
+    target.create = on_create;
+    target.input = on_input;
+    target.maintain = on_maintain;
+    target.memory = on_memory;
+    target.destroy = on_destroy;
     return ugv_main(argc, argv, &target);
 }

@@ -15,8 +15,9 @@ template <typename Call> bool persist(Call call) {
 
 } // namespace
 
-TextureCache::TextureCache(VmaAllocator allocator, VmaAllocationCreateFlags strategy, Queues& queues,
-                           uint32_t queue_count, CacheEvents& events, Mistake mistake)
+TextureCache::TextureCache(VmaAllocator allocator, VmaAllocationCreateFlags strategy,
+                           Queues& queues, uint32_t queue_count, CacheEvents& events,
+                           Mistake mistake)
     : allocator_(allocator), strategy_(strategy), gpu_(queues), events_(events), mistake_(mistake),
       queues_(queue_count) {}
 
@@ -176,8 +177,9 @@ void TextureCache::submit(List list) {
             image->filled = true;
             overwritten.push_back(image.get());
         } else if (!image->filled && access != Access::Barrier) {
-            const auto clear = [&, &image = image] { return gpu_.clear(queue, image->image); };
-            image->filled = mistake_ == Mistake::NotCleared || persist(clear);
+            const VkImage handle = image->image;
+            image->filled = mistake_ == Mistake::NotCleared ||
+                            persist([&] { return gpu_.clear(queue, handle); });
             if (!image->filled) {
                 continue; // Better nothing than what an older texture has left.
             }
@@ -255,9 +257,7 @@ bool TextureCache::is_over(const Image& image, uint32_t queue) const {
     return image.used[queue] <= (mistake_ == Mistake::FreedAtSubmission ? q.submitted : q.reached);
 }
 
-bool TextureCache::in_use(const Image& image) const {
-    return !image.dead || image.open > 0;
-}
+bool TextureCache::in_use(const Image& image) const { return !image.dead || image.open > 0; }
 
 /// Puts an image that nobody uses any more on the list of a queue that is not done with it. After
 /// that queue comes the next one, so each image is looked at only a few times.
@@ -291,8 +291,8 @@ TextureCache::Doomed TextureCache::take_finished() {
     std::vector<ImageRef> look;
     look.swap(ready_);
     for (Queue& q : queues_) {
-        const auto end = mistake_ == Mistake::LooksAtAll ? q.waiting.end()
-                                                         : q.waiting.upper_bound(q.reached);
+        const auto end =
+            mistake_ == Mistake::LooksAtAll ? q.waiting.end() : q.waiting.upper_bound(q.reached);
         for (auto it = q.waiting.begin(); it != end; ++it) {
             look.push_back(it->second);
         }
@@ -355,10 +355,10 @@ TextureCache::Figures TextureCache::figures() {
     std::lock_guard<std::mutex> lock(mutex_);
     VmaBudget budgets[VK_MAX_MEMORY_HEAPS] = {};
     vmaGetHeapBudgets(allocator_, budgets);
-    Figures figures = {0, dead_bytes_, 0};
+    Figures sum = {0, dead_bytes_, 0};
     for (const VmaBudget& budget : budgets) {
-        figures.heaps += budget.statistics.blockBytes;
-        figures.unused += budget.statistics.blockBytes - budget.statistics.allocationBytes;
+        sum.heaps += budget.statistics.blockBytes;
+        sum.unused += budget.statistics.blockBytes - budget.statistics.allocationBytes;
     }
-    return figures;
+    return sum;
 }

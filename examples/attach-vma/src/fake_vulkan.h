@@ -45,7 +45,7 @@ public:
     const ugv_harness* const harness;
     /// The size and alignment of memory are multiples of this.
     const uint64_t unit;
-    VkPhysicalDeviceMemoryProperties memory = {};
+    VkPhysicalDeviceMemoryProperties properties = {};
     /// Allocated bytes in each heap. Several threads can allocate at the same time.
     std::vector<std::atomic<uint64_t>> used;
 };
