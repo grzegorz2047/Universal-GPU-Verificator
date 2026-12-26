@@ -3,7 +3,7 @@
 mod common;
 mod twin;
 
-use common::{Language, compilers, root, scratch, test_program, text};
+use common::{Language, Program, compilers, root, scratch, test_program, text};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::OnceLock;
@@ -247,6 +247,36 @@ fn explore_finds_the_same_in_c_as_in_rust() {
         assert_eq!(status, 0, "{result}");
         assert!(result.contains("\"orders\": 1500"), "{result}");
     }
+}
+
+/// Runs code that takes a lock and calls the GPU while a thread ends, in many orders. Some of them
+/// hold up one thread there and let another one end.
+fn explore_while_threads_end(how: &str) {
+    let source = root().join("crates/ugv-c/tests/c/thread_ends.cpp");
+    let mut program = Program::new(&format!("ends-{how}"), Language::Cpp11, &[&source]);
+    program.with_ugv = true;
+    for compiler in compilers() {
+        let program = compiler.build(&program);
+        let json = scratch("thread-ends").join(format!("{how}-{compiler:?}.json"));
+        let mut command = Command::new(program);
+        command.args([how, "explore", "--runs", "1500", "--json"]);
+        let output = command.arg(&json).output().unwrap();
+        assert_eq!(output.status.code(), Some(0), "{}", text(&output));
+        let result = result(&json);
+        assert!(result.contains("\"orders\": 1500"), "{result}");
+    }
+}
+
+/// On Windows, the system has a lock of its own while it calls these destructors.
+#[test]
+fn a_thread_local_object_in_cpp_can_call_the_gpu_when_its_thread_ends() {
+    explore_while_threads_end("local");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_key_of_a_thread_can_call_the_gpu_when_its_thread_ends() {
+    explore_while_threads_end("key");
 }
 
 #[test]
