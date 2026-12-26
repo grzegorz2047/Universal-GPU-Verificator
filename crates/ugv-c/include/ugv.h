@@ -98,7 +98,8 @@ ugv_status ugv_completed(const ugv_harness *harness, uint32_t queue, uint64_t *v
 /* Lets the queue overwrite a range of a heap with zeros, in order with its other work. */
 ugv_status ugv_copy_zeros(const ugv_harness *harness, uint32_t queue, uint64_t heap,
                           uint64_t offset, uint64_t bytes);
-/* How much more memory the pool would give out now. */
+/* How much more memory the pool would give out now. A recording does not have the answers: if
+ * your code decides by them, a replay of a live run can differ more from it. */
 ugv_status ugv_free_memory(const ugv_harness *harness, uint32_t pool, uint64_t *bytes);
 
 /* ---- The time ---- the only one that the code under test may use, in nanoseconds. */

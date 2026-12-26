@@ -133,6 +133,7 @@ pub trait Backend: Send + Sync {
         bytes: u64,
     ) -> Result<(), BackendError>;
 
-    /// How much more memory the pool would give out now.
+    /// How much more memory the pool would give out now. A recording does not have the
+    /// answers: if your code decides by them, a replay of a live run can differ more from it.
     fn free_memory(&self, pool: PoolId) -> Result<u64, BackendError>;
 }
