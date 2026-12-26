@@ -260,7 +260,8 @@ impl Report {
                 "A run has no settings, so this report cannot say what was changed.".to_owned(),
             );
         }
-        let within = |figure: &&FigureReport| figure.basis == Basis::WithinOneRun;
+        let within =
+            |figure: &&FigureReport| figure.basis == Basis::WithinOneRun && figure.name != TIME;
         if self.further.iter().all(Vec::is_empty) {
             warnings.push(
                 "One run on each side proves little: two runs of the same program differ, too. \

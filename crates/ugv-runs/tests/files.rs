@@ -417,7 +417,7 @@ fn further_runs_belong_to_the_side_with_their_settings_or_to_the_given_one() {
     assert_eq!((further[0].len(), further[1].len()), (2, 1));
     assert_eq!(further[1], ["b2"]);
     let text = comparison.text();
-    assert!(!text.contains("proves little") && !text.contains("other settings"));
+    assert!(!text.contains("WARNING"), "{text}");
     let parting = comparison.report.figures[0].parting.as_ref().unwrap();
     assert!((parting.difference - 50.5).abs() < 0.01, "{parting:?}");
 
