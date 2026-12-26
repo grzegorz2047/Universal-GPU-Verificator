@@ -11,6 +11,7 @@ use std::collections::{BTreeMap, VecDeque};
 use std::ops::Range;
 
 mod sharing;
+mod short;
 
 pub use sharing::{Sharing, sharing};
 
@@ -186,6 +187,12 @@ impl Scenario {
             Self::Streaming => streaming(Streaming::full(seed)),
             Self::Sharing => sharing(Sharing::full(seed)),
         }
+    }
+
+    /// Eight frames of about ten inputs each, for trying many orders of the threads. A slot
+    /// that is freed is soon used again. The seed also selects the layout.
+    pub fn short(self, seed: u64) -> InputTrace {
+        short::short(self, seed)
     }
 
     /// The length of [`quick`](Self::quick) in nanoseconds.

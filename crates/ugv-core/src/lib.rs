@@ -23,10 +23,12 @@
 
 mod backend;
 mod clock;
+pub mod explore;
 mod fake;
 mod faults;
 mod journal;
 pub mod live;
+pub mod locks;
 mod playback;
 mod replay;
 mod subject;

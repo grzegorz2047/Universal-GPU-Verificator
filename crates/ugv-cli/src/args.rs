@@ -224,6 +224,8 @@ fn parse_scenario(name: &str) -> Result<Scenario, String> {
 
 #[derive(Clone, Copy, ValueEnum)]
 enum Size {
+    /// Eight frames with little memory, for `explore`. The seed selects the memory layout.
+    Short,
     /// A few seconds, in a memory layout that the seed selects.
     Quick,
     /// 30 s, always in the same memory layout.
@@ -247,6 +249,7 @@ struct Workload {
 impl Workload {
     fn generate(&self) -> Recording {
         Recording::of_inputs(match self.size {
+            Size::Short => self.workload.short(self.seed),
             Size::Quick => self.workload.quick(self.seed),
             Size::Full => self.workload.full(self.seed),
         })
