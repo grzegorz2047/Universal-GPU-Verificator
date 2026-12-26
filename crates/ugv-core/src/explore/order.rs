@@ -119,6 +119,10 @@ pub struct Choice {
     pub options: Vec<Pick>,
     /// The first option is the thread that has come here. Any other one is a switch.
     pub current: bool,
+    /// This thread has come here to try a lock again that it did not get before, and that somebody
+    /// still has. So another one goes first. That is no switch, but trying again at once counts as
+    /// one, or a loop would give orders without end.
+    pub again: Option<usize>,
     /// The frame of the oldest call that is open, or the present one if none is.
     pub window: usize,
     /// Which option was taken.
@@ -134,7 +138,9 @@ impl Choice {
         }
         match self.options[option] {
             Pick::Fences(_) => cost.fences = 1,
-            Pick::Go(_) => cost.switches = u32::from(self.current),
+            Pick::Go(thread) => {
+                cost.switches = u32::from(self.current || self.again == Some(thread));
+            }
             Pick::Time => {
                 cost.switches = u32::from(self.current);
                 cost.held = 1;

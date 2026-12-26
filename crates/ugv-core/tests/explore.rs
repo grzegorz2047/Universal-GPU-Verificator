@@ -5,7 +5,7 @@
 
 use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError, mpsc};
 use std::time::Duration;
 use ugv_core::explore::{
     Choice, Cost, Did, End, Pick, Place, Plan, Ran, RunConfig, Runner, cost, frames,
@@ -943,4 +943,278 @@ fn a_panic_is_a_finding() {
     let all = program_with(&[(1, created(1)), (1, STEP)], act).all();
     let panicked = |r: &&Ran| matches!(&r.end, End::Panicked { task: Some(1), message, .. } if message.contains("in the middle"));
     assert_eq!(all.iter().filter(panicked).count(), 1);
+}
+
+/// Runs this on another thread, and fails if it takes too long.
+fn in_time<T: Send + 'static>(run: impl FnOnce() -> T + Send + 'static) -> T {
+    let (tell, hear) = mpsc::channel();
+    std::thread::spawn(move || tell.send(run()));
+    let result = hear.recv_timeout(Duration::from_secs(30));
+    result.expect("it stands still or has failed")
+}
+
+/// Something that calls the backend when it goes away, like a guard.
+struct GivesBack(Harness, u64);
+
+impl Drop for GivesBack {
+    fn drop(&mut self) {
+        let _ = self.0.backend.signal(QueueId(0), self.1);
+    }
+}
+
+#[test]
+fn after_a_panic_the_code_can_have_a_destructor_that_calls_the_backend() {
+    let ends = in_time(|| {
+        let act = || -> Arc<Act> {
+            let kept = Mutex::new(None);
+            Arc::new(move |harness: &Harness, input: &Input| {
+                let mut kept = kept.lock().unwrap_or_else(PoisonError::into_inner);
+                kept.get_or_insert_with(|| GivesBack(harness.clone(), 1));
+                assert_ne!(*input, STEP, "the step panics");
+            })
+        };
+        let all = program_with(&[(1, created(1)), (1, STEP)], act).all();
+        all.into_iter().map(|ran| ran.end).collect::<Vec<_>>()
+    });
+    assert!(!ends.is_empty());
+    let panicked = |end: &End| matches!(end, End::Panicked { task: Some(1), .. });
+    assert!(ends.iter().all(panicked), "{ends:?}");
+}
+
+thread_local! {
+    /// What this thread has kept for itself.
+    static OWN: std::cell::RefCell<Vec<Cached>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// A slot that belongs to one thread until that ends. To give it back takes the lock and a while.
+struct Cached {
+    harness: Harness,
+    books: Arc<Mutex<()>>,
+    busy: Arc<AtomicUsize>,
+}
+
+impl Drop for Cached {
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "gives another thread time to be there, too"
+    )]
+    fn drop(&mut self) {
+        let _held = locks::hold("books", &*self.books, || self.books.lock().unwrap());
+        assert_eq!(self.busy.fetch_add(1, Ordering::SeqCst), 0);
+        std::thread::sleep(Duration::from_millis(3));
+        self.busy.fetch_sub(1, Ordering::SeqCst);
+        let _ = self.harness.backend.signal(QueueId(0), 1);
+    }
+}
+
+/// Two threads that ran at once would find that out here, and the order would depend on chance.
+#[test]
+fn what_a_thread_does_while_it_ends_has_its_turn_too() {
+    let together = Arc::new(AtomicUsize::new(0));
+    let seen = together.clone();
+    let all = in_time(move || {
+        let (books, busy) = (Arc::new(Mutex::new(())), Arc::new(AtomicUsize::new(0)));
+        let act = move |harness: &Harness, _: &Input| {
+            let _held = locks::hold("books", &*books, || books.lock().unwrap());
+            seen.fetch_add(busy.load(Ordering::SeqCst), Ordering::SeqCst);
+            let cached = Cached {
+                harness: harness.clone(),
+                books: books.clone(),
+                busy: busy.clone(),
+            };
+            OWN.with(|own| own.borrow_mut().push(cached));
+        };
+        program(&[(1, created(1)), (1, STEP)], act).all()
+    });
+    assert_eq!(together.load(Ordering::SeqCst), 0);
+    // The lock and the signal while a thread ends are places, too. So each thread has these
+    // pieces: until it wants the lock, the call, until the signal, and the rest. The last two are
+    // under the lock. If the other thread has begun, it waits for that lock, so they are one piece
+    // and there are three. If it has not, it can begin between the two, with one switch, and then
+    // has to wait. That is one more order for each of the threads.
+    assert!(all.iter().all(|ran| ran.end == End::Finished));
+    let mut expected = by_hand(3, 3);
+    expected[1] += 2;
+    assert_eq!(by_switches(&all), expected);
+    let signals = |ran: &Ran| {
+        let mut steps = ran.steps.iter();
+        steps.any(|s| s.thread.is_some() && matches!(&s.what, Did::Event(Observed::Op(_))))
+    };
+    assert!(all.iter().all(signals));
+}
+
+/// The one that holds the lock has several places under it. So the attempts fail until it goes on.
+#[test]
+fn code_that_tries_a_lock_until_it_gets_it_lets_others_go_on() {
+    let all = in_time(|| {
+        let lock = Arc::new(Mutex::new(()));
+        let act = move |harness: &Harness, input: &Input| {
+            if *input == STEP {
+                let _held = locks::hold("l", &*lock, || lock.lock().unwrap());
+                harness.points.hit("one");
+                harness.points.hit("two");
+            } else {
+                while locks::try_hold("l", &*lock, || lock.try_lock().ok()).is_none() {}
+            }
+        };
+        let program = program(&[(1, created(1)), (1, STEP)], act);
+        // Always the last option that is no switch.
+        let free = |choice: &Choice| {
+            let mut options = (0..choice.options.len()).rev();
+            let free = options.find(|o| choice.cost(*o) == Cost::default());
+            free.unwrap_or(0)
+        };
+        let run = |runner: &Runner<'_>| {
+            let one = |chooser: Box<dyn ugv_core::explore::Chooser>| {
+                runner.run(chooser, Vec::new(), true).unwrap()
+            };
+            let switch = |at: &'static str| {
+                let mut done = false;
+                move |choice: &Choice| {
+                    let here = choice.spot.place == Place::Point(at.into());
+                    usize::from(here && !std::mem::replace(&mut done, true))
+                }
+            };
+            // The step first, and the input goes on while it has the lock.
+            let mut first = true;
+            let mut one_point = switch("one");
+            let held = move |choice: &Choice| {
+                if std::mem::take(&mut first) {
+                    return 1;
+                }
+                one_point(choice)
+            };
+            // Trying again at once is a switch, too.
+            let mut first = true;
+            let mut one_point = switch("one");
+            let mut tries = 0;
+            let again = move |choice: &Choice| {
+                if std::mem::take(&mut first) {
+                    return 1;
+                }
+                if let Some(thread) = choice.again
+                    && tries < 2
+                {
+                    tries += 1;
+                    return choice
+                        .options
+                        .iter()
+                        .position(|o| *o == Pick::Go(thread))
+                        .unwrap();
+                }
+                one_point(choice)
+            };
+            [
+                one(Box::new(free)),
+                one(Box::new(held)),
+                one(Box::new(again)),
+            ]
+        };
+        program.with(run).unwrap()
+    });
+    let missed = |ran: &Ran| {
+        let failed = |s: &&ugv_core::explore::Step| matches!(s.what, Did::Tried(_, false));
+        ran.steps.iter().filter(failed).count()
+    };
+    assert!(all.iter().all(|ran| ran.end == End::Finished));
+    let costs = all.each_ref().map(|ran| cost(&ran.trail).switches);
+    assert_eq!((costs, all.each_ref().map(missed)), ([0, 1, 3], [0, 1, 3]));
+}
+
+/// What a step submits itself takes a while, also if everything that the recording knows is over.
+#[test]
+fn work_of_the_step_itself_can_still_be_running() {
+    let records = [
+        (1, submitted(0, 1, 1)),
+        (1, STEP),
+        (11, done(0, 1, 10)),
+        (30, created(1)),
+        (30, STEP),
+        (50, created(2)),
+        (50, STEP),
+    ];
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let all_seen = seen.clone();
+    let steps = AtomicUsize::new(0);
+    let submit = |harness: &Harness, value| {
+        let work = Work {
+            accesses: &[],
+            token: 0,
+        };
+        harness.backend.submit(QueueId(0), &work).unwrap();
+        harness.backend.signal(QueueId(0), value).unwrap();
+    };
+    let program = program(&records, move |harness, input| match input {
+        Input::Submitted { .. } => submit(harness, 1),
+        Input::Maintenance => {
+            let nth = steps.fetch_add(1, Ordering::Relaxed) % 3;
+            if nth == 1 {
+                submit(harness, 2);
+            }
+            let value = harness.backend.completed(QueueId(0)).unwrap();
+            all_seen.lock().unwrap().push(value);
+        }
+        _ => {}
+    });
+    let run = |runner: &Runner<'_>| {
+        seen.lock().unwrap().clear();
+        runner
+            .run(Box::new(|_: &Choice| 0), Vec::new(), false)
+            .unwrap()
+    };
+    let ran = program.with(run).unwrap();
+    // At 30 ms, it has just been submitted. At 50 ms, it is over.
+    assert_eq!(*seen.lock().unwrap(), [0, 1, 2]);
+    // That it is over at once can still be chosen.
+    let fence = |c: &&Choice| c.spot.place == Place::Fence(QueueId(0));
+    assert_eq!(ran.trail.iter().filter(fence).count(), 2);
+}
+
+#[test]
+fn whoever_only_waits_behind_a_deadlock_is_no_part_of_it() {
+    let act = || -> Arc<Act> {
+        let all = [(); 3].map(Mutex::new);
+        Arc::new(move |_: &Harness, input: &Input| {
+            let take =
+                |i: usize| locks::hold(["a", "b", "c"][i], &all[i], || all[i].lock().unwrap());
+            match input {
+                Input::Maintenance => {
+                    let _a = take(0);
+                    let _b = take(1);
+                }
+                Input::ResourceCreated { .. } => {
+                    let _b = take(1);
+                    let _a = take(0);
+                }
+                // Has something, and wants what the others have. Nobody wants what it has.
+                _ => {
+                    let _c = take(2);
+                    let _a = take(0);
+                }
+            }
+        })
+    };
+    let all = program_with(&[(1, created(1)), (1, view(2, 0, 1)), (1, STEP)], act).all();
+    let stuck = all.iter().filter_map(|ran| match &ran.end {
+        End::Deadlock(blocked) => Some((ran.places, blocked)),
+        _ => None,
+    });
+    let stuck: Vec<_> = stuck.collect();
+    assert!(!stuck.is_empty());
+    for (_, blocked) in stuck {
+        let holds: BTreeSet<&str> = blocked.iter().map(|b| &*b.holds[0]).collect();
+        assert_eq!(holds, ["a", "b"].into());
+    }
+}
+
+#[test]
+fn a_thread_that_the_code_starts_itself_and_that_reads_the_clock_is_noticed() {
+    let act = |harness: &Harness, _: &Input| {
+        let harness = harness.clone();
+        std::thread::spawn(move || harness.clock.now());
+        // Comes back only when the run has ended.
+        std::thread::park_timeout(Duration::from_secs(5));
+    };
+    let error = program(&[(1, created(1))], act).with(|_| ()).unwrap_err();
+    assert!(error.contains("called the clock on a thread"), "{error}");
 }

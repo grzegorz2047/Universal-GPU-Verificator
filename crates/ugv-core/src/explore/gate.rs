@@ -2,13 +2,13 @@
 
 use super::order::{Choice, Chooser, Pick, Place, Spot};
 use super::plan::Plan;
-use crate::locks::Watch;
+use crate::locks::{Watch, Watching};
 use crate::{
     Backend, BackendError, Clock, FakeBackend, Journal, Nanos, Observed, OutcomeSink, Placement,
     PlacementId, Stage, Subject, SyncHook, VirtualClock, Work,
 };
 use std::cell::Cell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::thread;
 use std::time::Duration;
@@ -90,6 +90,8 @@ enum At {
     /// Somewhere where it could go on.
     Here,
     Wants(usize, bool),
+    /// About to try a lock again after it did not get it.
+    Again(usize, bool),
     Waits(QueueId, u64),
     Sleeps(Nanos),
     Done,
@@ -106,6 +108,8 @@ struct Thread {
     held_up: bool,
     /// It has come to a place since the call began.
     moved: bool,
+    /// Locks that it tried to take in this call and did not get.
+    missed: BTreeSet<usize>,
     last: Place,
 }
 
@@ -210,6 +214,7 @@ impl Gate {
             places: 0,
             held_up: false,
             moved: false,
+            missed: BTreeSet::new(),
             last: Place::Begins,
         };
         let state = State {
@@ -334,11 +339,19 @@ impl Gate {
     fn can(&self, s: &State, thread: usize) -> bool {
         match s.threads[thread].at {
             At::Begins(task) => self.is_due(s, task) && !self.only_waits(s, thread, task),
-            At::Here => true,
+            At::Here | At::Again(..) => true,
             At::Wants(address, shared) => Self::free(s, address, shared),
             At::Waits(queue, value) => self.gpu.wait_ends(queue, value).is_none(),
             At::Sleeps(until) => self.clock.now() >= until,
             At::Done => false,
+        }
+    }
+
+    /// It could only fail once more to get a lock.
+    fn is_in_vain(s: &State, thread: usize) -> bool {
+        match s.threads[thread].at {
+            At::Again(address, shared) => !Self::free(s, address, shared),
+            _ => false,
         }
     }
 
@@ -407,8 +420,27 @@ impl Gate {
         for t in threads.clone() {
             stuck[t] &= s.locks.iter().any(|l| l.thread == t);
         }
-        let involved = threads.filter(|t| blocked[*t] || stuck[*t]);
-        Some(involved.map(|t| Self::blocked(s, t)).collect())
+        // Whoever only waits behind the others has no part in it.
+        let mut involved: BTreeSet<usize> = threads.filter(|t| blocked[*t] || stuck[*t]).collect();
+        loop {
+            let needed = |t: usize| {
+                involved
+                    .iter()
+                    .filter_map(|other| wants(*other))
+                    .any(|(address, shared)| {
+                        let mut own = s.locks.iter().filter(|l| l.thread == t);
+                        own.any(|l| l.address == address && !(shared && l.shared))
+                    })
+            };
+            // The last one that waits for a lock which nobody will give back stays.
+            let waiting = involved.iter().filter(|t| blocked[**t]).count();
+            let behind = involved.iter().copied().filter(|t| !needed(*t));
+            match behind.filter(|t| waiting > 1 || !blocked[*t]).max() {
+                Some(t) => involved.remove(&t),
+                None => break,
+            };
+        }
+        Some(involved.iter().map(|t| Self::blocked(s, *t)).collect())
     }
 
     fn blocked(s: &State, thread: usize) -> Blocked {
@@ -431,13 +463,21 @@ impl Gate {
 
     // ---- Deciding ----
 
-    fn ask(&self, s: &mut State, spot: Spot, options: Vec<Pick>, current: bool) -> Pick {
+    fn ask(
+        &self,
+        s: &mut State,
+        spot: Spot,
+        options: Vec<Pick>,
+        current: bool,
+        again: Option<usize>,
+    ) -> Pick {
         let open = s.threads.iter().filter_map(|t| t.task);
         let window = open.map(|t| self.plan.tasks[t].frame).min();
         let mut choice = Choice {
             spot,
             options,
             current,
+            again,
             window: window.unwrap_or_else(|| self.frame_at(self.clock.now())),
             taken: 0,
         };
@@ -468,7 +508,8 @@ impl Gate {
             let all = 0..s.threads.len();
             let mut on: Vec<usize> = all.filter(|t| self.can(&s, *t)).collect();
             let next = self.next_time(&s);
-            if on.is_empty() {
+            let in_vain = on.iter().all(|t| Self::is_in_vain(&s, *t));
+            if on.is_empty() || (in_vain && next.is_some()) {
                 let Some((at, _)) = next else {
                     let end = if s.locks.is_empty() && s.threads.iter().all(|t| t.at == At::Done) {
                         Ok(End::Finished)
@@ -503,7 +544,14 @@ impl Gate {
             };
             let left_out = s.threads.iter().enumerate().any(left_out);
             s.left_out += u64::from(left_out);
-            let could = current.filter(|t| on.contains(t));
+            // Whoever could only fail again goes last, and most of all if it has just failed.
+            on.sort_by_key(|t| Self::is_in_vain(&s, *t));
+            let again = came.filter(|t| current == came && Self::is_in_vain(&s, *t));
+            if let Some(me) = again {
+                on.retain(|t| *t != me);
+                on.push(me);
+            }
+            let could = current.filter(|t| on.contains(t) && again.is_none());
             if let Some(me) = could {
                 on.retain(|t| *t != me);
                 on.insert(0, me);
@@ -521,7 +569,7 @@ impl Gate {
             let pick = if options.len() == 1 {
                 options[0]
             } else {
-                self.ask(&mut s, spot.clone(), options, could.is_some())
+                self.ask(&mut s, spot.clone(), options, could.is_some(), again)
             };
             if let Some(me) = could.filter(|me| pick != Pick::Go(*me))
                 && !s.threads[me].held_up
@@ -714,16 +762,16 @@ impl Gate {
 
     // ---- The threads ----
 
+    /// Hears of the locks of the thread `me`, if the code announces them.
+    pub fn watch(self: &Arc<Self>, me: usize) -> Option<Watching> {
+        let gate = self.clone();
+        let watch = || crate::locks::watch(Arc::new(Announced { gate, me }));
+        self.announces().then(watch)
+    }
+
     /// What the thread `me` does.
-    pub fn work(self: &Arc<Self>, me: usize) {
+    pub fn work(&self, me: usize) {
         SELF.set(Some((self.address(), me)));
-        if self.announces() {
-            let watch = Announced {
-                gate: self.clone(),
-                me,
-            };
-            crate::locks::watch(Some(Arc::new(watch)));
-        }
         let tasks = &self.plan.threads[me].1;
         for (i, &task) in tasks.iter().enumerate() {
             if i == 0 {
@@ -737,15 +785,18 @@ impl Gate {
             }
             self.after_a_call(me, at);
         }
-        crate::locks::watch(None);
+    }
+
+    /// The thread `me` has ended, so another one goes on.
+    ///
+    /// It cannot say so itself. The code can have variables that belong to a thread, and their
+    /// destructors, which can call the backend, run after everything else on it.
+    pub fn ended(&self, me: usize) {
         let mut s = self.lock();
+        // The spot still names the last call.
+        let spot = self.spot(&mut s, me, Place::Ended);
         s.threads[me].at = At::Done;
         s.threads[me].task = None;
-        let spot = self.spot(&mut s, me, Place::Ended);
-        let spot = Spot {
-            seq: tasks.last().map(|t| self.plan.tasks[*t].input.seq),
-            ..spot
-        };
         drop(self.decide(s, spot, None));
     }
 
@@ -807,6 +858,7 @@ impl Gate {
             thread.visits.clear();
             thread.places = 0;
             thread.moved = false;
+            thread.missed.clear();
             if !self.late {
                 for before in &task.fences {
                     if let Some(point) = s.points.get(before)
@@ -829,8 +881,12 @@ impl Gate {
         if what == Input::Maintenance {
             self.staged(Stage::Maintain, || subject.maintain());
         } else {
-            if let Input::Submitted { queue, .. } = what {
-                self.gpu.set_done_by(queue, task.done_by);
+            // As in a replay: what the code submits itself from now on takes as long.
+            if let Input::Submitted { queue, .. } = what
+                && let Some(done_by) = task.done_by
+            {
+                let latency = done_by.saturating_sub(task.input.at_ns);
+                self.gpu.set_latency(queue, latency);
             }
             self.staged(Stage::Input, || {
                 self.journal.add(Observed::Input(what));
@@ -844,6 +900,16 @@ impl Gate {
             s.points.insert(index, self.gpu.last_point(queue));
         }
         s.done[index] = true;
+    }
+
+    /// Work of a submission that was recorded is over when the recording says so, however late the
+    /// call comes. That is not true of other work, which may be submitted meanwhile.
+    fn set_done_by(&self, queue: QueueId) {
+        let task = TASK.get().map(|t| &self.plan.tasks[t]);
+        let recorded = task
+            .filter(|t| matches!(t.input.what, Input::Submitted { queue: q, .. } if q == queue));
+        self.gpu
+            .set_done_by(queue, recorded.and_then(|t| t.done_by));
     }
 
     pub fn staged(&self, stage: Stage, run: impl FnOnce()) {
@@ -883,7 +949,7 @@ impl Gate {
         let spot = self.spot(&mut s, me, Place::Fence(queue));
         let counts = std::iter::once(0).chain(least + 1..=pending.len());
         let options = counts.map(Pick::Fences).collect();
-        let pick = self.ask(&mut s, spot, options, false);
+        let pick = self.ask(&mut s, spot, options, false, None);
         drop(s);
         if let Pick::Fences(count) = pick
             && count > 0
@@ -1007,14 +1073,19 @@ impl Watch for Announced {
         self.note(Did::Takes(name));
     }
 
-    fn trying(&self, lock: usize, name: &str, _: bool) {
+    fn trying(&self, lock: usize, name: &str, shared: bool) {
         let Some(mut s) = self.scheduled() else {
             return;
         };
         let name = self.known(&mut s, lock, name);
+        let at = if s.threads[self.me].missed.contains(&lock) {
+            At::Again(lock, shared)
+        } else {
+            At::Here
+        };
         drop(s);
         self.gate.moved(self.me, None);
-        self.gate.come(self.me, At::Here, Place::TryLock(name));
+        self.gate.come(self.me, at, Place::TryLock(name));
     }
 
     fn tried(&self, lock: usize, name: &str, shared: bool, taken: bool) {
@@ -1026,6 +1097,12 @@ impl Watch for Announced {
             let message = format!("the lock `{name}` was taken, although another thread has it");
             let message = self.gate.describe(&s, &message);
             self.gate.stop(&mut s, Err(message));
+        }
+        let missed = &mut s.threads[self.me].missed;
+        if taken {
+            missed.remove(&lock);
+        } else {
+            missed.insert(lock);
         }
         drop(s);
         if taken {
@@ -1066,6 +1143,7 @@ impl SyncHook for Front {
 
 impl Clock for Front {
     fn now(&self) -> Nanos {
+        self.0.enter("the clock");
         self.0.clock.now()
     }
 
@@ -1127,6 +1205,7 @@ impl Backend for Front {
 
     fn submit(&self, queue: QueueId, work: &Work<'_>) -> Result<(), BackendError> {
         self.0.call("submit");
+        self.0.set_done_by(queue);
         self.0.gpu.submit(queue, work)
     }
 

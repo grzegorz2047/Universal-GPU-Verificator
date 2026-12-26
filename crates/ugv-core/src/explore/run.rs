@@ -1,6 +1,7 @@
 use super::gate::{Did, End, FirstLock, Front, Gate, Step, here};
 use super::order::{Choice, Chooser};
 use super::plan::Plan;
+use crate::locks::Watching;
 use crate::replay::refusals;
 use crate::{
     Event, Factory, FakeBackend, FaultPlan, Harness, InputLog, Journal, Nanos, Observer, Stage,
@@ -219,21 +220,46 @@ impl<'a> Runner<'a> {
         keep(Some(subject));
 
         let mut threads = Vec::new();
+        let mut watching = Vec::new();
         for (me, (name, tasks)) in self.plan.threads.iter().enumerate() {
             if tasks.is_empty() {
                 continue;
             }
-            let gate = gate.clone();
+            let watch = gate.watch(me);
+            let id = watch.as_ref().map(Watching::id);
+            watching.push(watch);
+            let calls = gate.clone();
             let work = move || {
-                if let Err(panic) = catch_unwind(AssertUnwindSafe(|| gate.work(me))) {
-                    gate.panicked(panic_message(&*panic));
+                if let Some(id) = id {
+                    crate::locks::watched_by(id);
+                }
+                if let Err(panic) = catch_unwind(AssertUnwindSafe(|| calls.work(me))) {
+                    calls.panicked(panic_message(&*panic));
                 }
             };
-            let thread = thread::Builder::new().name(format!("ugv explore: {name}"));
-            let thread = thread.spawn(work);
-            threads.push(thread.map_err(|e| format!("cannot start a thread: {e}"))?);
+            let start = |name: String, what: Box<dyn FnOnce() + Send>| {
+                let thread = thread::Builder::new().name(name).spawn(what);
+                thread.map_err(|e| format!("cannot start a thread: {e}"))
+            };
+            let thread = start(format!("ugv explore: {name}"), Box::new(work))?;
+            // Its turn lasts until it has really ended, and only another thread can tell.
+            let gate = gate.clone();
+            let ended = move || {
+                // A panic was caught there.
+                let _ = thread.join();
+                gate.ended(me);
+            };
+            threads.push(start(
+                format!("ugv explore: end of {name}"),
+                Box::new(ended),
+            )?);
         }
-        let mut end = gate.conduct()?;
+        let end = gate.conduct();
+        if end != Ok(End::Finished) {
+            // Some threads stay where they are until the process ends, and could still use this.
+            std::mem::forget(watching);
+        }
+        let mut end = end?;
         if end == End::Finished {
             for thread in threads {
                 let _ = thread.join();
@@ -248,7 +274,13 @@ impl<'a> Runner<'a> {
             }
         }
         let more = ended(&gate);
-        keep(None);
+        if end == End::Finished {
+            keep(None);
+        } else {
+            // It stays as it is until the process ends, like the threads that are in the middle of
+            // it. Its destructor could wait for them, or call the backend.
+            std::mem::forget(gate.subject());
+        }
         let mut s = gate.lock();
         let ran = Ran {
             end,

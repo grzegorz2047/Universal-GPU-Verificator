@@ -35,9 +35,11 @@
 //! latter, announce only the outermost time. That a waiting writer keeps out new readers, as in
 //! some systems, is not modelled.
 
-use std::cell::RefCell;
+use std::cell::Cell;
+use std::collections::BTreeMap;
 use std::ops::{Deref, DerefMut};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, PoisonError, RwLock};
 
 /// Hears of the locks that one thread of a run takes and gives back.
 pub(crate) trait Watch: Send + Sync {
@@ -51,19 +53,58 @@ pub(crate) trait Watch: Send + Sync {
     fn released(&self, lock: usize);
 }
 
+/// Everybody who hears of locks now, each with a number of its own.
+static WATCHES: RwLock<BTreeMap<usize, Arc<dyn Watch>>> = RwLock::new(BTreeMap::new());
+
 thread_local! {
-    static WATCH: RefCell<Option<Arc<dyn Watch>>> = const { RefCell::new(None) };
+    /// Who hears of the locks of this thread. 0 for nobody. Only a number, because this has to work
+    /// while the thread ends, too. Then destructors of the code under test can still take locks,
+    /// and anything with a destructor of its own might be gone already.
+    static WATCH: Cell<usize> = const { Cell::new(0) };
 }
 
-/// From now on, `watch` hears of the locks of this thread. Returns the one before.
-pub(crate) fn watch(watch: Option<Arc<dyn Watch>>) -> Option<Arc<dyn Watch>> {
-    WATCH.with(|current| current.replace(watch))
+/// Until this is dropped, somebody hears of locks.
+pub(crate) struct Watching(usize);
+
+impl Watching {
+    pub(crate) fn id(&self) -> usize {
+        self.0
+    }
+}
+
+impl Drop for Watching {
+    fn drop(&mut self) {
+        let mut all = WATCHES.write().unwrap_or_else(PoisonError::into_inner);
+        let watch = all.remove(&self.0);
+        drop(all);
+        drop(watch);
+    }
+}
+
+/// Lets `watch` hear of the locks of each thread that says [`watched_by`].
+pub(crate) fn watch(watch: Arc<dyn Watch>) -> Watching {
+    static NEXT: AtomicUsize = AtomicUsize::new(1);
+    let id = NEXT.fetch_add(1, Ordering::Relaxed);
+    let mut all = WATCHES.write().unwrap_or_else(PoisonError::into_inner);
+    all.insert(id, watch);
+    Watching(id)
+}
+
+/// From now on, the watch with this number hears of the locks of this thread.
+pub(crate) fn watched_by(id: usize) {
+    WATCH.set(id);
 }
 
 fn tell(what: impl FnOnce(&dyn Watch)) {
-    // Not borrowed during the call, which can last. A thread that ends has none any more.
-    let watch = WATCH.try_with(|current| current.borrow().clone());
-    if let Ok(Some(watch)) = watch {
+    let id = WATCH.get();
+    if id == 0 {
+        return;
+    }
+    let all = WATCHES.read().unwrap_or_else(PoisonError::into_inner);
+    let watch = all.get(&id).cloned();
+    // The call can last.
+    drop(all);
+    if let Some(watch) = watch {
         what(&*watch);
     }
 }
@@ -219,9 +260,10 @@ mod tests {
 
     fn heard(run: impl FnOnce()) -> Vec<String> {
         let notes = Arc::new(Notes::default());
-        watch(Some(notes.clone()));
+        let watching = watch(notes.clone());
+        watched_by(watching.id());
         run();
-        watch(None);
+        watched_by(0);
         notes.0.lock().unwrap().clone()
     }
 

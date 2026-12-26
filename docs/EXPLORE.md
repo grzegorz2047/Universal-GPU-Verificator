@@ -43,7 +43,8 @@ fn announces_all_locks(&self) -> bool {
 
 `locks::share` is for the reading side of an `RwLock`. `locks::try_hold` and `locks::try_share`
 are for an attempt that does not wait: it can fail, and code that skips its work then is worth a
-look. In C and C++, with [`ugv.h`](../crates/ugv-c/include/ugv.h):
+look. Code that tries again until it gets the lock works, too: the others go on first, and trying
+again at once counts as a switch. In C and C++, with [`ugv.h`](../crates/ugv-c/include/ugv.h):
 
 ```cpp
 class Mutex { // instead of std::mutex, also with std::lock_guard
@@ -94,8 +95,13 @@ says so: perhaps only the order of the reports is wrong and not the code.
   notices it, and it may make a run come out differently each time; then the command says that the
   order cannot be repeated.
 
-If threads wait for each other, that is a finding: who holds what, and who wants what. They wait
-until the process ends, as code in C cannot be interrupted there.
+If threads wait for each other, that is a finding: who holds what, and who wants what. A thread that
+only waits behind them is not part of it. They wait until the process ends, as code in C cannot be
+interrupted there. After that, and after a panic, your code is not taken down any more, since its
+destructor could wait for one of them.
+
+A thread keeps its turn until it has ended. So destructors of its own variables (`thread_local!`)
+belong to the order, too.
 
 ## Which orders are tried
 
@@ -138,7 +144,9 @@ first.
 application may already have acted on it. It can pass at any time before, once the work before it
 and all that its queue waits for is over. That matters only when the code asks, so the choice is
 made at `completed` and `wait`: how many signals further is the queue? That is one moved fence,
-however many signals it is.
+however many signals it is. What your code submits itself, for example a copy during maintenance,
+is not in the recording. It takes as long as the last recorded submission of that queue, as in a
+`replay`.
 
 **The clock** moves when no thread can go on at the present time. All inputs of a frame are due at
 the same time, at its beginning. `explore` changes the times of the workload in this way before it

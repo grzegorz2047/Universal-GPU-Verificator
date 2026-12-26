@@ -191,6 +191,11 @@ impl Chooser for Priorities {
             }
             return 0;
         }
+        if let Some(thread) = choice.again {
+            // It could only fail once more.
+            self.priority[thread] = self.lowest;
+            self.lowest -= 1;
+        }
         let best = |priority: &[i64]| {
             let threads = choice.options.iter().enumerate();
             let threads = threads.filter_map(|(i, o)| match o {
