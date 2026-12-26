@@ -561,7 +561,7 @@ void ugv_record_resource_revived(ugv_recorder *recorder, uint64_t t, uint64_t re
 void ugv_record_zeroing_issued(ugv_recorder *recorder, uint64_t t, uint32_t queue, uint64_t heap,
                                uint64_t offset, uint64_t bytes)
 {
-    DROP_IF(recorder, bytes > UINT64_MAX - offset);
+    DROP_IF(recorder, queue > MAX_QUEUE || bytes > UINT64_MAX - offset);
     push(recorder, t, 263, queue, heap, offset, bytes, 0, 0);
 }
 
@@ -579,6 +579,7 @@ void ugv_record_snapshot(ugv_recorder *recorder, uint64_t t, uint64_t streamed_b
 void ugv_record_slot_used(ugv_recorder *recorder, uint64_t t, uint64_t resource, uint32_t queue,
                           uint64_t list, uint64_t heap, uint64_t offset)
 {
+    DROP_IF(recorder, queue > MAX_QUEUE);
     push(recorder, t, 266, queue, resource, heap, offset, list, 0);
 }
 
