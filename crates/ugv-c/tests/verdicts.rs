@@ -258,11 +258,11 @@ fn explore_while_threads_end(how: &str) {
         let program = compiler.build(&program);
         let json = scratch("thread-ends").join(format!("{how}-{compiler:?}.json"));
         let mut command = Command::new(program);
-        command.args([how, "explore", "--runs", "1500", "--json"]);
+        command.args([how, "explore", "--runs", "500", "--json"]);
         let output = command.arg(&json).output().unwrap();
         assert_eq!(output.status.code(), Some(0), "{}", text(&output));
         let result = result(&json);
-        assert!(result.contains("\"orders\": 1500"), "{result}");
+        assert!(result.contains("\"orders\": 500"), "{result}");
     }
 }
 

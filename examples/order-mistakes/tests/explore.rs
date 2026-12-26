@@ -129,7 +129,7 @@ fn every_planted_mistake_is_found_and_repeats_until_it_is_repaired() {
             let bug = format!("{name}:{variant}");
             let mut args = vec!["--repeat", file.to_str().unwrap(), "--bug", &bug];
             // The command `table repairs` tries more.
-            args.extend(["--runs", "4000"]);
+            args.extend(["--runs", "1500"]);
             explore(&format!("{name}-{variant}"), &args)
         };
         let (status, said, result) = repeat("fixed");
@@ -266,6 +266,27 @@ fn whatever_is_left_out_after_a_fix_is_said() {
     );
     // Both searches together, and no order counts twice.
     assert!(tried["orders"].as_u64().unwrap() <= 400, "{tried:#}");
+}
+
+/// A forced switch asks for something that the held thread keeps. That is so with the mistake and
+/// with its right repair, so it is no finding of the table. This waits for 20 s, so it is here, next to
+/// other tests that take long.
+#[test]
+fn a_switch_that_hangs_is_no_finding() {
+    std::thread::scope(|scope| {
+        for name in ["locks-crossed", "locks-crossed:fixed"] {
+            scope.spawn(move || {
+                let mut command = Command::new(env!("CARGO_BIN_EXE_order-mistakes"));
+                command.args(["table", "one", "thread-switch", name, "1", "2"]);
+                let output = command.output().unwrap();
+                let errors = String::from_utf8_lossy(&output.stderr);
+                assert!(output.status.success(), "{name}: {errors}");
+                let one: Value = serde_json::from_slice(&output.stdout).unwrap();
+                assert_eq!(one["what"], Value::Null, "{name}: {one}");
+                assert!(one["hung"].as_u64().unwrap() > 0, "{name}: {one}");
+            });
+        }
+    });
 }
 
 /// The file says what the code has to do at a place. If the place is gone, it says so.

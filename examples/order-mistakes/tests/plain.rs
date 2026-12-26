@@ -101,7 +101,7 @@ fn the_correct_copy_passes_longer_workloads() {
 /// Also if calls fail, or if a thread is held up at a named point.
 #[test]
 fn the_correct_copy_passes_with_faults() {
-    for (seed, scenario) in (1..=6).flat_map(|s| Scenario::ALL.map(|w| (s, w))) {
+    let check = |seed: u64, scenario: Scenario| {
         let trace = scenario.quick(seed);
         let duration = scenario.quick_duration_ns();
         for (profile, config) in Profile::ALL
@@ -114,7 +114,12 @@ fn the_correct_copy_passes_with_faults() {
             let context = format!("{config}, {name}, {profile}, quick seed {seed}");
             assert_clean(&trace, faults, &*make, &context);
         }
-    }
+    };
+    std::thread::scope(|scope| {
+        for (seed, scenario) in (1..=6).flat_map(|s| Scenario::ALL.map(|w| (s, w))) {
+            scope.spawn(move || check(seed, scenario));
+        }
+    });
 }
 
 #[test]

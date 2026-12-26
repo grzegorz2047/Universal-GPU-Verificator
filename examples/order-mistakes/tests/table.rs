@@ -17,21 +17,6 @@ fn one(method: &str, name: &str, seconds: &str) -> Value {
     serde_json::from_slice(&output.stdout).unwrap()
 }
 
-/// A forced switch asks for something that the held thread keeps. That is so with the mistake and
-/// with its right repair, so it is no finding.
-#[test]
-fn a_switch_that_hangs_is_no_finding() {
-    std::thread::scope(|scope| {
-        for name in ["locks-crossed", "locks-crossed:fixed"] {
-            scope.spawn(move || {
-                let one = one("thread-switch", name, "2");
-                assert_eq!(one["what"], Value::Null, "{name}: {one}");
-                assert!(one["hung"].as_u64().unwrap() > 0, "{name}: {one}");
-            });
-        }
-    });
-}
-
 /// The judge watches the run itself, so this would show if it blamed correct code.
 #[test]
 fn a_right_repair_breaks_nothing_in_real_time() {
