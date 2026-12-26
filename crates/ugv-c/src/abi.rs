@@ -120,5 +120,5 @@ pub struct Target {
     pub memory: Option<unsafe extern "C" fn(*mut c_void, *mut Memory) -> Status>,
     pub destroy: Option<unsafe extern "C" fn(*mut c_void) -> Status>,
     pub records_inputs: u32,
-    pub reserved: u32,
+    pub announces_all_locks: u32,
 }

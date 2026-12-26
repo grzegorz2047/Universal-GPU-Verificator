@@ -3,7 +3,7 @@
 mod common;
 mod twin;
 
-use common::{Language, compilers, root, scratch, test_program, text};
+use common::{Language, Program, compilers, root, scratch, test_program, text};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::OnceLock;
@@ -27,6 +27,15 @@ fn twin_in_c() -> Option<&'static Path> {
         compilers().first().map(|c| c.build(&program))
     });
     program.as_deref()
+}
+
+/// The same, but it keeps its lock for the whole of each call.
+fn twin_in_c_without_overlap() -> Option<PathBuf> {
+    let mut program = test_program("twin", Language::C11);
+    program.name = "twin-one-call".to_owned();
+    program.with_ugv = true;
+    program.defines.push("ONE_CALL_AT_A_TIME".to_owned());
+    compilers().first().map(|c| c.build(&program))
 }
 
 /// The file with a report, up to the measured times. Everything before is the result, and it
@@ -220,9 +229,62 @@ fn some_results_are_kept_for_a_comparison_between_systems() {
     std::fs::write(scratch("results").join("twin.json"), all).unwrap();
 }
 
+/// Calls that overlap are not for this: a replay cannot repeat them. That is
+/// `a_replay_does_not_repeat_submissions_that_overlap` in `ugv-cli`.
+/// Every order leads to the same steps in both, as they announce the same locks.
+#[test]
+fn explore_finds_the_same_in_c_as_in_rust() {
+    let Some(c) = twin_in_c() else {
+        return;
+    };
+    let jobs = [("streaming", "none"), ("shared-queues", "everything")];
+    let results = each(&jobs, |(workload, faults)| {
+        let mut args = ["explore", "--runs", "1500", "--workload"].to_vec();
+        args.extend([workload, "--faults", faults]);
+        both(c, &format!("explore-{workload}"), &args)
+    });
+    for (status, result) in results {
+        assert_eq!(status, 0, "{result}");
+        assert!(result.contains("\"orders\": 1500"), "{result}");
+    }
+}
+
+/// Runs code that takes a lock and calls the GPU while a thread ends, in many orders.
+fn explore_while_threads_end(how: &str) {
+    let source = root().join("crates/ugv-c/tests/c/thread_ends.cpp");
+    let mut program = Program::new(&format!("ends-{how}"), Language::Cpp11, &[&source]);
+    program.with_ugv = true;
+    for compiler in compilers() {
+        let program = compiler.build(&program);
+        let json = scratch("thread-ends").join(format!("{how}-{compiler:?}.json"));
+        let mut command = Command::new(program);
+        command.args([how, "explore", "--runs", "500", "--json"]);
+        let output = command.arg(&json).output().unwrap();
+        assert_eq!(output.status.code(), Some(0), "{}", text(&output));
+        let result = result(&json);
+        assert!(result.contains("\"orders\": 500"), "{result}");
+    }
+}
+
+/// On Windows, the system has a lock of its own meanwhile, and a switch would never come back.
+#[test]
+fn a_thread_local_object_in_cpp_can_call_the_gpu_when_its_thread_ends() {
+    explore_while_threads_end("local");
+    // Nobody else is chosen while a thread is there.
+    explore_while_threads_end("fails");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_key_of_a_thread_can_call_the_gpu_when_its_thread_ends() {
+    explore_while_threads_end("key");
+}
+
 #[test]
 fn the_allocator_in_c_passes_the_calibration_with_a_run_in_real_time() {
-    let Some(c) = twin_in_c() else { return };
+    let Some(c) = twin_in_c_without_overlap() else {
+        return;
+    };
     let args = [
         "calibrate",
         "--bug-seeds=6",

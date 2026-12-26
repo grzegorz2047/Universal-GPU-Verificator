@@ -83,6 +83,9 @@ impl fmt::Display for Rule {
 pub struct Violation {
     /// The rule.
     pub rule: Rule,
+    /// What went wrong, in a few words without any numbers. The same mistake has the same
+    /// kind in each run.
+    pub kind: &'static str,
     /// The sequence number of the input that was handled last.
     pub seq: u64,
     /// When it was noticed.

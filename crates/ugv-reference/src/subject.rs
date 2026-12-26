@@ -3,6 +3,7 @@
 use crate::books::Books;
 use crate::{Bug, Config};
 use std::sync::{Mutex, MutexGuard, PoisonError};
+use ugv_core::locks::{self, Held};
 use ugv_core::{AccessKind, Harness, MemoryReport, Subject, Work};
 use ugv_trace::{Input, ListId, Outcome, QueueId, UseKind};
 
@@ -24,8 +25,10 @@ impl Reference {
         }
     }
 
-    fn books(&self) -> MutexGuard<'_, Books> {
-        self.books.lock().unwrap_or_else(PoisonError::into_inner)
+    fn books(&self) -> Held<MutexGuard<'_, Books>> {
+        locks::hold("books", &self.books, || {
+            self.books.lock().unwrap_or_else(PoisonError::into_inner)
+        })
     }
 
     /// Submits a command list.
@@ -130,6 +133,10 @@ impl Subject for Reference {
         }
         self.books().destroy_unwanted(&mut examined);
         self.harness.outcomes.report(Outcome::StepDone { examined });
+    }
+
+    fn announces_all_locks(&self) -> bool {
+        true
     }
 
     fn memory(&self) -> MemoryReport {

@@ -234,6 +234,7 @@ impl State {
         let slot = self.heaps.get_mut(&heap)?.slots.get_mut(start)?;
         let death = slot.dead.as_mut()?;
         death.blamed = why.is_none();
+        const KIND: &str = "dead and never freed";
         let (rule, about) = (Rule::ReclaimInTime, About::Range(heap, start, end));
         let message = move || {
             format!(
@@ -247,12 +248,12 @@ impl State {
             if let Some(number) = open {
                 self.findings.close(rule, number);
             }
-            self.broken(rule, about, &queues, Some(resource), message);
+            self.broken((rule, KIND), about, &queues, Some(resource), message);
             return None;
         };
         if open.is_none() {
             let message = || format!("{}. Not certain: {why}", message());
-            let case = self.unsettled(rule, &about, &queues, Some(resource), message);
+            let case = self.unsettled((rule, KIND), &about, &queues, Some(resource), message);
             let slot = self.heaps.get_mut(&heap)?.slots.get_mut(start)?;
             slot.dead.as_mut()?.open = case;
         }

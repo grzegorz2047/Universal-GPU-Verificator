@@ -333,6 +333,12 @@ its resource is not wanted any more but the memory cannot be reused yet.
 
 `list`? may be missing, see [Command lists](#command-lists).
 
+Every input can also have `thread`, a number from 1 to 65535: the thread of your program on
+which it happened. Only `ugv explore` uses it, which otherwise has to guess which thread did
+what. Give it to all inputs or to none, but not to `fence-completed` and `out-of-memory`, which
+happen on no thread. Versions of `ugv` from before this field **refuse** such a file with a
+message, in both forms, and never misread it. If you need them, leave the field out.
+
 `kind` in `first-use`: `upload` (writes a part, the rest keeps its contents), `view`
 (reads), `barrier` (neither reads nor writes), `copy` (reads as the source of a
 copy).
@@ -421,7 +427,7 @@ Everything is little-endian, in blocks of 64 bytes. Words have 8 bytes.
 |---|---|
 | 0 | sequence number |
 | 1 | time |
-| 2 | bits 0–15: number of the type; bits 16–31: 0; bits 32–63: *small* |
+| 2 | bits 0–15: number of the type; bits 16–31: `thread` of an input or 0; bits 32–63: *small* |
 | 3–7 | *a*, *b*, *c*, *d*, *e* |
 
 Records may be in any order in the file. Fields that are not listed are 0.

@@ -4,6 +4,7 @@ use crate::cache::{List, Shape, TextureCache, Use};
 use std::collections::BTreeMap;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use ugv_cli::Target;
+use ugv_core::locks::{self, Held};
 use ugv_core::{Factory, Harness, MemoryReport, OutcomeSink, Subject, SyncPoints};
 use ugv_trace::{Input, ListId, Memory, Outcome, QueueId, ResourceDesc, ResourceId, UseKind};
 
@@ -31,8 +32,10 @@ struct Known {
 }
 
 impl Adapter {
-    fn lock(&self) -> MutexGuard<'_, State> {
-        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    fn lock(&self) -> Held<MutexGuard<'_, State>> {
+        locks::hold("cache", &self.state, || {
+            self.state.lock().unwrap_or_else(PoisonError::into_inner)
+        })
     }
 }
 
@@ -132,6 +135,11 @@ impl Subject for Adapter {
     fn maintain(&self) {
         let examined = self.lock().cache.maintain();
         self.outcomes.report(Outcome::StepDone { examined });
+    }
+
+    /// There is only one.
+    fn announces_all_locks(&self) -> bool {
+        true
     }
 
     fn memory(&self) -> MemoryReport {

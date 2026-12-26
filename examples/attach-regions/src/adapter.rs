@@ -5,6 +5,7 @@ use crate::rule::{NAME, RecycleEmpty};
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use ugv_cli::{RuleSettings, Target};
+use ugv_core::locks::{self, Held};
 use ugv_core::{AccessKind, Factory, Harness, InputLog, MemoryReport, OutcomeSink, Subject};
 use ugv_judge::CustomRule;
 use ugv_trace::{Input, ListId, Memory, Outcome, ResourceDesc, ResourceId, UseKind};
@@ -29,8 +30,10 @@ struct Known {
 }
 
 impl Adapter {
-    fn lock(&self) -> MutexGuard<'_, State> {
-        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    fn lock(&self) -> Held<MutexGuard<'_, State>> {
+        locks::hold("regions", &self.state, || {
+            self.state.lock().unwrap_or_else(PoisonError::into_inner)
+        })
     }
 }
 
@@ -132,6 +135,11 @@ impl Subject for Adapter {
         true
     }
 
+    /// There is only one.
+    fn announces_all_locks(&self) -> bool {
+        true
+    }
+
     fn memory(&self) -> MemoryReport {
         let (heap_bytes, dead_bytes, free_bytes) = self.lock().regions.memory();
         MemoryReport {
@@ -167,7 +175,15 @@ impl Target for RegionTarget {
         let divisor = match config {
             "whole-heap" => 1,
             "quarter-heap" => 4,
-            _ => return Err(format!("`{config}` is neither whole-heap nor quarter-heap")),
+            // Not in the list above. A region is only used again when it is full and then empty, and
+            // in the short workloads of `ugv explore`, only regions as small as these come that far.
+            "eighth-heap" => 8,
+            "sixteenth-heap" => 16,
+            _ => {
+                return Err(format!(
+                    "`{config}` is none of whole-heap, quarter-heap, eighth-heap, sixteenth-heap"
+                ));
+            }
         };
         if let Some(bug) = bug {
             return Err(format!("`{bug}`: this allocator has no bugs to switch on"));

@@ -1,7 +1,10 @@
 //! The binary form. `docs/FORMAT.md` specifies it.
 
-use crate::record::{Words, check, decode, encode_input, encode_outcome, encode_raw};
+use crate::record::{
+    Words, check, decode, encode_input, encode_outcome, encode_raw, set_thread, thread_of,
+};
 use crate::{OtherRecord, Record, Recorded, Recording, Settings, text};
+use std::collections::BTreeMap;
 use std::fmt;
 use std::io::{self, Read, Write};
 
@@ -131,8 +134,13 @@ impl<W: Write> TraceWriter<W> {
 
     /// Appends a record. Fails if it has fields that only the text form can hold.
     pub fn record(&mut self, record: &Recorded<Record>) -> Result<(), TraceError> {
+        self.record_on(record, 0)
+    }
+
+    /// The same for an input that happened on this thread of the program. 0 if it is not known.
+    fn record_on(&mut self, record: &Recorded<Record>, thread: u16) -> Result<(), TraceError> {
         let Recorded { seq, at_ns, what } = record;
-        let words = match what {
+        let mut words = match what {
             Record::Input(input) => encode_input(*seq, *at_ns, input),
             Record::Outcome(outcome) => encode_outcome(*seq, *at_ns, outcome),
             Record::Other(OtherRecord::Raw { kind, small, data }) => {
@@ -143,6 +151,7 @@ impl<W: Write> TraceWriter<W> {
                 return Err(TraceError::TextOnly { name });
             }
         };
+        set_thread(&mut words, thread);
         Ok(self.words(&words)?)
     }
 
@@ -190,8 +199,10 @@ impl Recording {
     /// Writes the binary form. A recording without an end stays one.
     pub fn write_binary<W: Write>(&self, out: W) -> Result<W, TraceError> {
         let mut writer = TraceWriter::new(out, self.settings())?;
+        let threads = self.inputs.threads();
         for record in self.records() {
-            writer.record(&record)?;
+            let thread = threads.get(&record.seq).copied().unwrap_or(0);
+            writer.record_on(&record, thread)?;
         }
         if !self.complete {
             writer.out.flush()?;
@@ -268,6 +279,7 @@ fn parse(bytes: &[u8]) -> Result<Recording, TraceError> {
         return Err(TraceError::Damaged("record count mismatch"));
     }
     let mut records = Vec::with_capacity(blocks.len());
+    let mut threads = BTreeMap::new();
     for (index, block) in (0u64..).zip(blocks) {
         let words: Words = std::array::from_fn(|i| word(block, i));
         let [seq, at_ns, ..] = words;
@@ -279,9 +291,13 @@ fn parse(bytes: &[u8]) -> Result<Recording, TraceError> {
         let what = decode(&words).map_err(bad)?;
         check(&what).map_err(bad)?;
         records.push(Recorded { seq, at_ns, what });
+        if thread_of(&words) != 0 {
+            threads.insert(seq, thread_of(&words));
+        }
     }
     let dropped = if complete { word(footer, 2) } else { 0 };
     let mut recording = Recording::new(settings, records, dropped, complete)?;
     recording.zero_blocks = zero_blocks;
+    recording.inputs = recording.inputs.with_threads(threads);
     Ok(recording)
 }

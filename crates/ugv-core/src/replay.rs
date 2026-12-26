@@ -19,7 +19,7 @@ use ugv_trace::{
 const MS: Nanos = 1_000_000;
 
 /// The longest recording that is accepted: one day.
-const MAX_LENGTH: Nanos = 24 * 60 * 60 * 1000 * MS;
+pub(crate) const MAX_LENGTH: Nanos = 24 * 60 * 60 * 1000 * MS;
 
 /// Numbers of queues above this are taken for damage.
 pub(crate) const MAX_QUEUES: u32 = 1024;
@@ -721,6 +721,15 @@ impl Hasher for Fnv {
 
 impl Observer for Digest {
     fn observe(&self, event: &Event) {
-        event.hash(&mut *self.0.lock().unwrap_or_else(PoisonError::into_inner));
+        // Not the number of the call, which is only a name.
+        let Event {
+            index,
+            at_ns,
+            seq,
+            call: _,
+            what,
+        } = event;
+        let mut sum = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        (index, at_ns, seq, what).hash(&mut *sum);
     }
 }

@@ -1,11 +1,12 @@
 //! The text form: one JSON object per line. `docs/FORMAT.md` specifies it.
 
-use crate::record::{FIRST_CUSTOM, FIRST_OUTCOME, check};
+use crate::record::{FIRST_CUSTOM, FIRST_OUTCOME, check, encode_input};
 use crate::{
     FORMAT_VERSION, Input, OtherRecord, Outcome, Record, Recorded, Recording, Settings, TraceError,
 };
 use serde::Serialize;
 use serde_json::{Map, Value, json};
+use std::collections::BTreeMap;
 use std::io::{self, Write};
 
 /// The names of the types, in the order of their numbers from 1.
@@ -26,6 +27,14 @@ const INPUTS: [&str; 14] = [
     "discarded",
 ];
 
+impl Input {
+    /// The name of its type in the text form.
+    pub fn name(&self) -> &'static str {
+        let kind = encode_input(0, 0, self)[2] as u16;
+        INPUTS[usize::from(kind) - 1]
+    }
+}
+
 /// The same, from [`FIRST_OUTCOME`] + 1.
 const OUTCOMES: [&str; 10] = [
     "slot-allocated",
@@ -45,6 +54,9 @@ const OUTCOMES: [&str; 10] = [
 struct Line<'a, T> {
     seq: u64,
     t: u64,
+    /// The thread of the program, only for inputs.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    thread: Option<u16>,
     #[serde(flatten)]
     what: &'a T,
 }
@@ -60,14 +72,43 @@ pub(crate) fn write<W: Write>(recording: &Recording, mut out: W) -> io::Result<W
         what,
     } in recording.records()
     {
+        let thread = recording.inputs.threads().get(&seq).copied();
         match &what {
-            Record::Input(what) => serde_json::to_writer(&mut out, &Line { seq, t, what })?,
-            Record::Outcome(what) => serde_json::to_writer(&mut out, &Line { seq, t, what })?,
+            Record::Input(what) => {
+                serde_json::to_writer(
+                    &mut out,
+                    &Line {
+                        seq,
+                        t,
+                        thread,
+                        what,
+                    },
+                )?;
+            }
+            Record::Outcome(what) => {
+                serde_json::to_writer(
+                    &mut out,
+                    &Line {
+                        seq,
+                        t,
+                        thread,
+                        what,
+                    },
+                )?;
+            }
             Record::Other(OtherRecord::Raw { kind, small, data }) => {
                 let name = settings.records.iter().find(|(_, k)| *k == kind);
                 let name = name.map_or_else(|| format!("#{kind}"), |(name, _)| name.clone());
                 let what = &json!({ "type": name, "small": small, "data": data });
-                serde_json::to_writer(&mut out, &Line { seq, t, what })?;
+                serde_json::to_writer(
+                    &mut out,
+                    &Line {
+                        seq,
+                        t,
+                        thread,
+                        what,
+                    },
+                )?;
             }
             Record::Other(OtherRecord::Text { name, fields }) => {
                 let mut fields = fields.clone();
@@ -77,6 +118,7 @@ pub(crate) fn write<W: Write>(recording: &Recording, mut out: W) -> io::Result<W
                     &Line {
                         seq,
                         t,
+                        thread,
                         what: &fields,
                     },
                 )?;
@@ -120,6 +162,7 @@ pub(crate) fn parse(bytes: &[u8]) -> Result<Recording, TraceError> {
     let mut records: Vec<Recorded<Record>> = Vec::new();
     let (mut next_seq, mut last_t) = (0, 0);
     let mut dropped = None;
+    let mut threads = BTreeMap::new();
     for (line, text) in lines {
         if dropped.is_some() {
             return Err(bad(line, "there is more after the end record".to_owned()));
@@ -144,11 +187,24 @@ pub(crate) fn parse(bytes: &[u8]) -> Result<Recording, TraceError> {
         let at_ns = number("t", last_t)?;
         next_seq = seq.saturating_add(1);
         last_t = at_ns;
+        let input = fields.get("type").and_then(Value::as_str);
+        if input.is_some_and(|name| INPUTS.contains(&name))
+            && let Some(thread) = fields.remove("thread")
+        {
+            let number = thread.as_u64().and_then(|n| u16::try_from(n).ok());
+            let number = number.filter(|n| *n > 0);
+            let number = number
+                .ok_or_else(|| bad(line, "`thread` is a number from 1 to 65535".to_owned()))?;
+            threads.insert(seq, number);
+        }
         let what = record(fields, &settings).map_err(|message| bad(line, message))?;
         check(&what).map_err(|field| bad(line, format!("bad {field}")))?;
         records.push(Recorded { seq, at_ns, what });
     }
-    Recording::new(settings, records, dropped.unwrap_or(0), dropped.is_some())
+    let complete = dropped.is_some();
+    let mut recording = Recording::new(settings, records, dropped.unwrap_or(0), complete)?;
+    recording.inputs = recording.inputs.with_threads(threads);
+    Ok(recording)
 }
 
 /// The message of `error` without its position, which counts within the line.

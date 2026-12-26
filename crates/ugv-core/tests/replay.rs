@@ -990,3 +990,31 @@ fn a_live_step_sees_one_state_of_the_gpu() {
     assert!(steps > 20, "{steps}");
     assert_eq!((changed, too_early), (0, 0), "in {steps} steps");
 }
+
+/// A queue is busy for longer than the application has something to do.
+#[test]
+fn maintenance_can_go_on_until_the_queues_are_empty() {
+    let text = r#"{"ugv":1}
+        {"t":0,"type":"resource-created","id":1,"desc":{"bytes":4096}}
+        {"t":0,"type":"first-use","id":1,"queue":0,"kind":"view"}
+        {"t":0,"type":"submitted","queue":0,"submission":1}
+        {"t":150000000,"type":"fence-completed","queue":0,"submission":1,"delay_ns":150000000}"#;
+    let script = Recording::read(text.as_bytes()).unwrap().inputs;
+    let last_step = |settle_ns| {
+        let recorder = Recorder::new(Vec::new(), &settings(&script), DEFAULT_MEMORY_BYTES);
+        let recorder = Arc::new(recorder.unwrap());
+        let config = LiveConfig {
+            settle_ns,
+            ..LiveConfig::default()
+        };
+        run_and_record(&script, config, &Naive::build, &recorder).unwrap();
+        let file = recorder.finish().unwrap().unwrap();
+        let recorded = Recording::read(&file[..]).unwrap().inputs;
+        let steps = recorded.records().iter();
+        let steps = steps.filter(|r| r.what == Input::Maintenance);
+        steps.map(|r| r.at_ns).max().unwrap_or(0)
+    };
+    assert!(last_step(None) < 100 * MS);
+    // One step is each 10 ms.
+    assert!(last_step(Some(100 * MS)) >= 240 * MS);
+}

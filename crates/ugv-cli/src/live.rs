@@ -1,18 +1,21 @@
 //! A run with real threads in real time, compared with its own replay.
 
 use crate::report::mib;
+use crate::run::Watch;
 use crate::{Checker, Deviation, Limits, Tolerance, largest_difference};
 use serde::Serialize;
+use std::collections::BTreeMap;
 use std::fmt::{self, Write as _};
 use std::io;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
 use std::sync::{Arc, Mutex, PoisonError};
-use ugv_core::live::{self, LiveConfig, run_and_record};
+use ugv_core::live::{self, LiveConfig, run_and_record, run_and_watch};
 use ugv_core::{
     BackendOp, Event, HeapRequest, Nanos, Observed, Observer, ReplayConfig, ReplayError, Stage,
     panic_message, replay,
 };
+use ugv_judge::{JudgeConfig, Verdict};
 use ugv_trace::synth::{Streaming, streaming};
 use ugv_trace::{
     DEFAULT_MEMORY_BYTES, Input, InputTrace, Outcome, Recorded, Recorder, Recording, Snapshot,
@@ -41,6 +44,44 @@ pub struct LiveRun {
     records_inputs: bool,
     /// From this record on, the code gave everything back.
     shutdown_seq: u64,
+    /// Every fence that was reached, with the sequence number of the next record.
+    fences: Vec<Event>,
+}
+
+/// A run in real time that the judge has watched itself.
+#[derive(Clone, Debug)]
+pub struct Watched {
+    /// What it says about it. The times are those since the beginning of the run.
+    pub verdict: Verdict,
+    /// What the code under test said when it panicked, if it did.
+    pub panic: Option<String>,
+}
+
+impl Checker<'_> {
+    /// Runs a workload with real threads in real time, and applies all rules but rule 5 to the run
+    /// itself, as in a replay. So nothing is missing that a recording does not contain. Maintenance
+    /// goes on until all queues are empty, and for `settle_ns` more: after the limit of rule 3,
+    /// correct code has freed everything.
+    pub fn live(
+        &self,
+        script: &InputTrace,
+        settle_ns: Nanos,
+    ) -> Result<Watched, Box<dyn std::error::Error>> {
+        let config = LiveConfig {
+            settle_ns: Some(settle_ns),
+            ..LiveConfig::default()
+        };
+        let watch = Watch::new(self.target, self.rules, JudgeConfig::default());
+        let run = || run_and_watch(script, config, self.factory(), watch.observers.clone());
+        let panic = match catch_unwind(AssertUnwindSafe(run)) {
+            Ok(ended) => ended.map(|_| None)?,
+            Err(panic) => Some(panic_message(&*panic)),
+        };
+        Ok(Watched {
+            verdict: watch.verdict(self.rules),
+            panic,
+        })
+    }
 }
 
 /// How a replay compares with the live run that it repeats.
@@ -82,6 +123,11 @@ pub struct FirstDifference {
     pub live: Vec<String>,
     /// The same for the replay and its decision in that place.
     pub replayed: Vec<String>,
+    /// For each queue, the last two fences that the live run had reached there, and the next
+    /// one, marked `+`. Also those that no record tells of.
+    pub live_fences: Vec<String>,
+    /// The same for the replay.
+    pub replayed_fences: Vec<String>,
 }
 
 /// So many lines before and after a difference.
@@ -100,6 +146,32 @@ fn around<T>(
     let mark = |i| if Some(i) == place { ">" } else { " " };
     let lines = lines.map(|(i, one)| format!("{} {}", mark(i), line(one)));
     lines.collect()
+}
+
+/// Of each queue, the last two fences before a place and the one after it.
+fn fences_around(before: &[&Event], after: &[&Event]) -> Vec<String> {
+    let queue = |event: &Event| match event.what {
+        Observed::Op(BackendOp::FenceReached { queue, .. }) => Some(queue),
+        _ => None,
+    };
+    let mut lines = Vec::new();
+    for (mark, count, events) in [
+        (" ", 2, before.iter().rev().collect::<Vec<_>>()),
+        ("+", 1, after.iter().collect()),
+    ] {
+        let mut seen = BTreeMap::new();
+        for event in events {
+            let Some(queue) = queue(event) else { continue };
+            let seen: &mut u32 = seen.entry(queue).or_default();
+            *seen += 1;
+            if *seen <= count {
+                let text = line(event.seq, event.at_ns, &format!("{:?}", event.what));
+                lines.push((event.at_ns, queue, format!("{mark} {text}")));
+            }
+        }
+    }
+    lines.sort();
+    lines.into_iter().map(|(_, _, line)| line).collect()
 }
 
 fn line(seq: u64, at_ns: Nanos, what: &str) -> String {
@@ -171,12 +243,13 @@ impl LiveRun {
         checker: &Checker<'_>,
         script: &InputTrace,
     ) -> Result<Self, Box<dyn std::error::Error>> {
+        let config = LiveConfig::default();
         let recorder = Arc::new(Recorder::new(
             Vec::new(),
             &live::settings(script),
             DEFAULT_MEMORY_BYTES,
         )?);
-        let run = || run_and_record(script, LiveConfig::default(), checker.factory(), &recorder);
+        let run = || run_and_record(script, config, checker.factory(), &recorder);
         let summary = catch_unwind(AssertUnwindSafe(run)).map_err(|panic| {
             format!("the code under test panicked: {}", panic_message(&*panic))
         })??;
@@ -186,6 +259,7 @@ impl LiveRun {
             file,
             records_inputs: summary.records_inputs,
             shutdown_seq: summary.shutdown_seq,
+            fences: summary.fences,
         })
     }
 
@@ -243,7 +317,14 @@ impl LiveRun {
         let finish = format!("{:?}", Stage::Finish);
         all.insert(shutdown, (self.shutdown_seq, at_ns, finish));
         let place = live.map(|seq| all.partition_point(|r| r.0 < seq));
+        let live_place = live.unwrap_or(self.shutdown_seq);
+        let live_fences: Vec<&Event> = self.fences.iter().collect();
+        let passed = live_fences.partition_point(|e| e.seq <= live_place);
+        let (before, after) = notes.split_at(replayed.unwrap_or(end));
+        let [before, after] = [before, after].map(|notes| notes.iter().collect::<Vec<_>>());
         FirstDifference {
+            live_fences: fences_around(&live_fences[..passed], &live_fences[passed..]),
+            replayed_fences: fences_around(&before, &after),
             live: around(&all, place, shutdown, |(seq, at, what)| {
                 line(*seq, *at, what)
             }),
@@ -353,9 +434,16 @@ impl LiveRun {
 
 impl fmt::Display for FirstDifference {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        for (name, lines) in [("live run", &self.live), ("replay", &self.replayed)] {
+        for (name, lines, fences) in [
+            ("live run", &self.live, &self.live_fences),
+            ("replay", &self.replayed, &self.replayed_fences),
+        ] {
             writeln!(f, "  the first difference in the {name} (`>`):")?;
             for line in lines {
+                writeln!(f, "    {line}")?;
+            }
+            writeln!(f, "  the fences around it in the {name} (`+`: later):")?;
+            for line in fences {
                 writeln!(f, "    {line}")?;
             }
         }

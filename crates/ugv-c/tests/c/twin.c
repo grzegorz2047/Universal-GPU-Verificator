@@ -114,6 +114,18 @@ typedef struct allocator {
 
 /* ---- Small things ---- */
 
+static void take_lock(allocator *al)
+{
+    ugv_lock_wanted(&al->lock, "books", 0);
+    mutex_lock(&al->lock);
+}
+
+static void give_lock(allocator *al)
+{
+    mutex_unlock(&al->lock);
+    ugv_lock_released(&al->lock);
+}
+
 static void *zeroed(size_t count, size_t size)
 {
     void *memory = calloc(count, size);
@@ -438,6 +450,31 @@ static void throw_away(allocator *al, uint32_t q, uint64_t number)
     free(l);
 }
 
+/* It gives its lock back while it submits and in the middle of a maintenance step, so its calls
+ * can overlap. A recording does not say how far each of two such calls was, and a replay makes
+ * one after the other. Built with ONE_CALL_AT_A_TIME, it keeps its lock for the whole call. Then
+ * a replay has to repeat every decision. */
+static void let_others_in(allocator *al)
+{
+#ifdef ONE_CALL_AT_A_TIME
+    (void)al;
+#else
+    give_lock(al);
+#endif
+}
+
+/* The same place, afterwards. */
+static void go_on(allocator *al, const char *point)
+{
+#ifdef ONE_CALL_AT_A_TIME
+    (void)al;
+    (void)point;
+#else
+    ugv_point(al->gpu, point);
+    take_lock(al);
+#endif
+}
+
 static void submit(allocator *al, uint32_t q, uint64_t number)
 {
     list *l = find_list(al, q, number);
@@ -475,11 +512,10 @@ static void submit(allocator *al, uint32_t q, uint64_t number)
         }
     }
     /* Maintenance may run now. The slots are safe from it, as the list is still open. */
-    mutex_unlock(&al->lock);
+    let_others_in(al);
     status = UGV_FAILED;
     RETRY(status, ugv_submit(al->gpu, q, accesses, count));
-    ugv_point(al->gpu, "submitted, not signalled");
-    mutex_lock(&al->lock);
+    go_on(al, "submitted, not signalled");
     free(accesses);
     for (i = 0; i < count; i++) {
         if (status == UGV_OK) {
@@ -539,7 +575,7 @@ static ugv_status input(void *subject, const ugv_input *in)
     static const uint32_t kinds[] = {UGV_WRITE_PART, UGV_READ, UGV_TOUCH, UGV_READ};
     allocator *al = (allocator *)subject;
     resource *r;
-    mutex_lock(&al->lock);
+    take_lock(al);
     ugv_log_input(al->gpu, in);
     r = find_resource(al, in->id);
     switch (in->type) {
@@ -582,7 +618,7 @@ static ugv_status input(void *subject, const ugv_input *in)
         /* Addresses do not matter here. */
         break;
     }
-    mutex_unlock(&al->lock);
+    give_lock(al);
     return UGV_OK;
 }
 
@@ -591,7 +627,7 @@ static ugv_status maintain(void *subject)
     allocator *al = (allocator *)subject;
     uint64_t examined = 0;
     uint32_t q;
-    mutex_lock(&al->lock);
+    take_lock(al);
     ugv_log_maintenance(al->gpu);
     al->steps++;
     for (q = 0; q < al->queue_count; q++) {
@@ -617,12 +653,11 @@ static ugv_status maintain(void *subject)
             }
         }
     }
-    mutex_unlock(&al->lock);
-    ugv_point(al->gpu, "slots freed, heaps not");
-    mutex_lock(&al->lock);
+    let_others_in(al);
+    go_on(al, "slots freed, heaps not");
     examined += al->heap_count;
     destroy_heaps(al, EMPTY_STEPS);
-    mutex_unlock(&al->lock);
+    give_lock(al);
     ugv_report_step_done(al->gpu, examined);
     return UGV_OK;
 }
@@ -630,11 +665,11 @@ static ugv_status maintain(void *subject)
 static ugv_status memory(void *subject, ugv_memory *figures)
 {
     allocator *al = (allocator *)subject;
-    mutex_lock(&al->lock);
+    take_lock(al);
     figures->heap_bytes = al->heap_bytes;
     figures->dead_bytes = al->dead_bytes;
     figures->free_bytes = al->heap_bytes - al->slot_bytes;
-    mutex_unlock(&al->lock);
+    give_lock(al);
     return UGV_OK;
 }
 
@@ -743,5 +778,6 @@ int main(int argc, char **argv)
     target.memory = memory;
     target.destroy = destroy;
     target.records_inputs = 1;
+    target.announces_all_locks = 1;
     return ugv_main(argc, argv, &target);
 }
