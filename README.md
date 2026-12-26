@@ -75,12 +75,18 @@ fences are enough for rules 1 and 4. A program that has several command lists op
 time gives each a number. [`docs/FORMAT.md`](docs/FORMAT.md) has it all;
 [`examples/c-writer`](examples/c-writer/pool.c) is a complete program in C.
 
+**In C or C++, at full speed:** copy two files, [`c/ugv_record.h`](c/ugv_record.h) and
+[`c/ugv_record.c`](c/ugv_record.c), and record from any number of threads.
+[`docs/C.md`](docs/C.md) shows it in 20 lines.
+
 **With all rules and injected faults:** let your code talk to the two traits `Backend`
 and `Clock`, and write a small adapter. [`ARCHITECTURE.md`](ARCHITECTURE.md) goes
-through it step by step. Two examples do it:
+through it step by step. This works in Rust, and in C and C++ with the header
+[`ugv.h`](crates/ugv-c/include/ugv.h), see [`docs/C.md`](docs/C.md). The examples:
 
 | Example | Code under test |
 |---|---|
+| [`attach-vma`](examples/attach-vma) | in C++: a texture cache on the published [VulkanMemoryAllocator](https://github.com/GPUOpen-LibrariesAndSDKs/VulkanMemoryAllocator) |
 | [`attach-gpu-alloc`](examples/attach-gpu-alloc) | a texture cache on the published allocator [`gpu-alloc`](https://crates.io/crates/gpu-alloc) |
 | [`attach-regions`](examples/attach-regions) | an allocator without free lists that recycles whole heaps, with a rule of its own and a settings file |
 

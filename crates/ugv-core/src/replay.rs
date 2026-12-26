@@ -367,7 +367,8 @@ fn staged(journal: &Journal, stage: Stage, run: impl FnOnce()) {
     journal.add(Observed::End(stage));
 }
 
-fn panic_message(panic: &(dyn Any + Send)) -> String {
+/// What a panic of the code under test said.
+pub fn panic_message(panic: &(dyn Any + Send)) -> String {
     let text = panic.downcast_ref::<&str>().map(|s| (*s).to_owned());
     text.or_else(|| panic.downcast_ref::<String>().cloned())
         .unwrap_or_else(|| "(no message)".to_owned())

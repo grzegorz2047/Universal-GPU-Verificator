@@ -391,7 +391,8 @@ UTF-8, one JSON object per line. Empty lines are skipped, and `\r\n` is fine.
   missing and is then the one before.
 * The last line is `{"type":"end","records":N,"dropped":D}` with the number of
   records and of dropped records. If it is missing, for example because the program
-  crashed, the recording can still be used, and reports say that it may be cut off.
+  crashed, the recording can still be used, and reports say that it may be cut off. They
+  also warn if sequence numbers before the last record are missing.
 * In a type that is defined here, an unknown field is an error, so that a typing
   mistake is not overlooked. An unknown type without a dot is kept and skipped, and
   reports mention it.
@@ -470,8 +471,13 @@ bytes, all records, and bytes 8–23 of the footer. Start with
 `0xcbf29ce484222325`; for each byte, XOR it into the low bits, then multiply by
 `0x100000001b3`, dropping the overflow.
 
-A file without a footer, with a wrong checksum or with an impossible value is
-rejected with a message.
+A file with a wrong checksum or with an impossible value is rejected with a message.
+
+If the footer is missing, for example because the program crashed, the recording can still be
+used up to its last whole record, and reports say that it may be cut off. They also warn if
+sequence numbers before the last record are missing. The checksum is missing, too, so damage
+can remain unnoticed. Blocks of zeros at the end, which a loss of power can leave in a file, are
+left out, and reports say how many there were. Anywhere else they are an error.
 
 ## What may change
 

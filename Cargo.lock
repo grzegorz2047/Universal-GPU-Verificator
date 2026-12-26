@@ -253,6 +253,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "ugv-c"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+ "ugv-cli",
+ "ugv-core",
+ "ugv-judge",
+ "ugv-trace",
+]
+
+[[package]]
 name = "ugv-cli"
 version = "0.1.0"
 dependencies = [

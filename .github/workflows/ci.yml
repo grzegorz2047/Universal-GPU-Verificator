@@ -27,11 +27,26 @@ jobs:
         run: |
           rustup toolchain install stable --profile minimal --component rustfmt,clippy
           rustup default stable
+      - name: Find the C compiler of Visual Studio
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -property installationPath
+          cmd /c "`"$vs\VC\Auxiliary\Build\vcvars64.bat`" > nul && set" |
+            Where-Object { $_ -match '^(PATH|INCLUDE|LIB|LIBPATH)=' } |
+            Out-File -Append -Encoding utf8 $env:GITHUB_ENV
       - name: Format
         run: cargo fmt --all --check
       - name: Clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: Fetch VulkanMemoryAllocator and the Vulkan headers, and check them
+        run: examples/attach-vma/fetch.sh
       - name: Tests
+        env:
+          # Without a C compiler or the allocator, the tests of the C interface fail here instead
+          # of being skipped.
+          UGV_REQUIRE_C: 1
+          UGV_REQUIRE_VMA: 1
         run: cargo test --workspace --locked
       - name: Tests without the named points for thread switches
         run: cargo test -p ugv-core --no-default-features --locked
@@ -77,6 +92,11 @@ jobs:
             runs.json
             runs.txt
             runs.html
+      - uses: actions/upload-artifact@v4
+        with:
+          name: c-results-${{ matrix.os }}
+          path: target/tmp/results/*.json
+          if-no-files-found: error
       - name: Keep the recordings of live runs if something failed
         if: failure()
         uses: actions/upload-artifact@v4
@@ -102,6 +122,9 @@ jobs:
             cmp "$report-ubuntu-latest.json" "$report-windows-latest.json"
             sha256sum "$report"-*.json
           done
+          # What code in C and C++ gave. The tests wrote only what has to be equal.
+          diff -r c-results-ubuntu-latest c-results-windows-latest
+          sha256sum c-results-*/*
           # What a reader sees has to be the same, too.
           for file in runs.txt runs.html; do
             cmp "reports-ubuntu-latest/$file" "reports-windows-latest/$file"

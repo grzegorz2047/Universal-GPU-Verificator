@@ -17,7 +17,7 @@ mod run;
 mod runs;
 mod target;
 
-pub use args::main_with;
+pub use args::{main_with, run_with};
 pub use live::{FirstDifference, LiveComparison, LiveRun};
 pub use rules::RuleSettings;
 pub use run::{

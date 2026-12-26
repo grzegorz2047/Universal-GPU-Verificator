@@ -2,8 +2,10 @@
 //! for resources.
 
 use std::collections::BTreeMap;
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use ugv_core::live::{LiveConfig, run_and_record, settings};
+use ugv_core::live::{LiveConfig, SystemClock, run_and_record, settings};
 use ugv_core::*;
 use ugv_trace::synth::{Streaming, streaming};
 use ugv_trace::*;
@@ -804,6 +806,114 @@ fn a_wrong_use_of_the_input_log_is_an_error() {
             "records_inputs"
         };
         assert!(message.contains(expected), "{message}");
+    }
+}
+
+/// The threads of a live run that call the code under test.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Caller {
+    Application,
+    /// One of the further queues.
+    Queue,
+    Maintenance,
+}
+
+/// Fails on one thread. If there is a `second`, a call on that thread is open meanwhile, and
+/// fails a little later because of it, as with a lock that is poisoned.
+struct Fails {
+    first: Caller,
+    second: Option<Caller>,
+    clock: Arc<dyn Clock>,
+    open: AtomicBool,
+    failed: AtomicBool,
+}
+
+impl Fails {
+    fn wait_for(&self, flag: &AtomicBool) {
+        let limit = self.clock.now() + 20_000 * MS;
+        while !flag.load(Ordering::SeqCst) {
+            let now = self.clock.now();
+            assert!(now < limit, "the other thread did not come");
+            self.clock.sleep_until(now + MS);
+        }
+    }
+
+    fn called_by(&self, caller: Caller) {
+        if caller == self.first && !self.failed.load(Ordering::SeqCst) {
+            if self.second.is_some() {
+                self.wait_for(&self.open);
+            }
+            self.failed.store(true, Ordering::SeqCst);
+            panic!("the books are wrong");
+        } else if Some(caller) == self.second {
+            self.open.store(true, Ordering::SeqCst);
+            self.wait_for(&self.failed);
+            // Long enough for the harness to see the first one, also on a busy computer.
+            self.clock.sleep_until(self.clock.now() + 500 * MS);
+            panic!("the other thread has failed");
+        }
+    }
+}
+
+impl Subject for Fails {
+    fn input(&self, input: &Input) {
+        let further = matches!(
+            *input,
+            Input::FirstUse { queue, .. }
+            | Input::WholeUpload { queue, .. }
+            | Input::Submitted { queue, .. }
+            | Input::Discarded { queue, .. } if queue.0 > 0
+        );
+        self.called_by(if further {
+            Caller::Queue
+        } else {
+            Caller::Application
+        });
+    }
+    fn maintain(&self) {
+        self.called_by(Caller::Maintenance);
+    }
+    fn memory(&self) -> MemoryReport {
+        MemoryReport::default()
+    }
+    fn finish(&self) {}
+}
+
+#[test]
+fn a_live_run_that_fails_stops_soon_and_says_what_was_wrong_first() {
+    use Caller::*;
+    let script = streaming(Streaming {
+        duration_ms: 60_000,
+        ..Streaming::quick(1)
+    });
+    assert!(script.queues() > 1 && script.records().last().unwrap().at_ns > 50_000 * MS);
+    for (first, second) in [
+        (Maintenance, None),
+        (Application, None),
+        (Queue, None),
+        (Maintenance, Some(Application)),
+        (Application, Some(Maintenance)),
+        (Queue, Some(Maintenance)),
+    ] {
+        let make = |h: Harness| -> Box<dyn Subject> {
+            Box::new(Fails {
+                first,
+                second,
+                clock: h.clock,
+                open: AtomicBool::new(false),
+                failed: AtomicBool::new(false),
+            })
+        };
+        let recorder = Recorder::new(Vec::new(), &settings(&script), DEFAULT_MEMORY_BYTES);
+        let recorder = Arc::new(recorder.unwrap());
+        let clock = SystemClock::new();
+        let run = || run_and_record(&script, LiveConfig::default(), &make, &recorder);
+        let panic = catch_unwind(AssertUnwindSafe(run)).unwrap_err();
+        let what = format!("{first:?}, then {second:?}");
+        assert_eq!(panic_message(&*panic), "the books are wrong", "{what}");
+        // The script takes a minute.
+        let took = clock.now() / MS;
+        assert!(took < 20_000, "{what}: {took} ms");
     }
 }
 

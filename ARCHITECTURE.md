@@ -16,6 +16,7 @@
 | `ugv-reference` | a small allocator with optional mistakes, to calibrate the judge |
 | `ugv-runs` | the comparison of two logs of a real program; it depends on none of the others |
 | `ugv-cli` | the commands, also as a library for other targets |
+| `ugv-c` | the same library for C and C++, behind the header `ugv.h` |
 
 Four decisions hold it together:
 
@@ -194,7 +195,8 @@ may not differ at all. For that, call
 `Input::Maintenance` in `maintain`, and return true from `Subject::records_inputs`. The
 region example does this ([`adapter.rs`](examples/attach-regions/src/adapter.rs)). If your
 code reads the clock after that, it sees another time than in the replay, so a decision by
-the time can differ. The measurements are in [`docs/CALIBRATION.md`](docs/CALIBRATION.md).
+the time can differ. The same goes for the answers of `free_memory`, which a recording does
+not have. The measurements are in [`docs/CALIBRATION.md`](docs/CALIBRATION.md).
 
 ### 6. Mark the dangerous moments (optional)
 
@@ -227,39 +229,27 @@ only recycles whole heaps, and
 
 ## From C and other languages
 
-A crate `ugv-capi` does not exist yet, but the traits are made so that it only has to
-translate, not to design. Nothing crosses them but integers, plain structs, slices and
-status codes.
+The crate `ugv-c` gives C and C++ code the same: the header
+[`ugv.h`](crates/ugv-c/include/ugv.h) has a function for each method of `Backend` and `Clock`
+and for each `Outcome`, and takes a table with the functions of a `Subject`.
+[`docs/C.md`](docs/C.md) shows how to use it. The traits above are made so that this only
+translates: nothing crosses the border but integers, plain structures, lists and status codes.
+
+It is the only crate with `unsafe`. The rest of the workspace forbids it.
 
 | Rust | C |
 |---|---|
-| `HeapId`, `PlacementId`, `ResourceId` | `uint64_t` |
-| `QueueId`, `PoolId` | `uint32_t` |
-| `Result<T, BackendError>` | `uint32_t` status (0 is success, 1 out of memory, 2 failed, 3 not signalled, 4 invalid) and an out-pointer |
-| `&Placement` | pointer to a struct of four `uint64_t` |
-| `&Work` | pointer to a struct: accesses, count, token |
-| `Access` | struct: `uint64_t` placement, `uint32_t` kind (`AccessKind` as numbered) |
-| `Nanos` | `uint64_t` |
-| `Backend`, `Clock`, `OutcomeSink` | a context pointer with a table of function pointers |
-| `Subject` | the same in the other direction: five function pointers from the C side |
-| `InputLog::record` | function that takes the same record as `Subject::input` |
-| `Input`, `Outcome` | the 64-byte record of the [binary format](docs/FORMAT.md#the-binary-form), so there is one definition for files and calls |
-| `Settings` | its JSON text |
-| `Option<ListId>` | `uint64_t`, 0 for none |
-| `SyncPoints::hit` | function with a `const char *` |
+| `Harness` | `ugv_harness`, handed to each call |
+| `Result<T, BackendError>` | `ugv_status` and a pointer for the result |
+| `Input` | `ugv_input`, one structure for all types |
+| `Outcome` | a function for each type |
+| `Option<ListId>` | a number, 0 for none |
+| `Settings` | the most important fields in `ugv_setup`, and all of them as JSON |
+| `Subject`, `Factory`, `Target` | `ugv_target`, a table |
+| `Placement::token`, `Work::token` | left out, since the fake GPU ignores them |
+| a panic | stays in Rust: the call returns `UGV_STOPPED`, and the run fails with the message |
 
-For example:
+For programs in production there is a recorder in plain C, which has nothing to do with Rust:
+[`c/ugv_record.h`](c/ugv_record.h).
 
-```c
-typedef struct ugv_backend {
-    void *context;
-    uint32_t (*create_heap)(void *context, uint32_t pool, uint64_t bytes, uint64_t *heap);
-    uint32_t (*completed)(void *context, uint32_t queue, uint64_t *value);
-    /* … */
-} ugv_backend;
-```
-
-What the C side has to promise: its functions can be called from any thread, do not
-unwind, and do not keep pointers after they return.
-
-Until then, programs in other languages write a recording and use `ugv judge`.
+Programs in other languages write a recording and use `ugv judge`, or call `ugv.h`.

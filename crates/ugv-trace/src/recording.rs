@@ -106,8 +106,13 @@ pub struct Recording {
     pub outcomes: OutcomeTrace,
     /// Records of types that this version does not know.
     pub others: Vec<Recorded<OtherRecord>>,
-    /// False if the end is missing, which only the text form allows.
+    /// False if the end is missing, mostly because the program crashed.
     pub complete: bool,
+    /// If the end is missing, so many sequence numbers before the last record are missing, too.
+    /// With an end, it says itself how many records were dropped.
+    pub missing: u64,
+    /// So many blocks of zeros were at the end of a binary file, and were left out.
+    pub zero_blocks: u64,
 }
 
 impl Recording {
@@ -124,6 +129,8 @@ impl Recording {
         if order.windows(2).any(|w| w[0] == w[1]) {
             return Err(TraceError::Damaged("a sequence number occurs twice"));
         }
+        let missing = order.last().map_or(0, |last| last.saturating_add(1));
+        let missing = missing.saturating_sub(order.len() as u64);
         let (mut inputs, mut outcomes, mut others) = (Vec::new(), Vec::new(), Vec::new());
         for r in records {
             let Recorded { seq, at_ns, what } = r;
@@ -157,6 +164,8 @@ impl Recording {
             outcomes: OutcomeTrace::new(outcomes, dropped),
             others,
             complete,
+            missing: if complete { 0 } else { missing },
+            zero_blocks: 0,
         })
     }
 
@@ -168,6 +177,8 @@ impl Recording {
             outcomes,
             others: Vec::new(),
             complete: true,
+            missing: 0,
+            zero_blocks: 0,
         }
     }
 
@@ -223,6 +234,15 @@ impl Recording {
         let mut notes = self.settings().notes();
         if !self.complete {
             notes.push("the recording has no end record and may be cut off".to_owned());
+        }
+        if self.zero_blocks > 0 {
+            let blocks = match self.zero_blocks {
+                1 => "a block".to_owned(),
+                count => format!("{count} blocks"),
+            };
+            notes.push(format!(
+                "the file ends with {blocks} of zeros, as after a loss of power, which was left out"
+            ));
         }
         if self.settings().contains.is_none() {
             notes.push(

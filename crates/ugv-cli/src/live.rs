@@ -5,12 +5,13 @@ use crate::{Checker, Deviation, Limits, Tolerance, largest_difference};
 use serde::Serialize;
 use std::fmt::{self, Write as _};
 use std::io;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
 use std::sync::{Arc, Mutex, PoisonError};
 use ugv_core::live::{self, LiveConfig, run_and_record};
 use ugv_core::{
     BackendOp, Event, HeapRequest, Nanos, Observed, Observer, ReplayConfig, ReplayError, Stage,
-    replay,
+    panic_message, replay,
 };
 use ugv_trace::synth::{Streaming, streaming};
 use ugv_trace::{
@@ -164,7 +165,8 @@ impl LiveRun {
         Self::of_script(checker, &script(seconds)).map_err(|e| e.to_string())
     }
 
-    /// Runs the code of `checker` with a workload of your own.
+    /// Runs the code of `checker` with a workload of your own. If the code panics, the error
+    /// says what it said.
     pub fn of_script(
         checker: &Checker<'_>,
         script: &InputTrace,
@@ -174,7 +176,10 @@ impl LiveRun {
             &live::settings(script),
             DEFAULT_MEMORY_BYTES,
         )?);
-        let summary = run_and_record(script, LiveConfig::default(), checker.factory(), &recorder)?;
+        let run = || run_and_record(script, LiveConfig::default(), checker.factory(), &recorder);
+        let summary = catch_unwind(AssertUnwindSafe(run)).map_err(|panic| {
+            format!("the code under test panicked: {}", panic_message(&*panic))
+        })??;
         let file = recorder.finish()?.unwrap_or_default();
         Ok(Self {
             recording: Recording::read(&file[..])?,

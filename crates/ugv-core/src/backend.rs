@@ -95,7 +95,8 @@ pub struct Placement {
 /// thread. Errors are part of the contract: every call can fail. Nothing here
 /// needs more than C can express; `ARCHITECTURE.md` shows the mapping.
 pub trait Backend: Send + Sync {
-    /// Creates a heap in a pool. Its memory starts out as zeros.
+    /// Creates a heap in a pool. Its memory starts out as zeros. Not every real system
+    /// promises that, and code that relies on it is not blamed here.
     fn create_heap(&self, pool: PoolId, bytes: u64) -> Result<HeapId, BackendError>;
 
     /// Destroys a heap. Nothing may be placed in it, and no queue may use it.
@@ -133,6 +134,7 @@ pub trait Backend: Send + Sync {
         bytes: u64,
     ) -> Result<(), BackendError>;
 
-    /// How much more memory the pool would give out now.
+    /// How much more memory the pool would give out now. A recording does not have the
+    /// answers: if your code decides by them, a replay of a live run can differ more from it.
     fn free_memory(&self, pool: PoolId) -> Result<u64, BackendError>;
 }

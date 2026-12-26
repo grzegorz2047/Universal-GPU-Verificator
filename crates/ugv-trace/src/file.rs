@@ -21,7 +21,7 @@ pub enum TraceError {
     NotARecording,
     /// The file was written by a different version.
     UnknownVersion(u32),
-    /// The file ends early, usually because the recorder was killed.
+    /// The file ends before its first record.
     Truncated,
     /// The counts or the checksum in the footer do not match the contents.
     Damaged(&'static str),
@@ -55,7 +55,7 @@ impl fmt::Display for TraceError {
                 f,
                 "recording has format version {v}, but only version {FORMAT_VERSION} is supported"
             ),
-            Self::Truncated => write!(f, "recording is cut off: the footer is missing"),
+            Self::Truncated => write!(f, "recording is cut off within its settings"),
             Self::Damaged(what) => write!(f, "recording is damaged: {what}"),
             Self::BadRecord { index, field } => {
                 write!(f, "recording is damaged: record {index} has a bad {field}")
@@ -187,11 +187,15 @@ impl Recording {
         parse(&bytes)
     }
 
-    /// Writes the binary form.
+    /// Writes the binary form. A recording without an end stays one.
     pub fn write_binary<W: Write>(&self, out: W) -> Result<W, TraceError> {
         let mut writer = TraceWriter::new(out, self.settings())?;
         for record in self.records() {
             writer.record(&record)?;
+        }
+        if !self.complete {
+            writer.out.flush()?;
+            return Ok(writer.out);
         }
         Ok(writer.finish(self.inputs.dropped())?)
     }
@@ -200,6 +204,10 @@ impl Recording {
     pub fn write_text<W: Write>(&self, out: W) -> io::Result<W> {
         text::write(self, out)
     }
+}
+
+fn is_zero(bytes: &[u8]) -> bool {
+    bytes.iter().all(|b| *b == 0)
 }
 
 fn parse(bytes: &[u8]) -> Result<Recording, TraceError> {
@@ -213,31 +221,50 @@ fn parse(bytes: &[u8]) -> Result<Recording, TraceError> {
     if (word(bytes, 1) >> 32) as usize != BLOCK {
         return Err(TraceError::Damaged("unexpected record size"));
     }
-    if bytes.len() < 2 * BLOCK || !bytes.len().is_multiple_of(BLOCK) {
+    // Without a footer, the recording was cut off, and everything up to its last whole record
+    // can be used. After a loss of power, a file can end with blocks of zeros.
+    let mut whole = bytes.len() / BLOCK * BLOCK;
+    let torn = &bytes[whole..];
+    let mut zero_blocks = 0;
+    if is_zero(torn) {
+        while whole > BLOCK && is_zero(&bytes[whole - BLOCK..whole]) {
+            whole -= BLOCK;
+            zero_blocks += 1;
+        }
+    }
+    let last = whole.saturating_sub(BLOCK);
+    if last == 0 {
         return Err(TraceError::Truncated);
     }
-    let (contents, footer) = bytes.split_at(bytes.len() - BLOCK);
-    if &footer[..8] != FOOTER_MAGIC {
-        return Err(TraceError::Truncated);
-    }
+    let (contents, footer) = bytes[..whole].split_at(last);
     let mut checksum = Checksum::new();
     checksum.add(contents);
     checksum.add(&footer[8..24]);
-    if checksum.0 != word(footer, 3) {
+    let matches = checksum.0 == word(footer, 3);
+    let complete = is_zero(torn) && &footer[..8] == FOOTER_MAGIC;
+    if complete && !matches {
         return Err(TraceError::Damaged("checksum mismatch"));
     }
+    if !complete && matches {
+        return Err(TraceError::Damaged("the footer is not right"));
+    }
+    let contents = if complete { contents } else { &bytes[..whole] };
     let bad_length = TraceError::Damaged("wrong length of the settings");
     let Ok(length) = usize::try_from(word(contents, 2)) else {
         return Err(bad_length);
     };
     let Some(json) = contents[BLOCK..].get(..length) else {
-        return Err(bad_length);
+        return Err(if complete {
+            bad_length
+        } else {
+            TraceError::Truncated
+        });
     };
     let settings: Settings = serde_json::from_slice(json)
         .map_err(|_| TraceError::Damaged("the settings are not valid"))?;
     let start = BLOCK + length.next_multiple_of(BLOCK);
     let blocks = contents[start..].as_chunks::<BLOCK>().0.iter();
-    if blocks.len() as u64 != word(footer, 1) {
+    if complete && blocks.len() as u64 != word(footer, 1) {
         return Err(TraceError::Damaged("record count mismatch"));
     }
     let mut records = Vec::with_capacity(blocks.len());
@@ -245,9 +272,16 @@ fn parse(bytes: &[u8]) -> Result<Recording, TraceError> {
         let words: Words = std::array::from_fn(|i| word(block, i));
         let [seq, at_ns, ..] = words;
         let bad = |field| TraceError::BadRecord { index, field };
+        if !complete && words[2] as u16 == 0 {
+            // No type has this number.
+            return Err(bad("type"));
+        }
         let what = decode(&words).map_err(bad)?;
         check(&what).map_err(bad)?;
         records.push(Recorded { seq, at_ns, what });
     }
-    Recording::new(settings, records, word(footer, 2), true)
+    let dropped = if complete { word(footer, 2) } else { 0 };
+    let mut recording = Recording::new(settings, records, dropped, complete)?;
+    recording.zero_blocks = zero_blocks;
+    Ok(recording)
 }

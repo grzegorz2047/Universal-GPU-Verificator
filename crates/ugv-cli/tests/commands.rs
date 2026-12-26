@@ -1,7 +1,7 @@
 //! The program from the outside.
 
 use serde_json::Value;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
 /// A directory for the files of one test.
@@ -229,6 +229,135 @@ fn cases_that_a_recording_leaves_open_are_counted() {
     let clear = result(&ugv(&["judge", file, "--json", "-"]));
     assert_eq!(clear["verdict"]["rules"][0]["open_cases"], Value::Null);
     assert_eq!(clear["verdict"]["open_cases"], Value::Null);
+}
+
+#[test]
+fn a_recording_without_its_end_warns_of_gaps() {
+    let dir = dir("cut-off");
+    let path = |name: &str| dir.join(name).to_str().unwrap().to_owned();
+    let (whole, cut) = (path("whole.ugv"), path("cut.ugv"));
+    assert!(ugv(&["synth", &whole, "--size=quick"]).status.success());
+    let bytes = std::fs::read(&whole).unwrap();
+    // Without the footer, and without so many records shortly before it.
+    let judge = |missing: usize| {
+        let end = bytes.len() - 64;
+        let gap = end - 640;
+        let parts = [&bytes[..gap], &bytes[gap + 64 * missing..end]];
+        std::fs::write(&cut, parts.concat()).unwrap();
+        let json = result(&ugv(&["judge", &cut, "--json", "-"]));
+        (
+            text(&ugv(&["judge", &cut])),
+            json["missing_records"].clone(),
+        )
+    };
+    let (report, missing) = judge(0);
+    assert!(!report.contains("WARNING"), "{report}");
+    assert_eq!(missing, Value::Null);
+    for (count, words) in [(1, "a record before"), (3, "3 records before")] {
+        let (report, missing) = judge(count);
+        assert!(report.starts_with("WARNING: the recording has no end"));
+        assert!(report.contains(words) && report.contains("caused by the gaps"));
+        assert_eq!(missing, count);
+    }
+}
+
+/// Converts `recording` to binary, to text, and to binary again, and judges all three. Returns
+/// the report, the result and the exit status, which have to be the same each time.
+fn judged_in_both_forms(dir: &Path, recording: &str) -> (String, Value, Option<i32>) {
+    let path = |name: &str| dir.join(name).to_str().unwrap().to_owned();
+    let files = ["first.ugv", "as-text.jsonl", "again.ugv"].map(path);
+    let mut from = recording;
+    for to in &files {
+        let converted = ugv(&["convert", from, to]);
+        assert!(converted.status.success(), "{from} to {to}");
+        from = to;
+    }
+    let [first, _, again] = files.each_ref().map(|f| std::fs::read(f).unwrap());
+    assert!(first == again);
+    let judge = |file: &str| {
+        let report = text(&ugv(&["judge", file]));
+        // Without the measured time.
+        let lines = report.lines().filter(|l| !l.starts_with("Took "));
+        let output = ugv(&["judge", file, "--json", "-"]);
+        let report = lines.collect::<Vec<_>>().join("\n");
+        (report, result(&output), output.status.code())
+    };
+    let expected = judge(recording);
+    for file in &files {
+        assert_eq!(judge(file), expected, "{file}");
+    }
+    expected
+}
+
+#[test]
+fn a_recording_keeps_its_gaps_on_the_way_through_the_other_form() {
+    let dir = dir("keeps-gaps");
+    let path = |name: &str| dir.join(name).to_str().unwrap().to_owned();
+    let (whole, cut) = (path("whole.ugv"), path("cut.ugv"));
+    assert!(ugv(&["synth", &whole, "--size=quick"]).status.success());
+    let bytes = std::fs::read(&whole).unwrap();
+    // Without the footer, and without so many records shortly before it.
+    let end = bytes.len() - 64;
+    let gap = end - 640;
+    for missing in [3, 0] {
+        let parts = [&bytes[..gap], &bytes[gap + 64 * missing..end]];
+        std::fs::write(&cut, parts.concat()).unwrap();
+        let (report, result, _) = judged_in_both_forms(&dir, &cut);
+        let warning = "WARNING: the recording has no end, and 3 records before its last one";
+        assert_eq!(report.starts_with(warning), missing > 0, "{report}");
+        assert_eq!(report.contains("WARNING"), missing > 0, "{report}");
+        let count = result["missing_records"].as_u64();
+        assert_eq!(count, (missing > 0).then_some(3));
+    }
+}
+
+/// Two lists have the same number, and there is one completion. If nothing is missing, it is the
+/// end of both, because later work is finished, too. Otherwise there can have been a second one,
+/// up to the end of that later work, and then the memory was given back in time.
+#[test]
+fn a_case_that_is_open_because_of_a_gap_is_open_in_both_forms() {
+    const RECORDS: [&str; 13] = [
+        r#""type":"slot-allocated","resource":1,"heap":0,"offset":0,"bytes":65536"#,
+        r#""type":"slot-allocated","resource":2,"heap":0,"offset":65536,"bytes":65536"#,
+        r#""type":"whole-upload","id":1,"queue":0,"list":1"#,
+        r#""type":"whole-upload","id":2,"queue":0,"list":2"#,
+        r#""type":"submitted","queue":0,"submission":1,"list":1"#,
+        r#""type":"submitted","queue":0,"submission":1,"list":2"#,
+        r#""t":5000,"type":"fence-completed","queue":0,"submission":1,"delay_ns":5000"#,
+        r#""type":"resource-ended","resource":1"#,
+        r#""type":"resource-ended","resource":2"#,
+        r#""type":"submitted","queue":0,"submission":2,"list":3"#,
+        r#""t":1000000000,"type":"fence-completed","queue":0,"submission":2,"delay_ns":0"#,
+        r#""type":"slot-freed","resource":1,"heap":0,"offset":0,"bytes":65536"#,
+        r#""t":2100000000,"type":"slot-freed","resource":2,"heap":0,"offset":65536,"bytes":65536"#,
+    ];
+    let dir = dir("open-by-gap");
+    let file = dir.join("recording.jsonl");
+    // So many records are missing before the end of the later work.
+    let judge = |missing: u64| {
+        let contains = r#"["resources","allocations","uses","submissions","fences","lifetimes"]"#;
+        let mut lines = format!("{{\"ugv\":1,\"contains\":{contains}}}\n");
+        for (seq, record) in (0..).zip(RECORDS) {
+            let seq = if seq < 10 { seq } else { seq + missing };
+            lines += &format!("{{\"seq\":{seq},{record}}}\n");
+        }
+        std::fs::write(&file, lines).unwrap();
+        let (report, result, status) = judged_in_both_forms(&dir, file.to_str().unwrap());
+        assert_eq!(report.starts_with("WARNING"), missing > 0, "{report}");
+        (result["verdict"].clone(), status)
+    };
+    let (open, status) = judge(1);
+    assert_eq!(status, Some(0), "{open:#}");
+    assert_eq!(open["rules"][2]["open_cases"], 1, "{open:#}");
+    let case = &open["open_cases"][0];
+    assert_eq!(case["rule"], "reclaim-in-time");
+    let message = case["message"].as_str().unwrap();
+    assert!(message.contains("Not certain"), "{message}");
+    // Without the gap, the same records show a mistake.
+    let (broken, status) = judge(0);
+    assert_eq!(status, Some(1), "{broken:#}");
+    assert_eq!(broken["violations"][0]["rule"], "reclaim-in-time");
+    assert_eq!(broken["open_cases"], Value::Null);
 }
 
 #[test]
