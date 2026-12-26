@@ -297,7 +297,8 @@ pub(crate) fn shrink(
         };
         let searched = search(&orders, &budget, &scope)?;
         let Some(better) = searched.found else {
-            case.fewest = searched.levels.iter().all(|l| l.complete);
+            let all = searched.levels.iter().all(|l| l.complete);
+            case.fewest = all && searched.windows.is_none();
             return Ok(case);
         };
         case.decisions = decisions(&better.ran.trail, orders.runner.plan());

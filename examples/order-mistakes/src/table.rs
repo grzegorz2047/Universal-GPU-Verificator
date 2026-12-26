@@ -3,7 +3,7 @@
 //! Each search is a process of its own, because threads that wait for each other never end.
 
 use crate::Planted;
-use order_mistakes::{Finding, PLANTED};
+use order_mistakes::{Finding, PLANTED, SECOND};
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -309,6 +309,7 @@ fn chosen(options: &Options) -> impl Iterator<Item = &'static order_mistakes::Pl
     let only = options.only.clone();
     PLANTED
         .iter()
+        .chain(SECOND)
         .filter(move |p| only.as_ref().is_none_or(|only| only == p.name))
 }
 
@@ -506,7 +507,7 @@ fn one(args: &[String]) -> Result<(), String> {
     let [method, name, seed, seconds] = args else {
         return Err("METHOD NAME SEED SECONDS".to_owned());
     };
-    let planted = PLANTED.iter().find(|p| p.name == *name);
+    let planted = PLANTED.iter().chain(SECOND).find(|p| p.name == *name);
     let planted = planted.ok_or("unknown mistake")?;
     let number = |text: &String| text.parse::<u64>().map_err(|e| e.to_string());
     let (seed, seconds) = (number(seed)?, number(seconds)?);
