@@ -831,3 +831,25 @@ fn the_time_is_shown_but_not_judged() {
         "{text}"
     );
 }
+
+#[test]
+fn a_kind_that_only_one_file_gives_is_said() {
+    let run = |figures: &str| {
+        let first =
+            format!(r#"{{"ugv_run":1,"axis":"n","figures":{{"n":{{"kind":"total"}}{figures}}}}}"#);
+        let line = |t: u32| format!(r#"{{"t":{t},"values":{{"n":{t},"x":{t}}}}}"#);
+        let lines: Vec<String> = (0..50).map(line).collect();
+        read("log.jsonl", &format!("{first}\n{}", lines.join("\n")))
+    };
+    let text = |b: &str| compare(&run(""), &run(b), [&[], &[]], None).unwrap().text();
+    let level = text(r#","x":{"kind":"level"}"#);
+    assert!(
+        level.contains("No kind is given in A, treated as a level: x"),
+        "{level}"
+    );
+    let total = text(r#","x":{"kind":"total"}"#);
+    assert!(
+        total.contains("it is a level (no kind is given) in one run and a total in the other"),
+        "{total}"
+    );
+}

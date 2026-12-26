@@ -34,7 +34,7 @@ are needed, and in the first line only `"ugv_run":1`.
 |---|---|
 | `name` | what the report calls the run; otherwise the name of the file |
 | `axis` | the total that measures progress, or `time` |
-| `settings` | names and values of what was set for this run |
+| `settings` | names and values of what was set for this run. Write whole numbers with more than 19 digits as text |
 | `known_for` | how many seconds may lie between two values, see [Gaps](#gaps) |
 | `figures` | for each name what it is, see below |
 
