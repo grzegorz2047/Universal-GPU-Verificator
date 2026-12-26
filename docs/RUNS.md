@@ -308,7 +308,8 @@ figures are mostly in lines of their own, the values between two of them count i
 
 **If the budget of an earlier run had another size,** the report says so. What counts then is where
 that run reached the limit of *this* run. If it never did, it only lasted at least that long. If the
-limit is on a figure that does not count the budget, its end is not used.
+limit is on a figure that does not count the budget, its end is not used. If the size is in the
+`settings`, too, they differ, and it takes `--mix-settings` to use that run.
 
 A run that was closed early is never taken for an end. It shows what comes as far as it goes, and
 that is all. Earlier runs whose `settings` differ are named and not used, unless `--mix-settings`

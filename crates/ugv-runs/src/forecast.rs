@@ -721,9 +721,11 @@ pub fn forecast(runs: &[Run], options: &ForecastOptions) -> Result<Forecast, Str
         && shared < FEWEST
         && seen.len() > 1
     {
+        let files = seen[1..].iter().map(|run| run.run.file.as_str());
         all_warnings.push(format!(
-            "The earlier runs are not used to say when it is used up: they share only {shared} of \
-             {CELLS} equal steps with this run, and it takes {FEWEST}."
+            "These are not used to say when it is used up: {}. Together, they show only {shared} of the \
+             {CELLS} equal steps that are known here, and it takes {FEWEST}.",
+            files.collect::<Vec<&str>>().join(", ")
         ));
     }
     let basis = seen.iter().zip(&saving).map(|(run, saving)| Basis {
