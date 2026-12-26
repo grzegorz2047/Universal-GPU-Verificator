@@ -54,6 +54,13 @@ fn a_limit_fails_only_if_it_is_exceeded_and_more_than_the_scatter() {
     let output = with(&same[..1], "free worse by 5%");
     assert_eq!(output.status.code(), Some(0), "{output:?}");
     assert!(text(&output.stdout).contains("free: no difference that can be told"));
+    // The same file again would look as if there was no scatter.
+    let again = a.replace("limit/", "limit/../limit/");
+    let output = with(&[&again], "free worse by 5%");
+    assert!(
+        text(&output.stderr).contains("is given twice"),
+        "{output:?}"
+    );
     // The other way round, it is better.
     let output = compare(
         &[
@@ -68,6 +75,8 @@ fn a_limit_fails_only_if_it_is_exceeded_and_more_than_the_scatter() {
     for bound in ["time worse by 5%", "lost worse by 5%", "free worse by 5"] {
         assert_eq!(with(&same, bound).status.code(), Some(2), "{bound}");
     }
+    // The report is still there, as it shows what is missing.
+    assert!(text(&with(&same, "lost worse by 5%").stdout).contains("LIMITS"));
 }
 
 #[test]

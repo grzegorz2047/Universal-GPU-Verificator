@@ -1,15 +1,19 @@
 //! Reads the file of one run.
 
-use serde::de::{Deserializer, MapAccess, Visitor};
+use serde::de::{Deserializer, Error as _, MapAccess, Visitor};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use serde_json::error::Category;
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
+use std::marker::PhantomData;
 
 /// How late a line can come and still be sorted, in seconds. If the time goes back by more, it
 /// is not the same run.
-const LATE: f64 = 5.0;
+const LATE: f64 = 1.0;
+
+/// Larger numbers are not measured. Some programs write the largest one they know for "not set".
+const LARGEST: f64 = 1e100;
 
 /// What the values of a figure are.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -57,7 +61,8 @@ pub struct Run {
     pub(crate) axis: Option<String>,
     pub(crate) known_for: Option<f64>,
     pub(crate) figures: BTreeMap<String, Series>,
-    pub(crate) marks: Vec<(f64, String)>,
+    /// The time, the line and the name.
+    pub(crate) marks: Vec<(f64, usize, String)>,
     pub(crate) end: Option<String>,
     /// The time from the first line to the last one.
     pub(crate) length: f64,
@@ -68,7 +73,16 @@ pub struct Run {
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Series {
     pub about: Figure,
-    pub samples: Vec<(f64, Option<f64>)>,
+    pub samples: Vec<Sample>,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Sample {
+    pub t: f64,
+    /// Tells the order of samples with the same time, and which ones belong together.
+    pub line: usize,
+    /// Nothing if it is not known from here on.
+    pub value: Option<f64>,
 }
 
 /// Any line. Which fields go together is checked later.
@@ -78,35 +92,54 @@ struct Line {
     ugv_run: Option<u64>,
     name: Option<String>,
     axis: Option<String>,
-    settings: Option<BTreeMap<String, Value>>,
+    settings: Option<Pairs<Value>>,
     known_for: Option<f64>,
-    figures: Option<BTreeMap<String, Figure>>,
+    figures: Option<Pairs<Figure>>,
     t: Option<f64>,
-    values: Option<Values>,
+    values: Option<Pairs<Option<f64>>>,
     mark: Option<String>,
     end: Option<String>,
 }
 
-/// The samples of a line. A name that occurs twice would be lost in a map.
-struct Values(Vec<(String, Option<f64>)>);
+/// Names with something. One that occurs twice is an error; it would be lost in a map.
+struct Pairs<T>(Vec<(String, T)>);
 
-impl<'de> Deserialize<'de> for Values {
+impl<T> Default for Pairs<T> {
+    fn default() -> Self {
+        Self(Vec::new())
+    }
+}
+
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for Pairs<T> {
     fn deserialize<D: Deserializer<'de>>(input: D) -> Result<Self, D::Error> {
-        struct Pairs;
-        impl<'de> Visitor<'de> for Pairs {
-            type Value = Values;
+        struct All<T>(PhantomData<T>);
+        impl<'de, T: Deserialize<'de>> Visitor<'de> for All<T> {
+            type Value = Pairs<T>;
             fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.write_str("names with numbers")
+                f.write_str("an object with names")
             }
-            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Values, A::Error> {
-                let mut pairs = Vec::new();
-                while let Some(pair) = map.next_entry()? {
-                    pairs.push(pair);
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Pairs<T>, A::Error> {
+                let mut pairs: Vec<(String, T)> = Vec::new();
+                while let Some((name, value)) = map.next_entry::<String, T>()? {
+                    let name = one_line(name);
+                    if pairs.iter().any(|(other, _)| *other == name) {
+                        return Err(A::Error::custom(format!("`{name}` occurs twice")));
+                    }
+                    pairs.push((name, value));
                 }
-                Ok(Values(pairs))
+                Ok(Pairs(pairs))
             }
         }
-        input.deserialize_map(Pairs)
+        input.deserialize_map(All(PhantomData))
+    }
+}
+
+/// Free text must not look like another line of the report.
+fn one_line(text: String) -> String {
+    if text.contains(char::is_control) {
+        text.replace(char::is_control, " ")
+    } else {
+        text
     }
 }
 
@@ -136,7 +169,6 @@ struct Part {
     /// The first line of the file that applies here.
     head: usize,
     entries: Vec<Entry>,
-    late: usize,
     /// Why it is not the same run as before, with the number of the line.
     why: Option<(usize, String)>,
 }
@@ -250,23 +282,22 @@ fn lines(bytes: &[u8], names: &mut Names) -> Result<(Vec<Head>, Vec<Part>, bool)
             if line.known_for.is_some_and(|known_for| known_for <= 0.0) {
                 return Err(error("`known_for` has to be more than 0"));
             }
-            let figures = line.figures.unwrap_or_default();
-            if figures.contains_key("time") {
+            let figures = line.figures.unwrap_or_default().0;
+            if figures.iter().any(|(name, _)| name == "time") {
                 return Err(error("`time` is the time itself and no name for a figure"));
             }
             let why = "another first line".to_owned();
             parts.push(Part {
                 head: heads.len(),
                 entries: Vec::new(),
-                late: 0,
                 why: (!heads.is_empty()).then_some((number, why)),
             });
             heads.push(Head {
-                name: line.name,
+                name: line.name.map(one_line),
                 axis: line.axis,
-                settings: line.settings.unwrap_or_default(),
+                settings: line.settings.unwrap_or_default().0.into_iter().collect(),
                 known_for: line.known_for,
-                figures,
+                figures: figures.into_iter().collect(),
             });
             latest = f64::NEG_INFINITY;
             continue;
@@ -283,6 +314,9 @@ fn lines(bytes: &[u8], names: &mut Names) -> Result<(Vec<Head>, Vec<Part>, bool)
         let Some(t) = line.t else {
             return Err(error("`t` is missing"));
         };
+        if t.abs() > LARGEST {
+            return Err(error("`t` is too large to be a time"));
+        }
         if line.values.is_none() && line.mark.is_none() && line.end.is_none() {
             return Err(error("neither `values` nor `mark` nor `end`"));
         }
@@ -292,13 +326,11 @@ fn lines(bytes: &[u8], names: &mut Names) -> Result<(Vec<Head>, Vec<Part>, bool)
             parts.push(Part {
                 head,
                 entries: Vec::new(),
-                late: 0,
                 why: Some((number, why)),
             });
             part = parts.last_mut().expect("one was added");
             latest = t;
         }
-        part.late += usize::from(t < latest);
         latest = latest.max(t);
         let mut add = |what| {
             part.entries.push(Entry {
@@ -307,23 +339,23 @@ fn lines(bytes: &[u8], names: &mut Names) -> Result<(Vec<Head>, Vec<Part>, bool)
                 what,
             });
         };
-        let values = line.values.map_or(Vec::new(), |values| values.0);
-        for (i, (name, _)) in values.iter().enumerate() {
+        for (name, value) in line.values.unwrap_or_default().0 {
             if name == "time" {
                 return Err(error("`time` is the time itself and no name for a figure"));
             }
-            if values[..i].iter().any(|(other, _)| other == name) {
-                return Err(error(&format!("`{name}` has two values")));
+            if value.is_some_and(|value| value.abs() > LARGEST) {
+                return Err(error(&format!(
+                    "the value of `{name}` is too large to be a measured one; write `null` if it \
+                     is not known"
+                )));
             }
-        }
-        for (name, value) in values {
             add(What::Value(names.number(name), value));
         }
         if let Some(mark) = line.mark {
-            add(What::Mark(mark));
+            add(What::Mark(one_line(mark)));
         }
         if let Some(end) = line.end {
-            add(What::End(end));
+            add(What::End(one_line(end)));
         }
     }
     if heads.is_empty() {
@@ -334,9 +366,7 @@ fn lines(bytes: &[u8], names: &mut Names) -> Result<(Vec<Head>, Vec<Part>, bool)
 
 /// Sorts a part, and divides it where a total falls or something comes after the end.
 fn split(mut part: Part, heads: &[Head], names: &[String], all: &mut Vec<Part>) {
-    if part.late > 0 {
-        part.entries.sort_by(|a, b| a.t.total_cmp(&b.t));
-    }
+    part.entries.sort_by(|a, b| a.t.total_cmp(&b.t));
     let figures = &heads[part.head].figures;
     let kind = |name: &String| figures.get(name).and_then(|figure| figure.kind);
     let total: Vec<bool> = names
@@ -378,7 +408,6 @@ fn split(mut part: Part, heads: &[Head], names: &[String], all: &mut Vec<Part>) 
             let next = Part {
                 head: now.head,
                 entries,
-                late: 0,
                 why: Some((entry.line, why)),
             };
             all.push(std::mem::replace(&mut now, next));
@@ -394,20 +423,33 @@ fn split(mut part: Part, heads: &[Head], names: &[String], all: &mut Vec<Part>) 
     all.push(now);
 }
 
+/// How many lines came after one with a later time.
+fn late(sorted: &[Entry]) -> usize {
+    let (mut first, mut late) = (usize::MAX, 0);
+    let mut last = 0;
+    for entry in sorted.iter().rev() {
+        late += usize::from(entry.line > first && entry.line != last);
+        first = first.min(entry.line);
+        last = entry.line;
+    }
+    late
+}
+
 fn run(part: Part, heads: &[Head], names: &[String]) -> Result<Run, String> {
     let head = &heads[part.head];
     let Some(start) = part.entries.first().map(|entry| entry.t) else {
         return Err("there are no samples".to_owned());
     };
+    let late = late(&part.entries);
     let length = part.entries.last().map_or(0.0, |entry| entry.t - start);
     let mut all: Vec<Series> = Vec::new();
     all.resize_with(names.len(), Series::default);
     let (mut marks, mut end) = (Vec::new(), None);
     for entry in part.entries {
-        let t = entry.t - start;
+        let (t, line) = (entry.t - start, entry.line);
         match entry.what {
-            What::Value(figure, value) => all[figure].samples.push((t, value)),
-            What::Mark(name) => marks.push((t, name)),
+            What::Value(figure, value) => all[figure].samples.push(Sample { t, line, value }),
+            What::Mark(name) => marks.push((t, line, name)),
             What::End(why) => end = Some(why),
         }
     }
@@ -421,11 +463,8 @@ fn run(part: Part, heads: &[Head], names: &[String]) -> Result<Run, String> {
         }
     }
     let mut notes = Vec::new();
-    if part.late > 0 {
-        notes.push(format!(
-            "lines that came late and were sorted: {}",
-            part.late
-        ));
+    if late > 0 {
+        notes.push(format!("lines that came late and were sorted: {late}"));
     }
     Ok(Run {
         name: head.name.clone().unwrap_or_default(),

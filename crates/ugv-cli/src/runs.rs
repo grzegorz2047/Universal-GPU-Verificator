@@ -3,6 +3,7 @@
 use crate::page::STYLE;
 use crate::report::{Report, write_json};
 use serde::Serialize;
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use ugv_core::Clock;
 use ugv_core::live::SystemClock;
@@ -39,8 +40,27 @@ fn read(path: &Path) -> Result<Run, String> {
     Run::read(file, &bytes, part).map_err(|e| format!("{file}: {e}"))
 }
 
+/// Refuses a further run that is given twice, also under another name of the same file. It would
+/// look as if there was no scatter.
+fn check_twice(request: &Request) -> Result<(), String> {
+    let mut seen = BTreeSet::new();
+    let real = |path: &PathBuf| path.canonicalize().unwrap_or_else(|_| path.clone());
+    seen.extend(request.sides.iter().map(real));
+    let further = request.same_as.iter().flatten().chain(&request.same);
+    for path in further {
+        if !seen.insert(real(path)) {
+            return Err(format!(
+                "{} is given twice, and a run does not differ from itself",
+                path.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn run(request: &Request) -> Result<bool, String> {
     let clock = SystemClock::new();
+    check_twice(request)?;
     let [a, b] = &request.sides;
     let (a, b) = (read(a)?, read(b)?);
     let all = |paths: &Vec<PathBuf>| -> Result<Vec<Run>, String> {
@@ -54,10 +74,15 @@ pub(crate) fn run(request: &Request) -> Result<bool, String> {
     let comparison = compare(&a, &b, further, request.axis.as_deref())?;
     let mut fine = true;
     let mut exceeded = Vec::new();
+    let mut unknown = Vec::new();
     for bound in &request.bounds {
-        if comparison.report.exceeds(bound)? {
-            fine = false;
-            exceeded.push(format!("FAILED: {bound}"));
+        match comparison.report.exceeds(bound) {
+            Ok(false) => {}
+            Ok(true) => {
+                fine = false;
+                exceeded.push(format!("FAILED: {bound}"));
+            }
+            Err(why) => unknown.push(why),
         }
     }
     let failed = |path: &Path, e| format!("{}: {e}", path.display());
@@ -79,5 +104,10 @@ pub(crate) fn run(request: &Request) -> Result<bool, String> {
         };
         write_json(path, &report).map_err(|e| failed(path, e))?;
     }
-    Ok(fine)
+    // The report is written before that, because it shows what is missing.
+    if unknown.is_empty() {
+        Ok(fine)
+    } else {
+        Err(unknown.join("\n"))
+    }
 }

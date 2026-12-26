@@ -1,6 +1,6 @@
 //! The values of one figure along the axis.
 
-use crate::read::{Kind, Series};
+use crate::read::{Kind, Sample, Series};
 
 /// The compared part of the axis is divided into this many steps.
 pub(crate) const STEPS: usize = 100;
@@ -8,13 +8,21 @@ pub(crate) const STEPS: usize = 100;
 /// Two values can be as many times farther apart than usual before there is a gap.
 const USUAL: f64 = 3.0;
 
+/// How much a figure moves within a run is only known from so many samples.
+const FEWEST: u32 = 10;
+
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Point {
     /// The time or the progress.
     pub x: f64,
+    /// Not a number if it is not known here, although it is known later at the same progress.
     pub y: f64,
     /// Whether the values between this point and the one before are known.
     pub joined: bool,
+    /// Whether the program wrote this value, and it is not only on the line between two others.
+    pub written: bool,
+    /// The line of the file.
+    pub line: usize,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -22,6 +30,8 @@ pub(crate) struct Curve {
     pub points: Vec<Point>,
     /// How far apart two values can be in time.
     pub known_for: f64,
+    /// Three times the usual distance in time between two values.
+    pub usual: f64,
     /// Values without a known progress.
     pub nowhere: usize,
     /// Whether an amount is missing, so that nothing is known about the sum after that.
@@ -29,9 +39,9 @@ pub(crate) struct Curve {
 }
 
 /// Three times the usual distance in time between two values.
-fn usual(samples: &[(f64, Option<f64>)]) -> f64 {
-    let known = samples.iter().filter(|(_, value)| value.is_some());
-    let times: Vec<f64> = known.map(|(t, _)| *t).collect();
+fn usual(samples: &[Sample]) -> f64 {
+    let known = samples.iter().filter(|sample| sample.value.is_some());
+    let times: Vec<f64> = known.map(|sample| sample.t).collect();
     let apart = times.windows(2).map(|pair| pair[1] - pair[0]);
     let mut apart: Vec<f64> = apart.filter(|apart| *apart > 0.0).collect();
     if apart.is_empty() {
@@ -45,14 +55,16 @@ fn usual(samples: &[(f64, Option<f64>)]) -> f64 {
 impl Curve {
     /// The values against the time.
     pub fn of_time(series: &Series, known_for: Option<f64>) -> Self {
-        let known_for = known_for.unwrap_or_else(|| usual(&series.samples));
+        let usual = usual(&series.samples);
+        let known_for = known_for.unwrap_or(usual);
         let mut curve = Self {
             points: Vec::with_capacity(series.samples.len()),
             known_for,
+            usual,
             ..Self::default()
         };
         let (mut last, mut sum) = (None, 0.0);
-        for &(x, value) in &series.samples {
+        for &Sample { t: x, line, value } in &series.samples {
             let Some(mut y) = value else {
                 if series.about.kind == Some(Kind::Amount) {
                     curve.sum_ends = true;
@@ -68,7 +80,13 @@ impl Curve {
             // A little more, because times like 0.1 are not exact.
             let near = |last: f64| x - last <= known_for * (1.0 + 1e-9);
             let joined = last.is_some_and(near);
-            curve.points.push(Point { x, y, joined });
+            curve.points.push(Point {
+                x,
+                y,
+                joined,
+                written: true,
+                line,
+            });
             last = Some(x);
         }
         curve
@@ -84,22 +102,74 @@ impl Curve {
         axis
     }
 
-    /// The same values against the progress.
-    pub fn along(mut self, axis: &Self) -> Self {
-        let mut lost = false;
-        let before = self.points.len();
-        self.points.retain_mut(|point| {
-            let Some(progress) = axis.at(point.x) else {
-                lost = true;
-                return false;
+    /// The value at a time, if this is the axis. Among samples with the same time, the last one
+    /// up to this line counts.
+    pub fn progress(&self, t: f64, line: usize) -> Option<f64> {
+        let after = self.points.partition_point(|p| (p.x, p.line) <= (t, line));
+        let last = after.checked_sub(1).map(|i| &self.points[i]);
+        last.filter(|last| last.x == t)
+            .map(|last| last.y)
+            .or_else(|| self.at(t))
+    }
+
+    /// The same values against the progress. Between two values, the straight line over the time
+    /// tells what the program had when it got to a point of the axis.
+    pub fn along(&self, axis: &Self) -> Self {
+        let mut points: Vec<Point> = Vec::with_capacity(self.points.len() + axis.points.len());
+        let mut nowhere = 0;
+        // Whether the progress is known since the last point.
+        let mut known = true;
+        let mut passed = 0;
+        for (i, next) in self.points.iter().enumerate() {
+            let last = i.checked_sub(1).map(|last| &self.points[last]);
+            while let Some(step) = axis.points.get(passed) {
+                if (step.x, step.line) > (next.x, next.line) {
+                    break;
+                }
+                known &= step.joined || passed == 0;
+                passed += 1;
+                let between_both = last.filter(|last| last.x <= step.x && step.x < next.x);
+                if let Some(last) = between_both.filter(|_| next.joined) {
+                    points.push(Point {
+                        x: step.y,
+                        y: between(last, next, step.x),
+                        joined: known,
+                        written: false,
+                        line: step.line,
+                    });
+                    known = true;
+                }
+            }
+            let Some(x) = axis.progress(next.x, next.line) else {
+                nowhere += 1;
+                known = false;
+                continue;
             };
-            point.x = progress;
-            point.joined &= !lost;
-            lost = false;
-            true
-        });
-        self.nowhere = before - self.points.len();
-        self
+            if !next.joined && points.last().is_none_or(|last| last.x < x) {
+                // If the program was here before, this is not the value it had when it came.
+                let came = &axis.points[axis.points.partition_point(|p| p.y < x)];
+                if came.y == x && came.x < next.x {
+                    points.push(Point {
+                        x,
+                        y: f64::NAN,
+                        joined: false,
+                        written: false,
+                        line: came.line,
+                    });
+                }
+            }
+            points.push(Point {
+                x,
+                joined: next.joined && known,
+                ..*next
+            });
+            known = true;
+        }
+        Self {
+            points,
+            nowhere,
+            ..*self
+        }
     }
 
     /// The first point that is not before `x`.
@@ -112,16 +182,22 @@ impl Curve {
         let i = self.index(x);
         let next = self.points.get(i)?;
         if next.x == x {
-            return Some(next.y);
+            return Some(next.y).filter(|y| !y.is_nan());
         }
         let last = self.points.get(i.checked_sub(1)?)?;
         next.joined.then(|| between(last, next, x))
     }
 
-    /// The lowest and the highest known value from `from` to the first one at `to`.
+    /// The points from `from` to `to`, with all those at both.
+    pub fn inside(&self, from: f64, to: f64) -> &[Point] {
+        let last = self.points.partition_point(|point| point.x <= to);
+        &self.points[self.index(from).min(last)..last]
+    }
+
+    /// The lowest and the highest known value from `from` to `to`.
     pub fn range(&self, from: f64, to: f64) -> Option<(f64, f64)> {
-        let last = self.index(to).max(self.index(from));
-        let inside = self.points[self.index(from)..last].iter().map(|p| p.y);
+        let inside = self.inside(from, to).iter().map(|p| p.y);
+        let inside = inside.filter(|y| !y.is_nan());
         let ends = [self.at(from), self.at(to)].into_iter().flatten();
         inside.chain(ends).fold(None, |range, y| {
             let (low, high) = range.unwrap_or((y, y));
@@ -160,10 +236,12 @@ impl Curve {
     }
 
     /// How far a value is from the straight line between its neighbours, on average.
-    pub fn movement(&self, from: f64, to: f64) -> f64 {
+    /// Nothing if there are not enough values.
+    pub fn movement(&self, from: f64, to: f64) -> Option<f64> {
         let (mut sum, mut count) = (0.0, 0u32);
-        for three in self.points.windows(3) {
-            let [a, b, c] = [&three[0], &three[1], &three[2]];
+        let written: Vec<&Point> = self.points.iter().filter(|p| p.written).collect();
+        for three in written.windows(3) {
+            let [a, b, c] = [three[0], three[1], three[2]];
             if b.joined && c.joined && a.x >= from && c.x <= to {
                 let line = if c.x > a.x {
                     between(a, c, b.x)
@@ -174,11 +252,7 @@ impl Curve {
                 count += 1;
             }
         }
-        if count == 0 {
-            0.0
-        } else {
-            sum / f64::from(count)
-        }
+        (count >= FEWEST).then(|| sum / f64::from(count))
     }
 }
 
@@ -194,7 +268,13 @@ mod tests {
     use super::*;
 
     fn curve(points: &[(f64, f64, bool)]) -> Curve {
-        let points = points.iter().map(|&(x, y, joined)| Point { x, y, joined });
+        let points = points.iter().map(|&(x, y, joined)| Point {
+            x,
+            y,
+            joined,
+            written: true,
+            line: 0,
+        });
         Curve {
             points: points.collect(),
             ..Curve::default()
@@ -217,7 +297,8 @@ mod tests {
         assert_eq!(curve.at(30.0), None);
         assert_eq!(curve.at(40.0), Some(5.0));
         assert_eq!((curve.at(-1.0), curve.at(41.0)), (None, None));
-        assert_eq!(curve.range(0.0, 10.0), Some((0.0, 20.0)));
+        assert_eq!(curve.range(0.0, 9.0), Some((0.0, 18.0)));
+        assert_eq!(curve.range(0.0, 10.0), Some((0.0, 50.0)));
         assert_eq!(curve.range(0.0, 15.0), Some((0.0, 55.0)));
         assert_eq!(curve.range(25.0, 30.0), None);
     }

@@ -1,7 +1,7 @@
 //! What two runs have in common, and where they part.
 
 use crate::curve::{Curve, Point, STEPS};
-use crate::read::{Better, Kind, Run, Series};
+use crate::read::{Better, Kind, Run, Sample, Series};
 use crate::scatter::{Averages, Basis, CHANCE, MOVEMENTS, Sides, between_runs};
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
@@ -11,6 +11,9 @@ const LASTING: usize = 3;
 
 /// A difference that goes away again is reported if it lasts for so many steps.
 const PASSING: usize = 10;
+
+/// So many steps can be missing at the end: runs of the same kind end at different points.
+const NEAR: usize = 5;
 
 /// About how many rows the table has.
 const ROWS: f64 = 8.0;
@@ -36,8 +39,8 @@ pub struct Report {
     pub runs: [RunReport; 2],
     /// Further runs of the same kind as A, and as B.
     pub further: [Vec<String>; 2],
-    /// Further runs with other settings than their side, and which ones.
-    pub other_settings: Vec<(String, Vec<String>)>,
+    /// What was noticed about them.
+    pub further_notes: Vec<String>,
     /// What measures the progress.
     pub axis: String,
     /// The unit of the axis.
@@ -48,6 +51,8 @@ pub struct Report {
     pub settings: Vec<SettingReport>,
     /// Whether at least one run has no settings at all.
     pub settings_missing: bool,
+    /// Figures for which a run gives no kind.
+    pub without_kind: [Vec<String>; 2],
     /// Figures that only one run has.
     pub only_in: [Vec<String>; 2],
     /// Figures that both have, but not in the same way, and why.
@@ -103,13 +108,19 @@ pub struct RunReport {
     pub end: Option<String>,
     /// What was noticed when the file was read.
     pub notes: Vec<String>,
-    /// How long the progress stood still, as far as it was compared, and the longest times.
+    /// The progress stood still if it did not change for longer than this.
+    pub usual: f64,
+    /// How long it did in all, as far as it was compared.
     pub paused_seconds: f64,
     /// The longest pauses.
     pub pauses: Vec<Pause>,
+    /// The longest time for which the progress is not known, with the last and the next one.
+    pub silence: Option<(f64, f64, f64)>,
+    /// How long the run went on after its progress had ended.
+    pub went_on: Option<f64>,
 }
 
-/// The progress stood still for longer than two of its values can be apart.
+/// The progress stood still.
 #[derive(Clone, Debug, Serialize)]
 pub struct Pause {
     /// Where.
@@ -155,8 +166,8 @@ pub struct FigureReport {
     pub rows: Vec<Row>,
     /// Where the scatter is from.
     pub basis: Basis,
-    /// Whether enough was measured to tell if the two part.
-    pub judged: bool,
+    /// What could be judged, if enough was measured.
+    pub judged: Option<Judged>,
     /// Where they part, if they do: from here to the end, they differ.
     pub parting: Option<Stretch>,
     /// The longest difference that went away again.
@@ -214,6 +225,19 @@ pub struct Gaps {
     pub sum_ends: bool,
 }
 
+/// The part of the axis in which a figure could be judged: both sides and the scatter are known.
+#[derive(Clone, Debug, Serialize)]
+pub struct Judged {
+    /// Where it begins.
+    pub from: f64,
+    /// Where it ends.
+    pub to: f64,
+    /// Which part of all is known, from 0 to 1.
+    pub share: f64,
+    /// Whether it goes to the end of the compared part, or nearly.
+    pub to_the_end: bool,
+}
+
 /// The averages in 100 steps of the compared part.
 #[derive(Debug, Serialize)]
 pub struct Steps {
@@ -268,8 +292,15 @@ impl Report {
         let better = figure.better.ok_or_else(|| {
             format!("`{name}` cannot be worse, as the files do not say which direction is better")
         })?;
-        if !figure.judged {
-            return Err(format!("not enough was measured of `{name}` in both runs"));
+        if !figure
+            .judged
+            .as_ref()
+            .is_some_and(|judged| judged.to_the_end)
+        {
+            return Err(format!(
+                "`{name}` cannot be judged up to the end of the compared part: {}",
+                figure.verdict(self)
+            ));
         }
         let Some(parting) = &figure.parting else {
             return Ok(false);
@@ -292,7 +323,11 @@ impl Progress {
     fn new(run: &Run, name: &str) -> Result<Self, String> {
         let file = &run.file;
         let curve = if name == TIME {
-            let ends = [0.0, run.length].map(|t| (t, Some(t)));
+            let ends = [0.0, run.length].map(|t| Sample {
+                t,
+                line: 0,
+                value: Some(t),
+            });
             let series = Series {
                 samples: ends.to_vec(),
                 ..Series::default()
@@ -318,10 +353,27 @@ impl Progress {
     }
 
     /// The progress at a time, if it is known, and the last one that is known before that.
-    fn at(&self, t: f64) -> (Option<f64>, Option<f64>) {
+    fn at(&self, t: f64, line: usize) -> (Option<f64>, Option<f64>) {
         let before = self.curve.index(t).checked_sub(1);
         let before = before.map(|before| self.curve.points[before].y);
-        (self.curve.at(t), before)
+        (self.curve.progress(t, line), before)
+    }
+
+    /// The longest time for which nothing is known, with the progress before and after it.
+    fn silence(&self) -> Option<(f64, f64, f64)> {
+        let pairs = self.curve.points.windows(2).filter(|pair| !pair[1].joined);
+        let silence = pairs.map(|pair| (pair[1].x - pair[0].x, pair[0].y, pair[1].y));
+        silence.max_by(|a, b| a.0.total_cmp(&b.0))
+    }
+
+    /// How long a run went on after the progress had ended.
+    fn went_on(&self, run: &Run) -> Option<f64> {
+        let last = self
+            .curve
+            .points
+            .iter()
+            .find(|point| point.y == self.last)?;
+        Some(run.length - last.x).filter(|seconds| *seconds > self.curve.usual)
     }
 
     /// The pauses up to `to`, the longest ones first.
@@ -334,7 +386,7 @@ impl Progress {
         };
         let mut pauses: Vec<Pause> = still
             .map(pause)
-            .filter(|pause| pause.at <= to && pause.seconds > self.curve.known_for)
+            .filter(|pause| pause.at <= to && pause.seconds > self.curve.usual)
             .collect();
         pauses.sort_by(|a, b| b.seconds.total_cmp(&a.seconds));
         pauses
@@ -365,7 +417,14 @@ pub fn compare(
         ));
     }
     let mut of_further = BTreeMap::new();
+    let unit = |run: &Run| run.figures.get(&axis).and_then(|f| f.about.unit.clone());
     for run in further.iter().copied().flatten() {
+        if unit(run) != unit(a) {
+            return Err(format!(
+                "{}: the axis `{axis}` has a different unit",
+                run.file
+            ));
+        }
         let twice = [&a.file, &b.file].contains(&&run.file);
         let last = of_further.insert(run.file.as_str(), Progress::new(run, &axis)?);
         if twice || last.is_some() {
@@ -387,20 +446,30 @@ pub fn compare(
                 seconds: run.length,
                 end: run.end.clone(),
                 notes: run.notes.clone(),
+                usual: progress.curve.usual,
                 paused_seconds,
                 pauses,
+                silence: progress.silence(),
+                went_on: progress.went_on(run),
             }
         }),
         further: further.map(|runs| runs.iter().map(|run| run.file.clone()).collect()),
-        other_settings: other_settings([a, b], further),
+        further_notes: further_notes([a, b], further),
         axis_unit: if axis == TIME {
             Some("s".to_owned())
         } else {
-            a.figures[&axis].about.unit.clone()
+            unit(a)
         },
         compared: (from, to),
         settings: settings([a, b]),
         settings_missing: a.settings.is_empty() || b.settings.is_empty(),
+        without_kind: [a, b].map(|run| {
+            let figures = run
+                .figures
+                .iter()
+                .filter(|(_, series)| series.about.kind.is_none());
+            figures.map(|(name, _)| name.clone()).collect()
+        }),
         only_in: Default::default(),
         not_compared: Vec::new(),
         figures: Vec::new(),
@@ -463,9 +532,8 @@ pub fn compare(
     if report.axis != TIME {
         // How long the runs took to get there.
         let time = |progress: &Progress| Curve {
-            points: progress.curve.points.iter().map(|p| turned(*p)).collect(),
-            known_for: progress.curve.known_for,
-            ..Curve::default()
+            points: progress.curve.points.iter().map(turned).collect(),
+            ..progress.curve
         };
         let pair = progress.each_ref().map(time);
         let mut others: [Vec<Averages>; 2] = Default::default();
@@ -481,18 +549,23 @@ pub fn compare(
         });
         curves.push(pair);
     }
-    let checked = || report.figures.iter().filter(|figure| figure.judged);
+    let checked = || {
+        report
+            .figures
+            .iter()
+            .filter(|figure| figure.judged.is_some())
+    };
     report.checked = checked().count();
-    let known = checked().all(|figure| figure.basis == Basis::BetweenRuns);
+    let known = report.checked > 0 && checked().all(|figure| figure.basis == Basis::BetweenRuns);
     report.by_chance = known.then_some(report.checked as f64 * CHANCE);
     Ok(Comparison { report, curves })
 }
 
-fn turned(point: Point) -> Point {
+fn turned(point: &Point) -> Point {
     Point {
         x: point.y,
         y: point.x,
-        ..point
+        ..*point
     }
 }
 
@@ -573,12 +646,13 @@ fn settings(runs: [&Run; 2]) -> Vec<SettingReport> {
 
 /// Why two figures with the same name cannot be compared.
 fn differ(a: &Series, b: &Series) -> Option<String> {
-    let [kind_a, kind_b] = [a, b].map(|s| s.about.kind.unwrap_or(Kind::Level));
-    if kind_a != kind_b {
+    let [kind_a, kind_b] = [a, b].map(|s| s.about.kind);
+    if kind_a.unwrap_or(Kind::Level) != kind_b.unwrap_or(Kind::Level) {
         let text = |kind| match kind {
-            Kind::Level => "a level",
-            Kind::Total => "a total",
-            Kind::Amount => "an amount",
+            None => "a level (no kind is given)",
+            Some(Kind::Level) => "a level",
+            Some(Kind::Total) => "a total",
+            Some(Kind::Amount) => "an amount",
         };
         return Some(format!(
             "it is {} in one run and {} in the other",
@@ -595,14 +669,29 @@ fn differ(a: &Series, b: &Series) -> Option<String> {
     other.then(|| "more is better in one run and less in the other".to_owned())
 }
 
-/// Further runs whose settings are not those of their side.
-fn other_settings(runs: [&Run; 2], further: [&[Run]; 2]) -> Vec<(String, Vec<String>)> {
+/// What a reader has to know about further runs.
+fn further_notes(runs: [&Run; 2], further: [&[Run]; 2]) -> Vec<String> {
     let mut found = Vec::new();
     for (side, further) in runs.iter().zip(further) {
         for run in further {
-            let names: Vec<String> = settings([side, run]).into_iter().map(|s| s.name).collect();
-            if !names.is_empty() {
-                found.push((run.file.clone(), names));
+            let file = &run.file;
+            found.extend(run.notes.iter().map(|note| format!("{file}: {note}")));
+            let other: Vec<String> = settings([side, run]).into_iter().map(|s| s.name).collect();
+            if !other.is_empty() {
+                let other = other.join(", ");
+                found.push(format!(
+                    "{file} counts as a run of the same kind, but it has other settings: {other}"
+                ));
+            }
+            let known = |run: &Run, name: &str| {
+                let series = run.figures.get(name);
+                series.is_some_and(|series| series.samples.iter().any(|s| s.value.is_some()))
+            };
+            let names = side.figures.keys().map(String::as_str);
+            let without = names.filter(|name| known(side, name) && !known(run, name));
+            let without: Vec<&str> = without.collect();
+            if !without.is_empty() {
+                found.push(format!("{file} does not have: {}", without.join(", ")));
             }
         }
     }
@@ -615,7 +704,7 @@ fn ends(run: &Run, axis: &str, progress: &Progress) -> Vec<EndReport> {
     for (name, series) in run.figures.iter().filter(|(name, _)| *name != axis) {
         let points = Curve::of_time(series, run.known_for).points;
         let extreme = |point: &Point| {
-            let (at, after) = progress.at(point.x);
+            let (at, after) = progress.at(point.x, point.line);
             Extreme {
                 value: point.y,
                 seconds: point.x,
@@ -644,7 +733,7 @@ fn marks(runs: [&Run; 2], progress: &[Progress; 2]) -> Vec<MarkReport> {
     let mut found: Vec<MarkReport> = Vec::new();
     for (side, run) in runs.iter().enumerate() {
         let mut seen: BTreeMap<&String, u32> = BTreeMap::new();
-        for (t, name) in &run.marks {
+        for (t, line, name) in &run.marks {
             let times = seen.entry(name).or_default();
             *times += 1;
             let name = match times {
@@ -662,7 +751,7 @@ fn marks(runs: [&Run; 2], progress: &[Progress; 2]) -> Vec<MarkReport> {
                 found.len() - 1
             });
             found[i].seconds[side] = Some(*t);
-            (found[i].progress[side], found[i].after[side]) = progress[side].at(*t);
+            (found[i].progress[side], found[i].after[side]) = progress[side].at(*t, *line);
         }
     }
     found
@@ -705,7 +794,8 @@ fn figure(pair: &[Curve; 2], further: &[Vec<Averages>; 2], range: (f64, f64)) ->
     if scatter.iter().all(Option::is_none) {
         basis = Basis::WithinOneRun;
         let moves = pair.each_ref().map(|curve| curve.movement(from, to));
-        scatter.fill(Some(moves[0].max(moves[1]) * MOVEMENTS));
+        let most = moves[0].zip(moves[1]).map(|(a, b)| a.max(b));
+        scatter.fill(most.map(|most| most * MOVEMENTS));
     }
     let known: Vec<Known> = (0..STEPS)
         .filter_map(|i| Some((i, means[0][i]?, means[1][i]?, scatter[i]?)))
@@ -736,6 +826,9 @@ fn figure(pair: &[Curve; 2], further: &[Vec<Averages>; 2], range: (f64, f64)) ->
         values: pair.each_ref().map(|curve| curve.at(at)),
         ranges: pair.each_ref().map(|curve| curve.range(from, at)),
     };
+    let edge = |i: usize| from + (to - from) * (i as f64 / STEPS as f64);
+    let judged = known.first().zip(known.last());
+    let judged = judged.filter(|_| known.len() >= LASTING);
     FigureReport {
         name: String::new(),
         kind: None,
@@ -743,7 +836,12 @@ fn figure(pair: &[Curve; 2], further: &[Vec<Averages>; 2], range: (f64, f64)) ->
         better: None,
         rows: points(from, to).into_iter().map(at).collect(),
         basis,
-        judged: known.len() >= LASTING,
+        judged: judged.map(|(first, last)| Judged {
+            from: edge(first.0),
+            to: edge(last.0 + 1),
+            share: known.len() as f64 / STEPS as f64,
+            to_the_end: last.0 + 1 + NEAR >= STEPS,
+        }),
         parting: parting.map(|(stretch, _)| stretch),
         passing: passing.map(|(stretch, _)| stretch),
         noticeable: known.iter().map(|(.., scatter)| *scatter).reduce(f64::max),
@@ -810,6 +908,7 @@ fn points(from: f64, to: f64) -> Vec<f64> {
     let first = (from / step).floor() + 1.0;
     let round = (0..).map(|i| (first + f64::from(i)) * step);
     // The last one is not close to the end.
+    let round = round.take(ROWS as usize * 2);
     let mut points: Vec<f64> = round.take_while(|at| *at < to - step / 4.0).collect();
     points.push(to);
     points

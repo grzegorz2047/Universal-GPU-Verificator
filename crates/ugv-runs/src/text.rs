@@ -20,7 +20,7 @@ const LIMITS: [&str; 5] = [
 pub(crate) fn decimals(size: f64) -> usize {
     let mut size = size.abs();
     let mut decimals = 0;
-    while size > 0.0 && size < 1000.0 && decimals < 9 {
+    while size > 0.0 && size < 1000.0 && decimals < 20 {
         size *= 10.0;
         decimals += 1;
     }
@@ -40,7 +40,10 @@ pub(crate) fn number(value: f64, decimals: usize) -> String {
 
 /// A number on its own in a sentence.
 fn short(value: f64) -> String {
-    let text = number(value, decimals(value));
+    without_zeros(number(value, decimals(value)))
+}
+
+fn without_zeros(text: String) -> String {
     if text.contains('.') {
         text.trim_end_matches('0').trim_end_matches('.').to_owned()
     } else {
@@ -89,9 +92,9 @@ impl FigureReport {
 
     /// Where the two part, in words.
     pub(crate) fn verdict(&self, report: &Report) -> String {
-        if !self.judged {
-            return "not enough was measured in both runs to tell".to_owned();
-        }
+        let Some(judged) = &self.judged else {
+            return "not enough was measured to tell a difference from the scatter".to_owned();
+        };
         let within = match self.basis {
             Basis::BetweenRuns => "",
             Basis::WithinOneRun => " within one run",
@@ -106,8 +109,13 @@ impl FigureReport {
             parts.push(from + &self.difference(parting, report, "is", within));
         } else {
             let noticeable = self.noticeable.map(short).unwrap_or_default();
+            let end = if judged.to_the_end {
+                "the end".to_owned()
+            } else {
+                report.at(judged.to)
+            };
             parts.push(format!(
-                "no difference that can be told from the scatter{within} lasts until the end; one \
+                "no difference that can be told from the scatter{within} lasts until {end}; one \
                  of more than {noticeable} would show"
             ));
         }
@@ -118,7 +126,18 @@ impl FigureReport {
                 "from {from} to {to}{difference}. Later the two were together again"
             ));
         }
-        parts.join(". Also ")
+        let mut text = parts.join(". Also ");
+        if !judged.to_the_end || judged.share < 0.95 {
+            let _ = write!(
+                text,
+                ". Only {} of the compared part could be judged, from {} to {}. For the rest, a \
+                 side or the scatter is not known",
+                percent(Some(judged.share * 100.0)).trim_start_matches('+'),
+                report.at(judged.from),
+                report.at(judged.to)
+            );
+        }
+        text
     }
 
     /// How much two runs differ in a stretch.
@@ -180,22 +199,23 @@ impl Gaps {
 
 impl RunReport {
     pub(crate) fn end(&self) -> &str {
-        self.end.as_deref().unwrap_or("not written, the log may be cut off")
+        self.end
+            .as_deref()
+            .unwrap_or("not written, the log may be cut off")
     }
 }
 
 impl Report {
     /// A point on the axis.
     pub(crate) fn at(&self, at: f64) -> String {
-        let decimals = decimals(self.compared.1.abs().max(self.compared.0.abs()));
-        let text = number(at, decimals.min(3));
-        let text = match text.split_once('.') {
-            Some((whole, part)) if part.bytes().all(|b| b == b'0') => whole,
-            _ => &text,
-        };
+        let (from, to) = self.compared;
+        let size = decimals(to.abs().max(from.abs())).min(3);
+        // A step between two points has to be visible.
+        let step = decimals((to - from) / 10.0).saturating_sub(2);
+        let text = without_zeros(number(at, size.max(step)));
         match &self.axis_unit {
             Some(unit) => format!("{text} {unit}"),
-            None => text.to_owned(),
+            None => text,
         }
     }
 
@@ -241,12 +261,8 @@ impl Report {
                 ));
             }
         }
-        for (file, names) in &self.other_settings {
-            let names = names.join(", ");
-            warnings.push(format!(
-                "{file} counts as a run of the same kind, but it has other settings: {names}."
-            ));
-        }
+        let notes = self.further_notes.iter();
+        warnings.extend(notes.map(|note| format!("{note}.")));
         let [a, b] = self.runs.each_ref().map(|run| run.progress.0);
         if (a - b).abs() > (self.compared.1 - self.compared.0) / STEPS as f64 {
             warnings.push(format!(
@@ -281,12 +297,16 @@ impl Report {
         for (name, why) in &self.not_compared {
             facts.push(format!("Not compared: {name}, because {why}"));
         }
-        let without = self.figures.iter().filter(|f| f.kind.is_none());
-        let without: Vec<&str> = without.map(|f| &*f.name).collect();
-        if !without.is_empty() {
+        let [a, b] = &self.without_kind;
+        let sides = if a == b {
+            vec![("", a)]
+        } else {
+            vec![(" in A", a), (" in B", b)]
+        };
+        for (side, names) in sides.iter().filter(|(_, names)| !names.is_empty()) {
             facts.push(format!(
-                "No kind is given, treated as a level: {}",
-                without.join(", ")
+                "No kind is given{side}, treated as a level: {}",
+                names.join(", ")
             ));
         }
         facts
@@ -471,7 +491,30 @@ impl Report {
                 continue;
             }
             if run.pauses.is_empty() {
-                lines.push(format!("{letter}: the progress never stood still for long"));
+                lines.push(format!(
+                    "{letter}: the progress never stood still for more than {} s",
+                    short(run.usual)
+                ));
+            }
+            if let Some((seconds, from, to)) = run.silence {
+                lines.push(format!(
+                    "{letter}: the progress is not known for up to {seconds:.1} s, between {} \
+                     and {}",
+                    self.at(from),
+                    self.at(to)
+                ));
+            }
+            // The values after that are at the end of the compared part, or beyond it.
+            let ended = run.progress.1 <= self.compared.1;
+            if let Some(seconds) = run.went_on.filter(|_| ended) {
+                lines.push(format!(
+                    "{letter}: went on for {seconds:.1} s after its progress had ended at {}. \
+                     What happened then is only in the lowest and highest values and in part 5. \
+                     --axis time compares it",
+                    self.at(run.progress.1)
+                ));
+            }
+            if run.pauses.is_empty() {
                 continue;
             }
             let longest = run
@@ -487,7 +530,7 @@ impl Report {
         }
         if self.runs.iter().any(|run| !run.pauses.is_empty()) {
             let first = "Where it stood still, the first value counts: what the run had when it \
-                         got there. The lowest and highest values after that include all.";
+                         got there. The lowest and highest values include all.";
             lines.push(first.to_owned());
         }
         lines

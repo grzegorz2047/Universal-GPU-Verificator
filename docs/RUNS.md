@@ -63,11 +63,14 @@ more.
 
 ### What is refused, and what is only counted
 
-* **A total that falls**, a time that goes back by more than 5 s, a second first line, and
-  anything more than 5 s after the `end` mean that the program started again or that two logs were mixed.
-  The file is refused with the number of the line. If the program did start again, add the
-  number of the part to the name: `log.jsonl#1`, `log.jsonl#2`.
-* Lines that are up to 5 s late are sorted, and counted.
+* **A total that falls**, a time that goes back by more than 1 s, a second first line, and
+  anything more than 1 s after the `end` mean that the program started again or that two logs
+  were mixed. The file is refused with the number of the line. If the program did start
+  again, add the number of the part to the name: `log.jsonl#1`, `log.jsonl#2`. A part begins
+  exactly at the restart if the program writes a new first line there.
+* Lines that are up to 1 s late are sorted, and counted.
+* A number above 10^100 is refused. Some programs write the largest number for "not set";
+  that is `null`.
 * A broken last line is ignored with a warning. Any other broken line is an error.
 
 ## How it compares
@@ -75,8 +78,9 @@ more.
 **The axis** is a total that both files have. Name it in the files or with `--axis`. There is
 no default. With `--axis time` the report begins with a warning.
 
-**Between two samples** the report reads the straight line between them, for the figures and
-for the axis.
+**Between two samples** the report reads the straight line between them over the time, for the
+figures and for the axis. Samples with the same time belong together if they are in the same
+line; otherwise the last progress before them in the file counts.
 
 ### Gaps
 
@@ -90,8 +94,10 @@ nothing has changed.
 
 If the program waits, many samples have the same progress. At this point of the axis, the
 **first** one counts: what the program had when it got there, however long it waited after
-that. The lowest and highest value further on include all of them. The report lists the
-longest pauses of each run, because they are often what matters.
+that. If it is not known then, the table shows a gap. The lowest and highest value include all
+of them. The report lists the longest pauses of each run, because they are often what matters.
+If a program goes on for long after its progress has ended, for example after loading, the
+report says so: `--axis time` compares that part.
 
 ### Where two runs part
 
@@ -137,6 +143,9 @@ point where they part then only says where to look: one run on each side proves 
 a false difference in about one of five comparisons. The report says how many it checked, and
 how many differences chance alone would give.
 
+**Not known everywhere.** If a side or the scatter is not known in a part of the axis, for
+example because the further runs ended early, the report says which part was judged.
+
 ### How each run ended
 
 If one run got further, the rest of it is not compared. The report shows it for each run by
@@ -153,7 +162,9 @@ ugv runs compare a1.jsonl b1.jsonl --same-a a2.jsonl a3.jsonl --same-b b2.jsonl 
 ```
 
 This gives 1 if the two part in the worse direction **and** the second run is worse by more
-than 5 % of the first one, on average from the point where they part.
+than 5 % of the first one, on average from the point where they part. If the figure cannot be
+judged up to the end of the compared part, the exit status is 2: a check that was not made
+does not pass.
 
 ## Try it
 

@@ -56,12 +56,12 @@ fn pieces(curve: &Curve, (from, to): (f64, f64)) -> Vec<Vec<(f64, f64)>> {
         }
         now.clear();
     };
-    let (first, last) = (curve.index(from), curve.index(to));
+    let inside = curve.inside(from, to);
     flush(&mut now, true);
-    if curve.points.get(first).is_some_and(|point| point.x > from) {
+    if inside.first().is_none_or(|point| point.x > from) {
         now.extend(curve.at(from).map(|y| (from, y)));
     }
-    for point in &curve.points[first..last] {
+    for point in inside {
         if !point.joined {
             flush(&mut now, false);
             flush(&mut now, true);
@@ -71,16 +71,12 @@ fn pieces(curve: &Curve, (from, to): (f64, f64)) -> Vec<Vec<(f64, f64)>> {
         {
             flush(&mut now, false);
         }
-        now.push((point.x, point.y));
-    }
-    if let Some(y) = curve.at(to) {
-        // If the end itself comes after a gap, it is a piece of its own.
-        let joined = curve.points.get(last).is_some_and(|point| point.joined);
-        if !joined {
-            flush(&mut now, false);
-            flush(&mut now, true);
+        if !point.y.is_nan() {
+            now.push((point.x, point.y));
         }
-        now.push((to, y));
+    }
+    if inside.last().is_none_or(|point| point.x < to) {
+        now.extend(curve.at(to).map(|y| (to, y)));
     }
     flush(&mut now, false);
     pieces.retain(|piece| !piece.is_empty());
@@ -96,6 +92,12 @@ impl Scale {
     fn x(&self, at: f64) -> f64 {
         LEFT + (at - self.from) / (self.to - self.from) * (WIDTH - LEFT - RIGHT)
     }
+}
+
+/// The numbers from `first` to `last`, which are never many.
+fn ticks(first: f64, last: f64) -> impl Iterator<Item = f64> {
+    let all = (0..=20).map(move |i| first + f64::from(i));
+    all.take_while(move |tick| *tick <= last)
 }
 
 fn chart(report: &Report, figure: &FigureReport, curves: &[Curve; 2]) -> String {
@@ -137,8 +139,7 @@ fn chart(report: &Report, figure: &FigureReport, curves: &[Curve; 2]) -> String 
         );
     }
     let places = decimals(step).saturating_sub(3);
-    let mut tick = bottom;
-    while tick <= top {
+    for tick in ticks(bottom, top) {
         let at = y(tick * step);
         let _ = writeln!(
             svg,
@@ -149,12 +150,10 @@ fn chart(report: &Report, figure: &FigureReport, curves: &[Curve; 2]) -> String 
             at + 4.0,
             number(tick * step, places)
         );
-        tick += 1.0;
     }
     let wide = round_step(range.1 - range.0, 7.0);
     let places = decimals(wide).saturating_sub(3);
-    let mut tick = (range.0 / wide).ceil();
-    while tick * wide <= range.1 {
+    for tick in ticks((range.0 / wide).ceil(), (range.1 / wide).floor()) {
         let _ = writeln!(
             svg,
             "<text class=\"tick\" x=\"{:.1}\" y=\"{:.1}\" text-anchor=\"middle\">{}</text>",
@@ -162,7 +161,6 @@ fn chart(report: &Report, figure: &FigureReport, curves: &[Curve; 2]) -> String 
             HEIGHT - BOTTOM + 16.0,
             number(tick * wide, places)
         );
-        tick += 1.0;
     }
     let _ = writeln!(
         svg,

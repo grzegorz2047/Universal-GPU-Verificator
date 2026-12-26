@@ -75,7 +75,7 @@ pub(crate) fn between_runs(groups: &[Vec<&Averages>; 2]) -> Sides {
     let steps: Vec<(f64, usize)> = (0..STEPS).map(of_step).collect();
     let limit = |i: usize| {
         let [a, b] = [&groups[0], &groups[1]].map(|group| known(group, i).len() as f64);
-        if steps[i].1 == 0 || a == 0.0 || b == 0.0 {
+        if a == 0.0 || b == 0.0 {
             return None;
         }
         let around = &steps[i.saturating_sub(AROUND)..STEPS.min(i + AROUND + 1)];
@@ -85,6 +85,9 @@ pub(crate) fn between_runs(groups: &[Vec<&Averages>; 2]) -> Sides {
             count += further;
             // Neighbouring steps are not further runs.
             fewest = fewest.min(*further);
+        }
+        if count == 0 {
+            return None;
         }
         let deviation = (sum / count as f64 * (1.0 / a + 1.0 / b)).sqrt();
         Some(deviation * quantile(fewest))
