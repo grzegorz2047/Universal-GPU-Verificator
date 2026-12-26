@@ -195,7 +195,8 @@ may not differ at all. For that, call
 `Input::Maintenance` in `maintain`, and return true from `Subject::records_inputs`. The
 region example does this ([`adapter.rs`](examples/attach-regions/src/adapter.rs)). If your
 code reads the clock after that, it sees another time than in the replay, so a decision by
-the time can differ. The measurements are in [`docs/CALIBRATION.md`](docs/CALIBRATION.md).
+the time can differ. The same goes for the answers of `free_memory`, which a recording does
+not have. The measurements are in [`docs/CALIBRATION.md`](docs/CALIBRATION.md).
 
 ### 6. Mark the dangerous moments (optional)
 
