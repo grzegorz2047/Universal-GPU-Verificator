@@ -231,6 +231,32 @@ fn some_results_are_kept_for_a_comparison_between_systems() {
 
 /// Calls that overlap are not for this: a replay cannot repeat them. That is
 /// `a_replay_does_not_repeat_submissions_that_overlap` in `ugv-cli`.
+/// Every order leads to the same steps in both, as they announce the same locks.
+#[test]
+fn explore_finds_the_same_in_c_as_in_rust() {
+    let Some(c) = twin_in_c() else {
+        return;
+    };
+    let jobs = [("streaming", "none"), ("shared-queues", "everything")];
+    let results = each(&jobs, |(workload, faults)| {
+        let args = [
+            "explore",
+            "--runs",
+            "1500",
+            "--seconds",
+            "600",
+            "--workload",
+        ];
+        let mut args = args.to_vec();
+        args.extend([workload, "--faults", faults]);
+        both(c, &format!("explore-{workload}"), &args)
+    });
+    for (status, result) in results {
+        assert_eq!(status, 0, "{result}");
+        assert!(result.contains("\"orders\": 1500"), "{result}");
+    }
+}
+
 #[test]
 fn the_allocator_in_c_passes_the_calibration_with_a_run_in_real_time() {
     let Some(c) = twin_in_c_without_overlap() else {

@@ -22,7 +22,7 @@ TextureCache::TextureCache(VmaAllocator allocator, VmaAllocationCreateFlags stra
       queues_(queue_count) {}
 
 TextureCache::~TextureCache() {
-    std::lock_guard<std::mutex> lock(mutex_);
+    std::lock_guard<Mutex> lock(mutex_);
     for (auto& [id, texture] : textures_) {
         texture.wanted = false;
         texture.pins = 0;
@@ -42,12 +42,12 @@ TextureCache::~TextureCache() {
 
 void TextureCache::define(TextureId id, const VkImageCreateInfo& info) {
     forget(id);
-    std::lock_guard<std::mutex> lock(mutex_);
+    std::lock_guard<Mutex> lock(mutex_);
     textures_[id] = Texture{info, true, 0, nullptr};
 }
 
 void TextureCache::forget(TextureId id) {
-    std::lock_guard<std::mutex> lock(mutex_);
+    std::lock_guard<Mutex> lock(mutex_);
     const auto found = textures_.find(id);
     if (found != textures_.end()) {
         // Its image goes when the GPU is done with it.
@@ -59,7 +59,7 @@ void TextureCache::forget(TextureId id) {
 }
 
 void TextureCache::want(TextureId id, bool wanted) {
-    std::lock_guard<std::mutex> lock(mutex_);
+    std::lock_guard<Mutex> lock(mutex_);
     const auto found = textures_.find(id);
     if (found != textures_.end()) {
         found->second.wanted = wanted;
@@ -68,7 +68,7 @@ void TextureCache::want(TextureId id, bool wanted) {
 }
 
 void TextureCache::pin(TextureId id) {
-    std::lock_guard<std::mutex> lock(mutex_);
+    std::lock_guard<Mutex> lock(mutex_);
     const auto found = textures_.find(id);
     if (found != textures_.end()) {
         ++found->second.pins;
@@ -77,7 +77,7 @@ void TextureCache::pin(TextureId id) {
 }
 
 void TextureCache::unpin(TextureId id) {
-    std::lock_guard<std::mutex> lock(mutex_);
+    std::lock_guard<Mutex> lock(mutex_);
     const auto found = textures_.find(id);
     if (found != textures_.end() && found->second.pins > 0) {
         --found->second.pins;
@@ -115,7 +115,7 @@ TextureCache::Recorded& TextureCache::begin(List list) {
 }
 
 void TextureCache::use(List list, TextureId id, Access access) {
-    std::lock_guard<std::mutex> lock(mutex_);
+    std::lock_guard<Mutex> lock(mutex_);
     // Before anything can go wrong: the list must not be sent with its old contents.
     Recorded& recorded = begin(list);
     const auto found = textures_.find(id);
@@ -160,7 +160,7 @@ bool TextureCache::create(TextureId id, Texture& texture) {
 }
 
 void TextureCache::submit(List list) {
-    std::lock_guard<std::mutex> lock(mutex_);
+    std::lock_guard<Mutex> lock(mutex_);
     Recorded& recorded = lists_[list];
     const uint32_t queue = list.first;
     bool sent = wait_for_others(queue, recorded);
@@ -236,7 +236,7 @@ bool TextureCache::signal(uint32_t queue) {
 }
 
 void TextureCache::reset(List list) {
-    std::lock_guard<std::mutex> lock(mutex_);
+    std::lock_guard<Mutex> lock(mutex_);
     const auto found = lists_.find(list);
     if (found == lists_.end()) {
         return;
@@ -340,7 +340,7 @@ uint64_t TextureCache::collect() {
     Doomed doomed;
     uint64_t looked_at = 0;
     {
-        std::lock_guard<std::mutex> lock(mutex_);
+        std::lock_guard<Mutex> lock(mutex_);
         vmaSetCurrentFrameIndex(allocator_, ++frame_);
         read_fences();
         doomed = take_finished();
@@ -352,7 +352,7 @@ uint64_t TextureCache::collect() {
 }
 
 TextureCache::Figures TextureCache::figures() {
-    std::lock_guard<std::mutex> lock(mutex_);
+    std::lock_guard<Mutex> lock(mutex_);
     VmaBudget budgets[VK_MAX_MEMORY_HEAPS] = {};
     vmaGetHeapBudgets(allocator_, budgets);
     Figures sum = {0, dead_bytes_, 0};

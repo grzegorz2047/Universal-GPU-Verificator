@@ -5,7 +5,7 @@
 //!
 //! `unsafe` is allowed in this crate only. What C promises (`ugv.h` lists it) is used in
 //! `border.rs`, where pointers of C are read and written, and in `target.rs`, where functions
-//! of C are called. The functions that C calls, in `calls.rs`, are only a list.
+//! of C are called. The functions that C calls, in `calls.rs` and `locks.rs`, are only lists.
 //!
 //! No panic crosses the border. One that starts in Rust below a call from C is caught there and
 //! kept, the call returns [`abi::STOPPED`], and once the function of the C side has returned, the
@@ -15,6 +15,7 @@
 pub mod abi;
 mod border;
 mod calls;
+mod locks;
 mod target;
 
 pub use target::ugv_main;

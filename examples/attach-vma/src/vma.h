@@ -8,6 +8,11 @@
 #define VMA_DYNAMIC_VULKAN_FUNCTIONS 0
 #define VMA_VULKAN_VERSION 1001000
 
+// The allocator lets its user replace its locks.
+#include "locks.h"
+#define VMA_MUTEX Mutex
+#define VMA_RW_MUTEX RWMutex
+
 #if defined(_MSC_VER)
 #pragma warning(push, 0)
 #elif defined(__clang__)

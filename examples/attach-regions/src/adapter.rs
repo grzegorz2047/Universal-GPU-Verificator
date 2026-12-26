@@ -5,6 +5,7 @@ use crate::rule::{NAME, RecycleEmpty};
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use ugv_cli::{RuleSettings, Target};
+use ugv_core::locks::{self, Held};
 use ugv_core::{AccessKind, Factory, Harness, InputLog, MemoryReport, OutcomeSink, Subject};
 use ugv_judge::CustomRule;
 use ugv_trace::{Input, ListId, Memory, Outcome, ResourceDesc, ResourceId, UseKind};
@@ -29,8 +30,10 @@ struct Known {
 }
 
 impl Adapter {
-    fn lock(&self) -> MutexGuard<'_, State> {
-        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    fn lock(&self) -> Held<MutexGuard<'_, State>> {
+        locks::hold("regions", &self.state, || {
+            self.state.lock().unwrap_or_else(PoisonError::into_inner)
+        })
     }
 }
 
@@ -129,6 +132,11 @@ impl Subject for Adapter {
     /// neighbours decide when a region is recycled. So the recording needs the order
     /// in which threads got the lock.
     fn records_inputs(&self) -> bool {
+        true
+    }
+
+    /// There is only one.
+    fn announces_all_locks(&self) -> bool {
         true
     }
 

@@ -114,6 +114,18 @@ typedef struct allocator {
 
 /* ---- Small things ---- */
 
+static void take_lock(allocator *al)
+{
+    ugv_lock_wanted(&al->lock, "books", 0);
+    mutex_lock(&al->lock);
+}
+
+static void give_lock(allocator *al)
+{
+    mutex_unlock(&al->lock);
+    ugv_lock_released(&al->lock);
+}
+
 static void *zeroed(size_t count, size_t size)
 {
     void *memory = calloc(count, size);
@@ -447,7 +459,7 @@ static void let_others_in(allocator *al)
 #ifdef ONE_CALL_AT_A_TIME
     (void)al;
 #else
-    mutex_unlock(&al->lock);
+    give_lock(al);
 #endif
 }
 
@@ -459,7 +471,7 @@ static void go_on(allocator *al, const char *point)
     (void)point;
 #else
     ugv_point(al->gpu, point);
-    mutex_lock(&al->lock);
+    take_lock(al);
 #endif
 }
 
@@ -563,7 +575,7 @@ static ugv_status input(void *subject, const ugv_input *in)
     static const uint32_t kinds[] = {UGV_WRITE_PART, UGV_READ, UGV_TOUCH, UGV_READ};
     allocator *al = (allocator *)subject;
     resource *r;
-    mutex_lock(&al->lock);
+    take_lock(al);
     ugv_log_input(al->gpu, in);
     r = find_resource(al, in->id);
     switch (in->type) {
@@ -606,7 +618,7 @@ static ugv_status input(void *subject, const ugv_input *in)
         /* Addresses do not matter here. */
         break;
     }
-    mutex_unlock(&al->lock);
+    give_lock(al);
     return UGV_OK;
 }
 
@@ -615,7 +627,7 @@ static ugv_status maintain(void *subject)
     allocator *al = (allocator *)subject;
     uint64_t examined = 0;
     uint32_t q;
-    mutex_lock(&al->lock);
+    take_lock(al);
     ugv_log_maintenance(al->gpu);
     al->steps++;
     for (q = 0; q < al->queue_count; q++) {
@@ -645,7 +657,7 @@ static ugv_status maintain(void *subject)
     go_on(al, "slots freed, heaps not");
     examined += al->heap_count;
     destroy_heaps(al, EMPTY_STEPS);
-    mutex_unlock(&al->lock);
+    give_lock(al);
     ugv_report_step_done(al->gpu, examined);
     return UGV_OK;
 }
@@ -653,11 +665,11 @@ static ugv_status maintain(void *subject)
 static ugv_status memory(void *subject, ugv_memory *figures)
 {
     allocator *al = (allocator *)subject;
-    mutex_lock(&al->lock);
+    take_lock(al);
     figures->heap_bytes = al->heap_bytes;
     figures->dead_bytes = al->dead_bytes;
     figures->free_bytes = al->heap_bytes - al->slot_bytes;
-    mutex_unlock(&al->lock);
+    give_lock(al);
     return UGV_OK;
 }
 
@@ -766,5 +778,6 @@ int main(int argc, char **argv)
     target.memory = memory;
     target.destroy = destroy;
     target.records_inputs = 1;
+    target.announces_all_locks = 1;
     return ugv_main(argc, argv, &target);
 }
