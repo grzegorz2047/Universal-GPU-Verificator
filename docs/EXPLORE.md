@@ -46,7 +46,8 @@ are for an attempt that does not wait: it can fail, and code that skips its work
 look. Code that tries again until it gets the lock works, too: the others go on first, and trying
 again at once counts as a switch. So does taking a lock again that somebody else is about to try once
 more. Two threads that take two locks the other way round, and each time give the first one back if
-they do not get the second, get past each other in this way. In C and C++, with [`ugv.h`](../crates/ugv-c/include/ugv.h):
+they do not get the second, get past each other in this way. If all that could go on should let others go
+first, they take turns. In C and C++, with [`ugv.h`](../crates/ugv-c/include/ugv.h):
 
 ```cpp
 class Mutex { // instead of std::mutex, also with std::lock_guard
@@ -276,7 +277,8 @@ and once more after that.
 that were tried. It never says that there is no such mistake.
 
 **If something goes wrong later.** If the command cannot make a finding small, or cannot repeat it, it
-still reports the finding as far as it got, with exit status 1, and the error below it.
+still reports the finding as far as it got, with exit status 1, and the error below it. That is also so if
+the file for `--save` or `--json` cannot be written. An order that was saved before stays as it was then.
 
 | Exit status | Meaning |
 |---|---|
@@ -393,10 +395,10 @@ table:
 * A thread keeps its turn until it has really ended, which needs one more thread for each. That makes
   the search about a quarter slower.
 
-After the tables, two more reviews changed `explore` once more: how it deals with `try_lock`, with a
+After the tables, three more reviews changed `explore` once more: how it deals with `try_lock`, with a
 thread that ends or panics, and with errors after a finding, and what the report says. None of it was
 changed because of a table. To see whether the tables are still right, 17 searches ran with 5 seeds each
-and `--runs 8000` before and after both changes: the 15 mistakes below, and
+and `--runs 8000` before and after each of the three changes: the 15 mistakes below, and
 `revived-while-being-freed` in two workloads. All 85 reports and saved orders were the same byte for byte,
 60 with a finding and 25 without, apart from times and one new line in the list of limits.
 
@@ -447,9 +449,9 @@ Together, that is 98 of 200, and 71 of these need no more than predicted.
 ### Next to what there was before
 
 `thread-switch` is what `ugv` could do until now: at the named points, one other thread runs a whole
-step or gets the next inputs. In real time, nobody holds up a thread, and 8 runs go on at once. All
-have 10 seconds for each seed. The time in a cell is that of the finding itself, before anything is made
-small or repeated. For `explore`, it is from a second run of the same searches with commit `6931a17`,
+step or gets the next inputs. In real time, nobody holds up a thread. There, 8 runs go on at once for
+each seed, and four seeds at once. All have 10 seconds for each seed. The time in a cell is that of the
+finding itself, before anything is made small or repeated. For `explore`, it is from a second run of the same searches with commit `6931a17`,
 as are all tables below. With a limit in seconds, the plan depends on the speed that was measured: that
 run found 558 of the 559 again, 542 of them with the same file. A cell says in how many of 50 seeds the
 mistake was found.
@@ -597,13 +599,16 @@ For each mistake, its author also wrote a right repair and one that only moves t
 
 No right repair was blamed, in up to 5,000 orders for each of the 559 files. Of the repairs that only move
 the gap, 446 were found: 409 with the same rule and kind, and 37 with something else, mostly another
-consequence of the same mistake. The rest is missed for three reasons:
+consequence of the same mistake. The other 113 are missed:
 
-* `value-chosen-early`: the moved gap needs another queue that waits. The small workload that was saved
+* 50 of `value-chosen-early`: the moved gap needs another queue that waits. The small workload that was saved
   does not have one, because the mistake does not need it.
-* `too-young-to-be-done`: the moved gap needs the resource to die later than in the small workload.
-* `flag-instead-of-count`: the moved gap needs two switches. After a fix, only orders with as many as the
-  finding needed are tried, and that was one.
+* 28 of `too-young-to-be-done`: the moved gap needs the resource to die later than in the small workload.
+* 19 of `flag-instead-of-count`: the moved gap needs two switches. After a fix, only orders with as many as
+  the finding needed are tried, and that was one.
+* 11 of `only-uses-looked-at`, 3 of `values-not-compared-again` and 2 of `newcomers-by-position`: 5,000
+  orders are too few. With the 40,000 that `--repeat` tries without `--runs`, 15 of these 16 are found. Why
+  the last one is not, `values-not-compared-again` with seed 35, was not looked at.
 
 So a file that shows nothing any more says little about a gap that has moved. Search again without the
 file, too.
