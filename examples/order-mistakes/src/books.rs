@@ -812,7 +812,7 @@ impl Books {
                 uploaded.remove(&name);
             }
         }
-        if self.choice.mistake(Place::Value) || self.choice.fixed(Place::Value) {
+        if self.choice.at(Place::Value) {
             batch.value = Some(self.queues[queue].signaled + 1);
         }
         if self.choice.mistake(Place::Count) {

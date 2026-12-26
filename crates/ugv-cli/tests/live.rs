@@ -5,9 +5,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::sleep;
 use std::time::Duration;
-use ugv_cli::{Checker, LiveRun, RuleSettings, Target};
+use ugv_cli::{Checker, LiveRun, ReferenceTarget, RuleSettings, Target, Watched};
 use ugv_core::{Factory, Harness, MemoryReport, Subject, Work};
-use ugv_trace::synth::{Streaming, streaming};
+use ugv_judge::{Rule, Status};
+use ugv_trace::synth::{Scenario, Streaming, streaming};
 use ugv_trace::{
     HeapId, Input, InputTrace, Kind, Memory, Outcome, PoolId, QueueId, Recorded, ResourceDesc,
     ResourceId, Settings, SubmissionId, UseKind,
@@ -449,4 +450,49 @@ fn small_buffer() -> ResourceDesc {
         mips: 0,
         format: 0,
     }
+}
+
+/// A run of a short workload with several queues. Maintenance goes on for so long after it.
+fn watched(bug: Option<&str>, seed: u64, settle_ms: u64) -> Watched {
+    let rules = RuleSettings::default();
+    let config = "first-fit,grace-ms=1";
+    let checker = Checker::new(&ReferenceTarget, config, bug, &rules).unwrap();
+    let script = Scenario::Sharing.short(seed);
+    checker.live(&script, settle_ms * 1_000_000).unwrap()
+}
+
+/// A recording does not say what waits for what, nor what a queue reads. Whoever watches the run
+/// itself sees it.
+#[test]
+fn whoever_watches_a_run_sees_what_a_recording_does_not_contain() {
+    for (bug, rule) in [
+        ("reuse-without-zeroing", Rule::CleanBeforeRead),
+        ("clear-not-announced", Rule::CleanBeforeRead),
+        ("write-ignores-reads", Rule::ReuseAfterFence),
+    ] {
+        let shows = |seed: &u64| {
+            let all = watched(Some(bug), *seed, 0).verdict.violations;
+            all.iter().any(|v| v.rule == rule)
+        };
+        let found = (1..=12).find(shows);
+        assert!(found.is_some(), "{bug}");
+    }
+}
+
+/// The inputs of several threads overlap, and correct code is not blamed for that. After the limit
+/// of rule 3, everything has to be freed, so that rule is checked, too.
+#[test]
+fn correct_code_breaks_nothing_in_real_time() {
+    let run = |seed: u64| move || (seed, watched(None, seed, 2_500));
+    let runs: Vec<_> = (1..=16).map(|seed| std::thread::spawn(run(seed))).collect();
+    let mut checked = [0; 4];
+    for run in runs {
+        let (seed, Watched { verdict, panic }) = run.join().unwrap();
+        assert_eq!(panic, None, "seed {seed}");
+        assert_eq!(verdict.violations, [], "seed {seed}");
+        for (nth, (_, status)) in verdict.rules.iter().take(4).enumerate() {
+            checked[nth] += u32::from(matches!(status, Status::Passed { .. }));
+        }
+    }
+    assert!(checked.iter().all(|n| *n > 8), "{checked:?}");
 }

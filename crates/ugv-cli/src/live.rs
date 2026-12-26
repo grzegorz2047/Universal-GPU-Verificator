@@ -1,6 +1,7 @@
 //! A run with real threads in real time, compared with its own replay.
 
 use crate::report::mib;
+use crate::run::Watch;
 use crate::{Checker, Deviation, Limits, Tolerance, largest_difference};
 use serde::Serialize;
 use std::collections::BTreeMap;
@@ -9,11 +10,12 @@ use std::io;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
 use std::sync::{Arc, Mutex, PoisonError};
-use ugv_core::live::{self, LiveConfig, run_and_record};
+use ugv_core::live::{self, LiveConfig, run_and_record, run_and_watch};
 use ugv_core::{
     BackendOp, Event, HeapRequest, Nanos, Observed, Observer, ReplayConfig, ReplayError, Stage,
     panic_message, replay,
 };
+use ugv_judge::{JudgeConfig, Verdict};
 use ugv_trace::synth::{Streaming, streaming};
 use ugv_trace::{
     DEFAULT_MEMORY_BYTES, Input, InputTrace, Outcome, Recorded, Recorder, Recording, Snapshot,
@@ -44,6 +46,42 @@ pub struct LiveRun {
     shutdown_seq: u64,
     /// Every fence that was reached, with the sequence number of the next record.
     fences: Vec<Event>,
+}
+
+/// A run in real time that the judge has watched itself.
+#[derive(Clone, Debug)]
+pub struct Watched {
+    /// What it says about it. The times are those since the beginning of the run.
+    pub verdict: Verdict,
+    /// What the code under test said when it panicked, if it did.
+    pub panic: Option<String>,
+}
+
+impl Checker<'_> {
+    /// Runs a workload with real threads in real time, and applies all rules but rule 5 to the run
+    /// itself, as in a replay. So nothing is missing that a recording does not contain. Maintenance
+    /// goes on until all queues are empty, and for `settle_ns` more: after the limit of rule 3,
+    /// correct code has freed everything.
+    pub fn live(
+        &self,
+        script: &InputTrace,
+        settle_ns: Nanos,
+    ) -> Result<Watched, Box<dyn std::error::Error>> {
+        let config = LiveConfig {
+            settle_ns: Some(settle_ns),
+            ..LiveConfig::default()
+        };
+        let watch = Watch::new(self.target, self.rules, JudgeConfig::default());
+        let run = || run_and_watch(script, config, self.factory(), watch.observers.clone());
+        let panic = match catch_unwind(AssertUnwindSafe(run)) {
+            Ok(ended) => ended.map(|_| None)?,
+            Err(panic) => Some(panic_message(&*panic)),
+        };
+        Ok(Watched {
+            verdict: watch.verdict(self.rules),
+            panic,
+        })
+    }
 }
 
 /// How a replay compares with the live run that it repeats.
@@ -205,28 +243,7 @@ impl LiveRun {
         checker: &Checker<'_>,
         script: &InputTrace,
     ) -> Result<Self, Box<dyn std::error::Error>> {
-        Self::with(checker, script, LiveConfig::default())
-    }
-
-    /// The same, but maintenance goes on until all queues are empty, and so much longer. After the
-    /// limit of rule 3, correct code has freed everything.
-    pub fn until_settled(
-        checker: &Checker<'_>,
-        script: &InputTrace,
-        settle_ns: Nanos,
-    ) -> Result<Self, Box<dyn std::error::Error>> {
-        let config = LiveConfig {
-            settle_ns: Some(settle_ns),
-            ..LiveConfig::default()
-        };
-        Self::with(checker, script, config)
-    }
-
-    fn with(
-        checker: &Checker<'_>,
-        script: &InputTrace,
-        config: LiveConfig,
-    ) -> Result<Self, Box<dyn std::error::Error>> {
+        let config = LiveConfig::default();
         let recorder = Arc::new(Recorder::new(
             Vec::new(),
             &live::settings(script),

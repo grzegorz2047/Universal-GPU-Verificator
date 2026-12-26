@@ -12,6 +12,15 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 /// Enough for each of them, and it takes only a second.
 const RUNS: &str = "1200";
 
+/// The moved gaps that are not found again, in the order of the alphabet. The small workloads do not
+/// have what they need, or they need more switches than the mistake; see `NOTES.md`. If another one
+/// is missed, its gap is perhaps none.
+const MISSED: [&&str; 3] = [
+    &"flag-instead-of-count",
+    &"too-young-to-be-done",
+    &"value-chosen-early",
+];
+
 /// A workload that has the situation.
 fn seed(planted: &Planted) -> &'static str {
     match planted.name {
@@ -135,14 +144,43 @@ fn every_planted_mistake_is_found_and_repeats_until_it_is_repaired() {
         let all = serde_json::json!({ "name": name, "text": said, "result": found, "file": text });
         same.lock().unwrap().push((name, all));
     });
+    let again = again.into_inner().unwrap();
     println!("moved gaps that were found again: {again:?}");
-    assert!(again.into_inner().unwrap().len() >= 6);
+    let all: BTreeSet<&str> = PLANTED.iter().map(|p| p.name).collect();
+    let missed: Vec<_> = all.difference(&again).collect();
+    assert_eq!(missed, MISSED);
     let mut same = same.into_inner().unwrap();
     assert_eq!(same.len(), PLANTED.len());
     same.sort_by_key(|(name, _)| *name);
     let all: Vec<Value> = same.into_iter().map(|(_, all)| all).collect();
     let all = serde_json::to_string_pretty(&all).unwrap();
     std::fs::write(dir("results").join("explore.json"), all).unwrap();
+}
+
+/// The saved order holds up two threads during two inputs. If all orders are too many, only those are
+/// tried that do the same, and the report must not call that all.
+#[test]
+fn whatever_is_left_out_after_a_fix_is_said() {
+    let planted = PLANTED.iter().find(|p| p.name == "never-below-the-start");
+    let (file, ..) = found(planted.unwrap(), "left-out");
+    let bug = "never-below-the-start:fixed";
+    let args = ["--repeat", file.to_str().unwrap(), "--bug", bug];
+    let (status, said, result) = explore("left-out", &[&args[..], &["--runs", "400"]].concat());
+    assert_eq!(status, 3, "{said}");
+    let tried = &result["tried"];
+    let levels = |of: &Value| of["levels"].as_array().unwrap().clone();
+    assert!(levels(tried).iter().any(|l| l["all"] == false), "{tried:#}");
+    let same = &tried["same_threads"];
+    assert!(!same["held_up"].as_array().unwrap().is_empty(), "{same:#}");
+    let levels = levels(same);
+    assert!(levels.iter().all(|l| l["all"].is_null()), "{same:#}");
+    assert!(levels.iter().any(|l| l["all_of_these"] == true), "{same:#}");
+    assert!(
+        said.contains("Left out: all that hold up another thread"),
+        "{said}"
+    );
+    // Both searches together, and no order counts twice.
+    assert!(tried["orders"].as_u64().unwrap() <= 400, "{tried:#}");
 }
 
 /// The file says what the code has to do at a place. If the place is gone, it says so.

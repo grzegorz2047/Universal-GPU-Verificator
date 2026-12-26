@@ -135,3 +135,23 @@ what the mistakes need in another number of seeds than when they were written, a
 | `newcomers-by-position` | 46 | 46 |
 
 The mistakes, their repairs and the predictions are as they were.
+
+## One moved gap was none
+
+The code of `value-chosen-early:moved` was correct until a review found it: `prepare` chose the value
+early only for the mistake and for its right repair. So the third variant chose it after the
+submission, as the correct copy does, and nothing could be found in it. Now it is chosen early there,
+too, as `planted.rs` says. All other parts of the variant were there: a step does not signal while a
+batch is under way, and another queue that has to wait still does.
+
+The other 14 moved gaps were read again for this. Each of them has its gap. `tests/explore.rs` names
+the ones that are not found again in the small workload of the mistake, so that another variant
+without a gap would be noticed:
+
+* `value-chosen-early`: somebody has to make the queue signal in the middle of the submission, and only
+  another queue that has to wait does that now. The small workload has nothing for it to wait for.
+* `too-young-to-be-done`: the resource has to die after the submission of the list that uses it. In the
+  mistake, it dies before.
+* `flag-instead-of-count`: two batches have to be under way at once, and the second one still is when
+  the step comes. That needs 2 switches, and the mistake needs 1. After a fix, only orders with as many
+  as the finding needed are tried.

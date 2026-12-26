@@ -60,9 +60,9 @@ impl Watch {
 
 /// Runs one configuration of a target under the eyes of the judge.
 pub struct Checker<'a> {
-    target: &'a dyn Target,
+    pub(crate) target: &'a dyn Target,
     factory: Box<Factory<'static>>,
-    rules: &'a RuleSettings,
+    pub(crate) rules: &'a RuleSettings,
 }
 
 /// Maintenance steps in each run for rule 5.
