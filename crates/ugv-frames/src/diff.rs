@@ -7,6 +7,9 @@ use serde::Serialize;
 pub(crate) const QUIET: f64 = 0.7;
 /// From here on, a difference is so far beyond the tolerance that a pass may be named.
 pub(crate) const LOUD: f64 = 1.5;
+/// A pass can make a small difference larger. So its output has to differ by this many times the
+/// largest difference of its inputs more before it is named.
+pub(crate) const GROWTH: f64 = 2.5;
 
 /// How much two correct contents may differ. These are guesses.
 ///

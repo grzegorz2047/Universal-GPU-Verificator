@@ -5,7 +5,7 @@ mod renderer;
 use renderer::pixels::hash;
 use renderer::record::Recorder;
 use renderer::unforeseen::NAMES;
-use renderer::{Fault, PASSES, Run, Setup, render, render_like};
+use renderer::{Fault, Listed, PASSES, Run, Setup, render, render_like};
 use std::collections::BTreeMap;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -465,14 +465,14 @@ fn record_next(seeds: std::ops::Range<u64>) {
 }
 
 /// Chosen by the caller, as in `SEEDS=0..3`, to look for better tolerances. The seeds that count
-/// begin at 2000.
+/// begin at 3000.
 fn seeds(count: u64) -> std::ops::Range<u64> {
     let given = std::env::var("SEEDS").ok();
     let given = given.map(|text| {
         let (from, to) = text.split_once("..").expect("SEEDS=0..3");
         from.parse().unwrap()..to.parse().unwrap()
     });
-    given.unwrap_or(2000..2000 + count)
+    given.unwrap_or(3000..3000 + count)
 }
 
 fn tables(scenes: u64) {
@@ -509,6 +509,32 @@ fn unforeseen() {
 #[test]
 fn the_right_pass_is_named_and_never_a_wrong_one() {
     tables(1);
+}
+
+/// These once named a wrong pass: a tile in a group of passes that nothing tells apart, and small
+/// damage in the depth that the next pass made larger.
+#[test]
+fn what_once_named_a_wrong_pass_does_not_do_it_again() {
+    let (tile, old) = (Fault::WrongTile(Listed::AsHappened), Fault::OldSquare);
+    let cases = [
+        (Kind::NoNames, 2000, 4, tile),
+        (Kind::OtherTime, 12, 5, old),
+        (Kind::OtherTime, 13, 5, old),
+        (Kind::OtherTime, 15, 5, old),
+        (Kind::OtherMachine, 12, 5, old),
+        (Kind::OtherMachine, 15, 5, old),
+    ];
+    let wrong = each(&cases, |(kind, seed, pass, fault)| {
+        let (setups, recorders) = pair_that_tells(*kind, Told::Nothing, *seed);
+        let runs = setups.each_ref().map(render);
+        let bad = Setup {
+            faults: vec![(*pass, *fault)],
+            ..setups[1].clone()
+        };
+        let report = report([&runs[0], &render_like(&bad, &runs[1])], &recorders);
+        outcome(&report, *pass).wrong
+    });
+    assert_eq!(wrong, [0; 6]);
 }
 
 #[test]

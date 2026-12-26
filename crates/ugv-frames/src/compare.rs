@@ -1,6 +1,6 @@
 //! Compares two frames and finds out where the damage begins.
 
-use crate::diff::{LOUD, QUIET, State};
+use crate::diff::{GROWTH, LOUD, QUIET, State};
 use crate::facts::{Facts, Frame, Input, NOTHING, Writers, same_built, show};
 use crate::matching::matching;
 use crate::read::{Frames, Kind, Pass};
@@ -458,9 +458,16 @@ impl Judge<'_, '_> {
                 self.words(node)
             ));
         }
+        let loud = ratio >= LOUD || moved || self.frame.exact;
+        let needed = LOUD + GROWTH * most;
+        if verdict.bad && loud && !moved && !self.frame.exact && ratio < needed && doubts.is_empty()
+        {
+            doubts.push(format!(
+                "an input differs by {most:.1} of the tolerance, and this pass may have made that larger"
+            ));
+        }
         doubts.dedup();
         // The verdict.
-        let loud = ratio >= LOUD || moved || self.frame.exact;
         let certain = doubts.is_empty() && !verdict.explained;
         let pairs = || unit.nodes.iter().map(|n| self.pair(*n));
         let same = pairs().all(|pair| {
@@ -705,6 +712,8 @@ impl Judge<'_, '_> {
                     add(moved.clone());
                 }
             }
+            causes.dedup();
+            let mut add = |text: String| causes.push(format!("{name}{text}"));
             let Some((a, b)) = self.pair(*node) else {
                 continue;
             };

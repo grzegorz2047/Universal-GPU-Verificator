@@ -572,8 +572,10 @@ impl<'a> Frame<'a> {
         };
         for (node, outputs) in outputs.iter().enumerate() {
             if let Some(texture) = texture(node) {
-                let moved = outputs.iter().any(|output| output.moved.is_some());
-                textures.entry(texture).or_default()[usize::from(moved)] += 1;
+                for output in outputs {
+                    let moved = output.moved.is_some();
+                    textures.entry(texture).or_default()[usize::from(moved)] += 1;
+                }
             }
         }
         for (node, outputs) in outputs.iter_mut().enumerate() {
@@ -771,8 +773,8 @@ impl<'a> Frame<'a> {
         });
     }
 
-    /// Whether several passes write to other places than in A, in whatever order.
-    fn group_moved(&self, node: &Node) -> Option<String> {
+    /// How many of several passes write to other places than in A, in whatever order.
+    fn group_moved(&self, node: &Node) -> Option<(usize, String)> {
         let places = |side: usize| {
             let writes = node
                 .side(side)
@@ -811,17 +813,17 @@ impl<'a> Frame<'a> {
             words.join(" and ")
         };
         (!a.is_empty()).then(|| {
-            format!(
-                "one of them writes {} in A, but {} in B",
-                list(&a),
-                list(&b)
+            let (from, to) = (list(&a), list(&b));
+            (
+                a.len(),
+                format!("one of them writes {from} in A, but {to} in B"),
             )
         })
     }
 
     /// Each content of B goes with the one of A that is most like it.
     fn group_outputs(&mut self, node: &Node, outputs: &mut Vec<Output>) {
-        let mut moved = self.group_moved(node);
+        let moved = self.group_moved(node);
         let mut free = node.a.clone();
         for b in &node.b {
             let writes = self.pass(1, *b).writes.len();
@@ -849,7 +851,10 @@ impl<'a> Frame<'a> {
                 outputs.push(Output {
                     texture: self.texture(0, self.pass(0, a).writes[i].texture),
                     state,
-                    moved: moved.take(),
+                    moved: moved
+                        .as_ref()
+                        .filter(|(count, _)| outputs.len() < *count)
+                        .map(|(_, words)| words.clone()),
                 });
             }
         }

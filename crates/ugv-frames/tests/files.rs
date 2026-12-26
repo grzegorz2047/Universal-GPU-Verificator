@@ -276,6 +276,33 @@ fn passes_with_one_program_are_a_group_if_nothing_tells_them_apart() {
 }
 
 #[test]
+fn a_wrong_tile_is_noticed_in_a_group() {
+    let tiles = |places: [u64; 4], picture: f64| {
+        let mut file = frame(0.4, 0.6).texture("atlas", None);
+        for place in places {
+            file = file
+                .pass(1, "tile", &["geometry"], "atlas", 0.3)
+                .change("tile", |tile| {
+                    tile["writes"][0]["part"] = json!({"rect": [place * 16, 0, 16, 64]});
+                    tile.as_object_mut().unwrap().remove("name");
+                });
+        }
+        file.texture("end", None)
+            .pass(1, "end", &["atlas"], "end", picture)
+    };
+    let good = tiles([0, 1, 2, 3], 0.5);
+    let named = |bad: &File| -> Vec<Vec<usize>> {
+        let report = report(&good, bad);
+        report.frames[0].begins.iter().map(Finding::in_a).collect()
+    };
+    // Tile 3 is written over tile 0, and who reads the atlas is not to blame.
+    assert_eq!(named(&tiles([0, 1, 2, 0], 5.0)), [[8]]);
+    // Another order of the tiles is no fault.
+    let other: [[usize; 0]; 0] = [];
+    assert_eq!(named(&tiles([1, 2, 3, 0], 0.5)), other);
+}
+
+#[test]
 fn frames_are_matched_by_their_number() {
     let two = |second: f64| {
         let mut file = frame(0.4, 0.6);
