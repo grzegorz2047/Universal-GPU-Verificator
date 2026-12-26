@@ -1,4 +1,5 @@
-//! The second set of programs that was kept apart. It decided once, after the method was fixed.
+//! The second set of programs that was kept apart. It decided after the method was fixed, but was
+//! read again after two later changes. So other seeds of the same kinds decide now.
 //!
 //! What differs between the runs of a program is drawn first, as it decides which method has an
 //! easy life: nearly nothing, the pace, the beginning, the places and the order of things, or

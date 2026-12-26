@@ -4,7 +4,9 @@
 
 mod budget;
 
-use budget::{Case, Change, Ending, LAST, NAMELESS, Part, Program, Set, apart, apart2, case};
+use budget::{
+    Case, Change, Ending, LAST, NAMELESS, Part, Program, Set, apart, apart2, case, early,
+};
 use ugv_runs::{Forecast, ForecastOptions, PartReport, Run, forecast};
 use ugv_trace::Rng;
 
@@ -163,7 +165,8 @@ impl Score {
 
     fn row(&self) -> String {
         let answers = self.errors.len();
-        let mut cells = vec![percent(self.asked - answers, self.asked)];
+        let without = self.asked - answers;
+        let mut cells = vec![format!("{without} ({})", percent(without, self.asked))];
         if answers > 0 {
             let error = |part| format!("{:.1} %", 100.0 * self.error(part));
             cells.extend([0.5, 0.95, 1.0].map(error));
@@ -254,28 +257,35 @@ fn all_answer(asked: &Asked) -> bool {
     asked.answers.iter().all(|answer| answer.likely.is_some())
 }
 
+/// The programs without an earlier run that was used up, if the command and the line answer.
+fn both_answer(asked: &Asked) -> bool {
+    asked.group == 0 && asked.answers[..2].iter().all(|a| a.likely.is_some())
+}
+
+/// The name of a group of programs, how many of the methods are compared, and who belongs to it.
+type Group = (&'static str, usize, fn(&Asked) -> bool);
+
+const GROUPS: [Group; 6] = [
+    ("none", 4, |it| it.group == 0),
+    (
+        "none, where the command and the line answer",
+        2,
+        both_answer,
+    ),
+    ("1 or 2", 4, |it| it.group == 1),
+    ("3 to 5", 4, |it| it.group == 2),
+    ("all", 4, |_| true),
+    ("all, where each method answers", 4, all_answer),
+];
+
 fn print(title: &str, asked: &[Asked]) {
     println!(
         "\n{title}\n\n| Earlier runs that were used up | Known | Method | Programs | No answer | Error, median | 95 of 100 | Largest | Too late | Interval holds | Its width, median | Without an upper end | Those with one hold |\n|---|---|---|---|---|---|---|---|---|---|---|---|---|"
     );
-    let groups = [
-        "none",
-        "1 or 2",
-        "3 to 5",
-        "all",
-        "all, where each method answers",
-    ];
-    for (group, name) in groups.into_iter().enumerate() {
+    for (name, methods, chosen) in GROUPS {
         for (i, part) in SHARES.into_iter().enumerate() {
-            for (j, (method, _)) in METHODS.iter().enumerate() {
-                let score = score(asked, j, |it| {
-                    it.share == i
-                        && match group {
-                            3 => true,
-                            4 => all_answer(it),
-                            _ => it.group == group,
-                        }
-                });
+            for (j, (method, _)) in METHODS.iter().enumerate().take(methods) {
+                let score = score(asked, j, |it| it.share == i && chosen(it));
                 let known = 100.0 * part;
                 let (count, row) = (score.asked, score.row());
                 println!("| {name} | {known} % | {method} | {count} | {row} |");
@@ -309,60 +319,256 @@ fn print_nearer(asked: &[Asked]) {
     }
 }
 
-const SETS: [(&str, Set, u64); 3] = [
-    (
-        "open programs",
-        |seed, reacts| case(Program::open(seed), reacts),
-        OPEN,
-    ),
-    (
-        "the first programs kept apart, now for development",
-        |seed, reacts| case(apart::program(seed), reacts),
-        apart::FIRST,
-    ),
-    ("the programs that decided", apart2::case, apart2::FIRST),
+/// What the interval of the command has to keep to, near what it does with 2,000 programs. So a
+/// change that makes it say less is noticed, and not only one that makes it wrong.
+struct Bounds {
+    /// How often it holds, at least and at most. `chance` widens both.
+    holds: [f64; 2],
+    /// Its median width in parts of the true end, for each of `SHARES`, if it has both ends. This
+    /// is a fifth more than measured, as the median of 400 programs is off by up to a tenth.
+    width: [f64; 3],
+    /// How often no upper end is named. Chance is added.
+    open: [f64; 3],
+}
+
+/// How far a share can be off by chance with so many programs: three standard deviations.
+fn chance(share: f64, programs: usize) -> f64 {
+    3.0 * (share * (1.0 - share) / programs as f64).sqrt()
+}
+
+/// Programs that belong together.
+struct Programs {
+    name: &'static str,
+    set: Set,
+    first: u64,
+    /// For those that do not react, those that do, and those of these without an earlier run that
+    /// was used up.
+    bounds: &'static [Bounds; 3],
+    /// Whether earlier ends say more than the command after a quarter of the run.
+    earlier_ends_win: bool,
+}
+
+/// It is meant to hold in 80 of 100.
+const USUAL: [Bounds; 3] = [
+    // Measured: 82.0 to 89.8 %; 59, 37 and 25 % wide; no upper end in 22, 9 and 5 %.
+    Bounds {
+        holds: [0.82, 0.9],
+        width: [0.72, 0.45, 0.3],
+        open: [0.23, 0.09, 0.06],
+    },
+    // Measured: 82.7 to 89.6 %; 62, 40 and 25 %; 22, 10 and 35 %. No upper end is named once the
+    // file says that the program saves.
+    Bounds {
+        holds: [0.82, 0.9],
+        width: [0.75, 0.48, 0.3],
+        open: [0.23, 0.11, 0.36],
+    },
+    // Measured: 66.9 to 85.9 %; 67, 55 and 50 %; 46, 27 and 40 %. Nothing in the file tells that
+    // these last longer than their beginning lets one expect. These are few, so their width can
+    // be off by more.
+    Bounds {
+        holds: [0.66, 0.86],
+        width: [0.85, 0.7, 0.65],
+        open: [0.46, 0.28, 0.4],
+    },
 ];
+
+/// The interval of these is much too wide, and often has no upper end, as what was taken at the
+/// beginning could come again. It holds nearly always, so there is no real bound from above. The
+/// others only keep it from getting worse.
+const EARLY: [Bounds; 3] = [
+    // Measured: 93.5 to 98.0 %; 113, 97 and 51 %; 76, 32 and 26 %.
+    Bounds {
+        holds: [0.93, 0.98],
+        width: [1.35, 1.16, 0.62],
+        open: [0.76, 0.33, 0.26],
+    },
+    // Measured: 95.8 to 98.2 %; 108, 80 and 44 %; 70, 50 and 53 %.
+    Bounds {
+        holds: [0.95, 0.98],
+        width: [1.3, 0.96, 0.53],
+        open: [0.71, 0.5, 0.53],
+    },
+    // Measured: 85.4 to 99.2 %; 61, 92 and 61 %; 74, 87 and 94 %.
+    Bounds {
+        holds: [0.85, 0.99],
+        width: [0.78, 1.2, 0.8],
+        open: [0.75, 0.88, 0.95],
+    },
+];
+
+const SETS: [Programs; 4] = [
+    Programs {
+        name: "open programs",
+        set: |seed, reacts| case(Program::open(seed), reacts),
+        first: OPEN,
+        bounds: &USUAL,
+        earlier_ends_win: false,
+    },
+    Programs {
+        name: "the first programs kept apart, now for development",
+        set: |seed, reacts| case(apart::program(seed), reacts),
+        first: apart::FIRST,
+        bounds: &USUAL,
+        // If they react: 4.4 % instead of 4.9 %.
+        earlier_ends_win: true,
+    },
+    Programs {
+        name: "the programs that decided first",
+        set: apart2::case,
+        first: apart2::FIRST,
+        bounds: &USUAL,
+        earlier_ends_win: false,
+    },
+    Programs {
+        name: "programs that take most at the beginning",
+        set: early::case,
+        first: early::FIRST,
+        bounds: &EARLY,
+        // 7.5 % instead of 7.6 %, and if they react 5.6 % instead of 6.1 %.
+        earlier_ends_win: true,
+    },
+];
+
+/// Seeds that nobody has looked at begin so much later.
+const UNSEEN: u64 = 640_000;
+
+/// They decide how well the command works, and are run once after its last change:
+/// `cargo test --release -p ugv-runs --test forecast the_fresh_programs -- --ignored --nocapture`
+const FRESH: [Programs; 2] = [
+    Programs {
+        name: "fresh programs of the kinds that decided first",
+        first: apart2::FIRST + UNSEEN,
+        ..SETS[2]
+    },
+    Programs {
+        name: "fresh programs that take most at the beginning",
+        first: early::FIRST + UNSEEN,
+        ..SETS[3]
+    },
+];
+
+/// Prints how well each method finds the ends of these programs, and gives back what is not as it
+/// should be. So all tables are there, whatever they say.
+fn compare(programs: &Programs, count: u64) -> Vec<String> {
+    let mut wrong = Vec::new();
+    for reacts in [false, true] {
+        let asked = ask(programs.set, reacts, seeds(programs.first, count));
+        let how = if reacts {
+            "that react to little that is left"
+        } else {
+            "that do not react"
+        };
+        let title = format!("{}, {how}", programs.name);
+        print(&title, &asked);
+        print_nearer(&asked);
+        for (share, known) in SHARES.into_iter().enumerate() {
+            let mut check = |right: bool, what: &str| {
+                if !right {
+                    wrong.push(format!("{title}, {} %: {what}", 100.0 * known));
+                }
+            };
+            let of = |method, chosen: fn(&Asked) -> bool| {
+                score(&asked, method, |it| it.share == share && chosen(it))
+            };
+            let [command, line, before] = [0, 1, 2].map(|method| of(method, all_answer));
+            check(command.error(0.5) < line.error(0.5), "the line is better");
+            check(
+                command.error(0.95) < line.error(0.95),
+                "the line is better at its worst",
+            );
+            if share > 0 || !programs.earlier_ends_win {
+                check(
+                    command.error(0.5) < before.error(0.5),
+                    "earlier ends are better",
+                );
+            }
+            // Without earlier ends, the line is as good in the middle, or better, and much better
+            // for programs that take most at the beginning. But at its worst it is worse.
+            // Of 400 programs, about 85 have no earlier runs, and five of them decide this. That is
+            // too few for the first set for development; with 2,000 it is true there, too.
+            let [command, line] = [0, 1].map(|method| of(method, both_answer));
+            if line.asked >= 400 || programs.first != apart::FIRST {
+                check(
+                    command.error(0.95) < line.error(0.95),
+                    "without earlier runs, the line is better at its worst",
+                );
+            }
+
+            let all = of(0, |_| true);
+            check(
+                100 * all.holds >= 75 * all.intervals,
+                "the interval holds in less than 75 of 100",
+            );
+            let [plain, reacting, alone] = programs.bounds;
+            let bounds = if reacts { reacting } else { plain };
+            for what in bounds.exceeded(&all, share) {
+                check(false, &what);
+            }
+            if reacts {
+                for what in alone.exceeded(&of(0, |it| it.group == 0), share) {
+                    check(false, &format!("without earlier runs, {what}"));
+                }
+            }
+        }
+    }
+    wrong
+}
+
+impl Bounds {
+    /// What the interval does not keep to after one of the `SHARES`.
+    fn exceeded(&self, score: &Score, share: usize) -> Vec<String> {
+        let part = |count: usize| count as f64 / score.intervals.max(1) as f64;
+        let (holds, open) = (part(score.holds), part(score.open));
+        let width = quantile(&score.widths, 0.5);
+        let by_chance = |share: f64| chance(share, score.intervals);
+        let [least, most] = self.holds;
+        let mut wrong = Vec::new();
+        if holds < least - by_chance(least) || holds > most + by_chance(most) {
+            wrong.push(format!("the interval holds in {holds:.3}"));
+        }
+        if open > self.open[share] + by_chance(self.open[share]) {
+            wrong.push(format!("no upper end in {open:.3}"));
+        }
+        // The median of a few says nothing.
+        if score.widths.len() >= 40 && width > self.width[share] {
+            wrong.push(format!("the interval is {width:.3} wide"));
+        }
+        wrong
+    }
+}
 
 #[test]
 fn the_command_next_to_the_trivial_methods() {
-    for (name, set, first) in SETS {
-        for reacts in [false, true] {
-            let asked = ask(set, reacts, seeds(first, 400));
-            let how = if reacts {
-                "that react to little that is left"
-            } else {
-                "that do not react"
-            };
-            print(&format!("{name}, {how}"), &asked);
-            print_nearer(&asked);
-            for share in 0..SHARES.len() {
-                let what = format!("{name}, {how}, {share}");
-                let paired =
-                    |method| score(&asked, method, |it| it.share == share && all_answer(it));
-                let [command, line, before] = [0, 1, 2].map(paired);
-                assert!(command.error(0.5) < line.error(0.5), "{what}");
-                assert!(command.error(0.95) < line.error(0.95), "{what}");
-                // Not for the programs for development. After a quarter of a run that reacts,
-                // earlier ends say more there: 4.4 % instead of 4.9 %.
-                if first != apart::FIRST {
-                    assert!(command.error(0.5) < before.error(0.5), "{what}");
-                    // Without earlier ends, the line is as good in the middle, or better: 10.7 %
-                    // instead of 12.1 % after half of the run in the last set. But at its worst
-                    // it is much worse.
-                    let alone =
-                        |method| score(&asked, method, |it| it.share == share && it.group == 0);
-                    assert!(alone(0).error(0.95) < alone(1).error(0.95), "{what}");
-                }
-                // The interval is meant to hold in 80 of 100 cases. With 2,000 programs it did in
-                // 82 to 90, and it can be a few less in fewer of them.
-                let all = score(&asked, 0, |it| it.share == share);
-                assert!(
-                    100 * all.holds >= 75 * all.intervals,
-                    "{what}: {}",
-                    all.row()
-                );
-            }
-        }
+    let wrong: Vec<String> = SETS.iter().flat_map(|set| compare(set, 400)).collect();
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+#[test]
+#[ignore = "it decides once, after the last change of the command"]
+fn the_fresh_programs() {
+    let wrong: Vec<String> = FRESH.iter().flat_map(|set| compare(set, 2_000)).collect();
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+#[test]
+fn most_is_taken_at_the_beginning_and_then_little() {
+    for seed in early::FIRST..early::FIRST + 200 {
+        let program = early::program(seed);
+        let run = program.run(0, &[]);
+        let end = run.end.expect("it is used up");
+        // It is planned to end at 1.
+        let planned = end / program.length;
+        assert!((0.3..2.5).contains(&planned), "{seed}: {planned}");
+        let left = |from: f64| {
+            let mut left = run.left.iter();
+            let found = left.find(|(at, _)| *at >= from * program.length);
+            *found.expect("a value")
+        };
+        // Less than half is left after the first scene, and that lasts for most of the run.
+        let ((_, first), (scene, then)) = (left(0.0), left(early::LATEST));
+        assert!(then < 0.5 * first, "{seed}: {then} of {first}");
+        assert!(scene < 0.4 * end, "{seed}: {scene} of {end}");
     }
 }
 
@@ -525,10 +731,14 @@ fn is_high_up(forecast: &Forecast) -> bool {
     first.any(|part| part.name.is_none() && part.rate > Some(0.0))
 }
 
+/// Whether a part takes something at once later on.
+fn in_steps(part: &Part) -> bool {
+    part.steps.iter().any(|step| step.at >= 0.05)
+}
+
 /// Whether a part takes nothing at once later on, and does not rise and fall.
 fn only_grows(part: &Part) -> bool {
-    let later = part.steps.iter().any(|step| step.at >= 0.05);
-    part.swing.is_none() && !later && part.growth.iter().all(|cell| *cell >= 0.0)
+    part.swing.is_none() && !in_steps(part) && part.growth.iter().all(|cell| *cell >= 0.0)
 }
 
 /// What came out when parts were left out of the file.
@@ -548,6 +758,9 @@ struct LeftOut {
     no_rate: usize,
     /// How often the table of the report has it among the first three, but there is no alarm.
     silent: usize,
+    /// Parts that grow in steps, for which there is no known rate to compare with: all, those that
+    /// are one of the three that took most in the known part, and how many of these have an alarm.
+    in_steps: [usize; 3],
 }
 
 /// Leaves out each part in turn after half of the run.
@@ -575,14 +788,32 @@ fn left_out(seed: u64, set: Set) -> LeftOut {
     let top = |place: &usize| program.parts[*place].part_of.is_none();
     let rates: Vec<f64> = (0..program.parts.len()).filter(top).map(rate).collect();
     let all: f64 = rates.iter().sum();
+    let with_steps = |place: usize| {
+        let inner = inside(place).map(|(inner, _)| log.rate_with_steps(inner, known));
+        log.rate_with_steps(place, known) + inner.sum::<f64>()
+    };
+    let all_taken: Vec<f64> = (0..program.parts.len())
+        .filter(top)
+        .map(with_steps)
+        .collect();
     for place in (0..program.parts.len()).filter(top) {
-        // Only what has a known rate is left out, and no part that others belong to.
-        if !only_grows(&program.parts[place]) || inside(place).count() > 0 {
+        // No part that others belong to is left out.
+        let part = &program.parts[place];
+        if inside(place).count() > 0 || !(only_grows(part) || in_steps(part)) {
             continue;
         }
         let mut without = program.clone();
         without.parts[place].named = false;
         let forecast = forecast_of(&text(&without), &[]);
+        if in_steps(part) {
+            let truth = with_steps(place);
+            let larger = all_taken.iter().filter(|other| **other > truth).count();
+            let large = larger < 3 && truth > 0.02 * all_taken.iter().sum::<f64>();
+            found.in_steps[0] += 1;
+            found.in_steps[1] += usize::from(large);
+            found.in_steps[2] += usize::from(large && has_alarm(&forecast));
+            continue;
+        }
         let truth = rate(place);
         let larger = rates.iter().filter(|other| **other > truth).count();
         let to = if larger < 3 && truth > 0.02 * all {
@@ -604,7 +835,10 @@ fn left_out(seed: u64, set: Set) -> LeftOut {
 
 #[test]
 fn a_part_that_was_left_out_is_found_with_its_rate() {
-    for (name, set, first) in SETS {
+    for Programs {
+        name, set, first, ..
+    } in SETS
+    {
         let all = each(seeds(first, 200), |seed| left_out(seed, set));
         let sum = |count: fn(&LeftOut) -> [usize; 2]| {
             let counts = all.iter().map(count);
@@ -612,12 +846,15 @@ fn a_part_that_was_left_out_is_found_with_its_rate() {
         };
         let (complete, large, small) = (sum(|a| a.complete), sum(|a| a.large), sum(|a| a.small));
         let rates: Vec<f64> = all.iter().flat_map(|a| a.rates.clone()).collect();
+        let in_steps = [0, 1, 2].map(|i| all.iter().map(|a| a.in_steps[i]).sum::<usize>());
         println!(
             "\n{name}: alarms if nothing is left out: {} of {}, and \"larger than it\" in {}; \
              alarms if a part is left out that is one of the three that grow most: \
              {} of {}; another part: {} of {}. The rate is off by {:.1} % (median), {:.1} % (95 of \
              100), {:.1} % (largest), and not given in {}. No alarm, although it is one of the \
-             first three rows: {}.",
+             first three rows: {}. Not in these numbers: {} parts that take something at once \
+             later on. {} of them are one of the three that took most, and of these {} have an \
+             alarm.",
             complete[1],
             complete[0],
             all.iter().map(|a| a.larger).sum::<usize>(),
@@ -630,10 +867,17 @@ fn a_part_that_was_left_out_is_found_with_its_rate() {
             100.0 * quantile(&rates, 1.0),
             all.iter().map(|a| a.no_rate).sum::<usize>(),
             all.iter().map(|a| a.silent).sum::<usize>(),
+            in_steps[0],
+            in_steps[1],
+            in_steps[2],
         );
         assert!(100 * complete[1] <= complete[0], "alarms without a reason");
         // The third and the fourth can be nearly the same.
-        assert!(10 * small[1] <= small[0], "alarms for what grows little");
+        // In programs that take most at the beginning, the command counts much of that as growth,
+        // for it is more than 15 of 100 steps. So its order is another one: 188 of 742 with 2,000.
+        if first != early::FIRST {
+            assert!(10 * small[1] <= small[0], "alarms for what grows little");
+        }
         assert_eq!(
             all.iter().map(|a| a.larger).sum::<usize>(),
             0,
@@ -804,7 +1048,10 @@ fn closed(seed: u64, set: Set) -> Option<Closed> {
 
 #[test]
 fn closed_runs_help_and_are_no_ends() {
-    for (name, set, first) in SETS {
+    for Programs {
+        name, set, first, ..
+    } in SETS
+    {
         let all = each(seeds(first, 200), |seed| closed(seed, set));
         let all: Vec<Closed> = all.into_iter().flatten().collect();
         let error = |place: usize| {

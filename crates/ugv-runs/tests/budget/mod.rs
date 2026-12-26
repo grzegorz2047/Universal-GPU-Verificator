@@ -13,6 +13,7 @@ use ugv_trace::Rng;
 
 pub mod apart;
 pub mod apart2;
+pub mod early;
 
 /// So many cells of a table are between no progress and the planned end of a program, which is 1.
 pub const CELLS: usize = 500;
@@ -181,6 +182,9 @@ pub struct Program {
     pub between: f64,
     pub between_once: f64,
     pub wander: (f64, f64),
+    /// What is taken at once before this progress belongs to the beginning, and is at the same
+    /// place in all runs.
+    pub settled: f64,
     pub seed: u64,
 }
 
@@ -217,6 +221,8 @@ pub struct Log {
     pub saves_from: Option<f64>,
     /// What each part has gained by growth, without steps and swings, up to each cell.
     grown: Vec<Vec<f64>>,
+    /// The same with steps.
+    taken: Vec<Vec<f64>>,
     length: f64,
 }
 
@@ -366,6 +372,7 @@ impl Program {
             },
             between_once: within(rng, 0.0, 0.03),
             wander: (within(rng, 0.0, 0.35), within(rng, 3.0, 12.0)),
+            settled: 0.05,
             seed,
         }
     }
@@ -454,21 +461,26 @@ impl Program {
     /// follows from the changes.
     pub fn run(&self, number: u64, changes: &[Change]) -> Log {
         let rng = &mut Rng::new((self.seed << 8) + number);
-        let (own, grown, saves) = self.tables(rng, changes);
-        self.write(rng, &own, grown, saves)
+        let (own, [grown, taken], saves) = self.tables(rng, changes);
+        let log = self.write(rng, &own, saves);
+        Log {
+            grown,
+            taken,
+            ..log
+        }
     }
 
-    /// What each part has at the end of each cell, what it has gained by growth, and the first
-    /// cell in which something is given back.
+    /// What each part has at the end of each cell, what it has gained by growth, without and with
+    /// steps, and the first cell in which something is given back.
     #[allow(clippy::type_complexity)]
     fn tables(
         &self,
         rng: &mut Rng,
         changes: &[Change],
-    ) -> (Vec<Vec<f64>>, Vec<Vec<f64>>, Option<usize>) {
+    ) -> (Vec<Vec<f64>>, [Vec<Vec<f64>>; 2], Option<usize>) {
         let all = LAST * CELLS;
         let faster = (1.0 + self.between * normal(rng)).max(0.2);
-        let (mut own, mut grown) = (Vec::new(), Vec::new());
+        let (mut own, mut grown, mut with_steps) = (Vec::new(), Vec::new(), Vec::new());
         let less = |place: usize| {
             let less = changes.iter().filter(|change| change.part == place);
             less.map(|change| change.less).sum::<f64>()
@@ -487,8 +499,11 @@ impl Program {
             let once = part.once * (1.0 + self.between_once * normal(rng));
             let mut steps = vec![0.0; all + 1];
             for step in &part.steps {
-                // What belongs to the beginning is at the same place in all runs.
-                let moves = if step.at < 0.05 { 0.0 } else { part.steps_move };
+                let moves = if step.at < self.settled {
+                    0.0
+                } else {
+                    part.steps_move
+                };
                 let at = step.at + moves * normal(rng) + 0.002 * normal(rng);
                 let cell = (at.max(0.0) * CELLS as f64) as usize + 1;
                 steps[cell.min(all)] += step.size * (1.0 + 0.03 * normal(rng));
@@ -503,7 +518,7 @@ impl Program {
                 })
             };
             let (mut gained, mut stepped) = (0.0, 0.0);
-            let (mut has, mut gains) = (Vec::new(), Vec::new());
+            let (mut has, mut gains, mut takes) = (Vec::new(), Vec::new(), Vec::new());
             for cell in 0..=all {
                 if cell > 0 {
                     gained += cells[cell - 1] * factor * uneven[cell - 1];
@@ -511,9 +526,11 @@ impl Program {
                 stepped += steps[cell];
                 has.push((once - less(place) + gained + stepped + swing(cell)).max(0.0));
                 gains.push(gained);
+                takes.push(gained + stepped);
             }
             own.push(has);
             grown.push(gains);
+            with_steps.push(takes);
         }
         // What depends on how much is free comes last.
         let (mut saved, mut saves, mut wanted) = (0.0f64, None, None);
@@ -537,12 +554,13 @@ impl Program {
                 if part.elastic > 0.0 {
                     own[place][cell] += taken[place];
                     grown[place][cell] += taken[place];
+                    with_steps[place][cell] += taken[place];
                     let growth = part.elastic * free.max(0.0) / CELLS as f64;
                     taken[place] += growth * slower(place);
                 }
             }
         }
-        (own, grown, saves)
+        (own, [grown, with_steps], saves)
     }
 
     /// The first line of the file.
@@ -578,13 +596,8 @@ impl Program {
         )
     }
 
-    fn write(
-        &self,
-        rng: &mut Rng,
-        own: &[Vec<f64>],
-        grown: Vec<Vec<f64>>,
-        saves: Option<usize>,
-    ) -> Log {
+    /// The file, still without what the parts have gained.
+    fn write(&self, rng: &mut Rng, own: &[Vec<f64>], saves: Option<usize>) -> Log {
         // Where the program waits, or the log or a figure has a gap, and for how long.
         let mut places = |most: u64, shortest: f64, longest: f64| -> Vec<(f64, f64)> {
             let count = rng.below(most + 1);
@@ -614,7 +627,8 @@ impl Program {
             left: Vec::new(),
             end: None,
             saves_from: None,
-            grown,
+            grown: Vec::new(),
+            taken: Vec::new(),
             length: self.length,
         };
         let (mut t, mut u) = (within(rng, 0.0, 100.0), 0.0f64);
@@ -778,6 +792,12 @@ impl Log {
     pub fn rate(&self, part: usize, until: f64) -> f64 {
         let cell = (until / self.length * CELLS as f64) as usize;
         self.grown[part][cell] / until
+    }
+
+    /// The same with steps.
+    pub fn rate_with_steps(&self, part: usize, until: f64) -> f64 {
+        let cell = (until / self.length * CELLS as f64) as usize;
+        self.taken[part][cell] / until
     }
 }
 
