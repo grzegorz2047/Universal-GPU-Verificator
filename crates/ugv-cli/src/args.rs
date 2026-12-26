@@ -467,7 +467,7 @@ fn run(target: &dyn Target, command: Command) -> Result<u8, String> {
                 points: !without_points,
                 runs,
                 seconds,
-                rules: rules(file)?,
+                rules: file.map(|file| RuleSettings::read(&file)).transpose()?,
                 save,
                 json,
             })?;

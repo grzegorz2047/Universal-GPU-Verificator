@@ -15,7 +15,7 @@ use ugv_trace::InputTrace;
 pub(crate) struct Code<'a> {
     pub target: &'a dyn Target,
     pub factory: Box<Factory<'static>>,
-    pub rules: &'a RuleSettings,
+    pub rules: RuleSettings,
     pub run: RunConfig,
 }
 
@@ -45,7 +45,7 @@ pub(crate) struct Tried {
     pub verdict: Verdict,
     /// Differs if the calls of the backend or the reports do.
     pub digest: u64,
-    /// After so many steps in the log, the first finding was known.
+    /// After so many events, the judge knew what the log was made for.
     pub known_at: Option<usize>,
 }
 
@@ -90,8 +90,18 @@ impl Observer for Digest {
     }
 }
 
+/// What is written down about a run.
+#[derive(Clone)]
+pub(crate) enum Log {
+    Nothing,
+    All,
+    /// All, and when the judge first knew that this rule was broken in this way.
+    Until(Rule, String),
+}
+
 /// Finds out when the judge first knew that something is wrong. Comes right after it.
 struct Notice {
+    what: (Rule, String),
     watch: Arc<Watch>,
     rules: RuleSettings,
     events: AtomicUsize,
@@ -102,8 +112,12 @@ impl Observer for Notice {
     fn observe(&self, _: &Event) {
         let nth = self.events.fetch_add(1, Ordering::Relaxed);
         let mut first = self.first.lock().unwrap_or_else(PoisonError::into_inner);
-        if first.is_none() && !self.watch.verdict(&self.rules).violations.is_empty() {
-            *first = Some(nth);
+        if first.is_none() {
+            let violations = self.watch.verdict(&self.rules).violations;
+            let mut all = violations.iter();
+            if all.any(|v| (v.rule, v.kind) == (self.what.0, &self.what.1)) {
+                *first = Some(nth);
+            }
         }
     }
 }
@@ -158,13 +172,13 @@ impl<'a> Code<'a> {
         target: &'a dyn Target,
         config: &str,
         bug: Option<&str>,
-        rules: &'a RuleSettings,
+        rules: &RuleSettings,
         run: RunConfig,
     ) -> Result<Self, String> {
         Ok(Self {
             target,
             factory: target.factory(config, bug)?,
-            rules,
+            rules: rules.clone(),
             run,
         })
     }
@@ -177,9 +191,9 @@ impl<'a> Code<'a> {
             faults,
             ..ReplayConfig::default()
         };
-        let watch = Watch::new(self.target, self.rules, JudgeConfig::default());
+        let watch = Watch::new(self.target, &self.rules, JudgeConfig::default());
         let summary = ugv_core::replay(inputs, &config, &*self.factory, &watch.observers);
-        let verdict = watch.verdict(self.rules);
+        let verdict = watch.verdict(&self.rules);
         let finding = violations(&verdict).next();
         let panic = match summary {
             Err(ugv_core::ReplayError::Panicked { message, .. }) => Some(Finding {
@@ -207,15 +221,21 @@ pub(crate) struct Orders<'a> {
 }
 
 impl Orders<'_> {
-    /// Runs it once. With `log`, everything that happens is written down.
-    pub fn run(&self, chooser: Box<dyn Chooser>, log: bool) -> Result<Tried, String> {
+    /// Runs it once.
+    pub fn run(&self, chooser: Box<dyn Chooser>, log: Log) -> Result<Tried, String> {
         let code = self.code;
-        let watch = Arc::new(Watch::new(code.target, code.rules, JudgeConfig::default()));
+        let watch = Arc::new(Watch::new(code.target, &code.rules, JudgeConfig::default()));
         let digest = Arc::new(Digest::default());
         let mut observers = watch.observers.clone();
         observers.push(digest.clone());
-        let notice = log.then(|| {
+        let write = !matches!(log, Log::Nothing);
+        let what = match log {
+            Log::Until(rule, kind) => Some((rule, kind)),
+            _ => None,
+        };
+        let notice = what.map(|what| {
             Arc::new(Notice {
+                what,
                 watch: watch.clone(),
                 rules: code.rules.clone(),
                 events: AtomicUsize::new(0),
@@ -223,8 +243,8 @@ impl Orders<'_> {
             })
         });
         observers.extend(notice.clone().map(|n| n as Arc<dyn Observer>));
-        let ran = self.runner.run(chooser, observers, log)?;
-        let verdict = watch.verdict(code.rules);
+        let ran = self.runner.run(chooser, observers, write)?;
+        let verdict = watch.verdict(&code.rules);
         let plan = self.runner.plan();
         let end = match &ran.end {
             End::Finished => None,

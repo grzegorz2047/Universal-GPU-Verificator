@@ -1218,3 +1218,29 @@ fn a_thread_that_the_code_starts_itself_and_that_reads_the_clock_is_noticed() {
     let error = program(&[(1, created(1))], act).with(|_| ()).unwrap_err();
     assert!(error.contains("called the clock on a thread"), "{error}");
 }
+
+#[test]
+fn every_thread_has_a_number_of_its_own() {
+    let records = [
+        (1, created(1)),
+        (2, view(1, 0, 1)),
+        (3, view(1, 0, 2)),
+        (4, created(2)),
+        (5, STEP),
+    ];
+    for named in [1, 7, 65_531, 65_534, u16::MAX] {
+        let threads = [(3, named)];
+        let plan = Plan::new(&trace(&records).with_threads(threads.into()));
+        let numbers: BTreeSet<u16> = plan.numbers().iter().copied().collect();
+        assert_eq!(
+            numbers.len(),
+            plan.threads().count(),
+            "{:?}",
+            plan.numbers()
+        );
+        assert!(
+            numbers.contains(&named) && numbers.len() >= 3,
+            "{numbers:?}"
+        );
+    }
+}

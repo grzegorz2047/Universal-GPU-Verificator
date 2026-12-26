@@ -2,6 +2,7 @@
 
 use super::shrink::Case;
 use super::trial::{Chosen, Decision, What};
+use crate::RuleSettings;
 use serde::{Deserialize, Serialize};
 use std::fs::File;
 use std::io::{BufWriter, Write as _};
@@ -33,6 +34,9 @@ pub(crate) struct Head {
     pub fault_queues: u32,
     /// Named points count as places for a switch.
     pub points: bool,
+    /// The settings of the rules with which it was found, if they are not the usual ones.
+    #[serde(default, skip_serializing_if = "RuleSettings::is_empty")]
+    pub rules: RuleSettings,
     pub switches: u32,
     pub moved_fences: u32,
 }
@@ -82,6 +86,7 @@ impl Head {
         fault_ns: u64,
         fault_queues: u32,
         points: bool,
+        rules: RuleSettings,
     ) -> Self {
         Self {
             ugv_order: VERSION,
@@ -94,6 +99,7 @@ impl Head {
             fault_ns,
             fault_queues,
             points,
+            rules,
             switches: 0,
             moved_fences: 0,
         }
@@ -221,6 +227,7 @@ fn parse(text: &str) -> Result<Saved, String> {
             head.ugv_order
         ));
     }
+    head.rules.check()?;
     let mut decisions = Vec::new();
     for nth in 2.. {
         let (line, whole) = next();

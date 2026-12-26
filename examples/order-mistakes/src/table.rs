@@ -495,12 +495,14 @@ struct One {
 fn others(method: &str, options: &Options) -> Result<(), String> {
     println!(
         "| Mistake | Seeds | Shown as | Seconds | Runs for a seed | Seeds with a run that hung | \
-         Right repair: found | Right repair: hung |\n|---|---|---|---|---|---|---|---|"
+         Right repair: found | Right repair: hung | Did not end |\n\
+         |---|---|---|---|---|---|---|---|---|"
     );
     // A run in real time mostly waits, so several can go on at once.
     let workers = if method == "real-time" { 4 } else { 1 };
     for planted in chosen(options) {
-        let run = |variant: &str| -> Result<Vec<One>, String> {
+        // One search that is killed says nothing about the others.
+        let run = |variant: &str| -> (Vec<One>, u64) {
             let next = AtomicU64::new(1);
             let all = Mutex::new(Vec::new());
             thread::scope(|scope| {
@@ -527,9 +529,17 @@ fn others(method: &str, options: &Options) -> Result<(), String> {
                 }
             });
             let all = all.into_inner().unwrap_or_else(PoisonError::into_inner);
-            all.into_iter().collect()
+            let mut stopped = 0;
+            let ended = all.into_iter().filter_map(|one| {
+                one.map_err(|e| {
+                    stopped += 1;
+                    eprintln!("{e}");
+                })
+                .ok()
+            });
+            (ended.collect(), stopped)
         };
-        let (mistake, repair) = (run("")?, run(":fixed")?);
+        let ((mistake, stopped), (repair, stopped_too)) = (run(""), run(":fixed"));
         let mut shown: BTreeMap<&str, u64> = BTreeMap::new();
         for what in mistake.iter().filter_map(|one| one.what.as_deref()) {
             *shown.entry(what).or_default() += 1;
@@ -542,7 +552,7 @@ fn others(method: &str, options: &Options) -> Result<(), String> {
             .collect();
         let hits = mistake.iter().filter(|one| one.what.is_some());
         println!(
-            "| `{}` | {} of {} | {} | {:.1} | {} | {} | {} | {} |",
+            "| `{}` | {} of {} | {} | {:.1} | {} | {} | {} | {} | {} |",
             planted.name,
             found(&mistake),
             options.seeds,
@@ -551,7 +561,8 @@ fn others(method: &str, options: &Options) -> Result<(), String> {
             median(mistake.iter().map(|one| one.runs as f64).collect()),
             hung(&mistake),
             found(&repair),
-            hung(&repair)
+            hung(&repair),
+            stopped + stopped_too
         );
     }
     Ok(())

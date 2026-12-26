@@ -19,7 +19,7 @@ use ugv_trace::{
 const MS: Nanos = 1_000_000;
 
 /// The longest recording that is accepted: one day.
-const MAX_LENGTH: Nanos = 24 * 60 * 60 * 1000 * MS;
+pub(crate) const MAX_LENGTH: Nanos = 24 * 60 * 60 * 1000 * MS;
 
 /// Numbers of queues above this are taken for damage.
 pub(crate) const MAX_QUEUES: u32 = 1024;

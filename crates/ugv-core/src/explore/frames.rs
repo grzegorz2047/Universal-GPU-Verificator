@@ -1,6 +1,7 @@
 //! Prepares a workload, so that there is something to decide about its order.
 
 use crate::Nanos;
+use crate::replay::MAX_LENGTH;
 use std::collections::BTreeMap;
 use ugv_trace::{Input, InputTrace, QueueId, Recorded, SubmissionId};
 
@@ -87,11 +88,15 @@ pub fn frames(inputs: &InputTrace) -> InputTrace {
 
 fn with_steps(inputs: &InputTrace) -> Vec<Recorded<Input>> {
     let records = inputs.records();
-    if records.iter().any(|r| r.what == Input::Maintenance) {
+    // One that is too long would only fill the memory. A replay refuses it.
+    let given = |r: &Recorded<Input>| r.what == Input::Maintenance || r.at_ns > MAX_LENGTH;
+    if records.iter().any(given) {
         return records.to_vec();
     }
     let mut out = Vec::with_capacity(records.len());
-    let mut next = STEP;
+    // Before the first input, there is nothing to do.
+    let first = records.first().map_or(0, |r| r.at_ns);
+    let mut next = (first / STEP + 1) * STEP;
     for r in records {
         while next <= r.at_ns {
             out.push(Recorded {
@@ -203,5 +208,20 @@ mod tests {
             (35, view(4)),
         ];
         assert_eq!(times(&frames(&given)), wanted);
+    }
+
+    /// Steps from the very beginning would be millions of records.
+    #[test]
+    fn a_workload_that_begins_late_gets_no_steps_before_that() {
+        const HOUR: Nanos = 60 * 60 * 1000;
+        let given = trace(&[(HOUR + 3, view(1)), (HOUR + 25, view(2))]);
+        let step = Input::Maintenance;
+        let wanted = [view(1), step, step, view(2)];
+        let made = frames(&given);
+        let made: Vec<Input> = made.records().iter().map(|r| r.what).collect();
+        assert_eq!(made, wanted);
+        // A replay refuses one that is longer than a day.
+        let given = trace(&[(1, view(1)), (1000 * HOUR, view(2))]);
+        assert_eq!(frames(&given).records().len(), 2);
     }
 }

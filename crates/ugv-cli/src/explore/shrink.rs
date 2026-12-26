@@ -1,7 +1,7 @@
 //! Makes a finding small: the fewest switches first, then as few inputs as possible.
 
 use super::search::{Budget, Scope, not_repeatable, search};
-use super::trial::{Code, Decision, Named, Tried, What, decisions};
+use super::trial::{Code, Decision, Log, Named, Tried, What, decisions};
 use std::collections::{BTreeMap, BTreeSet};
 use ugv_core::explore::Cost;
 use ugv_trace::{Input, InputTrace, ListId, QueueId, Recorded, ResourceId, UseKind};
@@ -249,7 +249,7 @@ fn shows(
     let orders = code.orders(inputs)?;
     let plan = orders.runner.plan();
     let (named, _) = Named::new(plan, decided);
-    let tried = orders.run(Box::new(named), false)?;
+    let tried = orders.run(Box::new(named), Log::Nothing)?;
     if tried.finding(Some(what)).is_none() || code.replay(inputs)?.1.is_some() {
         return Ok(None);
     }

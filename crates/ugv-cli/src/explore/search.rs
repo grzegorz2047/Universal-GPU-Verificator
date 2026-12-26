@@ -13,7 +13,7 @@
 //! goes on falls to the lowest. The paper has as many of these places as the mistake needs. Here,
 //! their number grows with the workload, as each frame is another chance for a mistake.
 
-use super::trial::{Orders, Tried, What};
+use super::trial::{Log, Orders, Tried, What};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::Arc;
@@ -388,7 +388,7 @@ impl Search<'_, '_> {
                     option: node.option,
                     at: 0,
                 };
-                self.orders.run(Box::new(chooser), false)
+                self.orders.run(Box::new(chooser), Log::Nothing)
             });
             for (node, tried) in batch.iter().zip(results) {
                 let tried = tried?;
@@ -448,7 +448,7 @@ impl Search<'_, '_> {
                 let nth = first + i as u64;
                 let seed = seed.wrapping_mul(0x1_0000_0001).wrapping_add(nth);
                 let chooser = Priorities::new(seed, threads);
-                self.orders.run(Box::new(chooser), false)
+                self.orders.run(Box::new(chooser), Log::Nothing)
             });
             for tried in results {
                 let tried = tried?;
@@ -493,7 +493,7 @@ pub(crate) fn search(
         },
     };
     // The order as recorded is the first one with nothing unusual.
-    let first = orders.run(Box::new(|_: &Choice| 0), false)?;
+    let first = orders.run(Box::new(|_: &Choice| 0), Log::Nothing)?;
     search.count(&first);
     if first.finding(scope.what.as_ref()).is_some() && !scope.all {
         search.out.found = Some(first);

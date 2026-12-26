@@ -275,7 +275,8 @@ that were tried. It never says that there is no such mistake.
 `--save FILE` writes the small workload and its order as text, and `--repeat FILE` runs it. A
 decision has the name of the thread, the input, the place, and how often the thread has come there
 during this input. So a new lock at the beginning does not move everything after it. With
-`--bug none`, a known mistake that was switched on is switched off.
+`--bug none`, a known mistake that was switched on is switched off. The file also has the settings
+of the rules from `--rules`. If you give others with `--repeat`, they replace them.
 
 If the finding does not show again, `ugv` tries the small workload in other orders: all with as many
 switches and moved fences as the finding needed or, if these are more than 20,000, those that hold

@@ -18,7 +18,7 @@ use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::path::PathBuf;
 use std::sync::Once;
-use trial::{Code, Decision, Finding, Named, Orders, Tried, What, decisions};
+use trial::{Code, Decision, Finding, Log, Named, Orders, Tried, What, decisions};
 use ugv_core::explore::{Plan, RunConfig, frames};
 use ugv_core::live::SystemClock;
 use ugv_core::{Clock, Nanos, Profile};
@@ -60,7 +60,8 @@ pub(crate) struct Request<'a> {
     pub points: bool,
     pub runs: Option<u64>,
     pub seconds: Option<u64>,
-    pub rules: RuleSettings,
+    /// None if nothing was said about them.
+    pub rules: Option<RuleSettings>,
     pub save: Option<PathBuf>,
     pub json: Option<PathBuf>,
 }
@@ -404,6 +405,7 @@ pub(crate) fn run(request: &Request<'_>) -> Result<Ended, String> {
                 last,
                 inputs.queues(),
                 request.points,
+                request.rules.clone().unwrap_or_default(),
             );
             let code = code(request, &head)?;
             let mut notes = notes(recording);
@@ -429,6 +431,9 @@ pub(crate) fn run(request: &Request<'_>) -> Result<Ended, String> {
             if let Some(bug) = bug {
                 head.bug = (bug != "none").then(|| bug.clone());
             }
+            if let Some(rules) = &request.rules {
+                head.rules.clone_from(rules);
+            }
             let code = code(request, &head)?;
             let context = Context {
                 request,
@@ -453,7 +458,7 @@ fn code<'a>(request: &'a Request<'a>, head: &Head) -> Result<Code<'a>, String> {
         request.target,
         &head.config,
         head.bug.as_deref(),
-        &request.rules,
+        &head.rules,
         run,
     )
 }
@@ -517,7 +522,7 @@ impl Context<'_> {
         let orders = self.code.orders(inputs)?;
         let plan = orders.runner.plan();
         let (named, made) = Named::new(plan, saved);
-        let tried = orders.run(Box::new(named), false)?;
+        let tried = orders.run(Box::new(named), Log::Nothing)?;
         let made = made.lock().map(|m| m.clone()).unwrap_or_default();
         let misfit = made.iter().position(|made| !made);
         let misfit = misfit.map(|i| {
@@ -684,9 +689,18 @@ impl Context<'_> {
         let plan = orders.runner.plan();
         let mut repeated = 0;
         let mut shown: Option<Tried> = None;
+        // Something else may be wrong before that.
+        let watched = match what {
+            What::Rule(rule, kind) => Log::Until(*rule, kind.clone()),
+            What::Deadlock(_) | What::Panic(_) => Log::All,
+        };
         for _ in 0..REPEATS {
             let (named, _) = Named::new(plan, &case.decisions);
-            let tried = orders.run(Box::new(named), shown.is_none())?;
+            let log = match &shown {
+                None => watched.clone(),
+                Some(_) => Log::Nothing,
+            };
+            let tried = orders.run(Box::new(named), log)?;
             if tried.finding(Some(what)).is_some() {
                 repeated += 1;
                 shown = shown.or(Some(tried));

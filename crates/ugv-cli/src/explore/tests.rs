@@ -3,7 +3,7 @@
 use super::file::{self, Head};
 use super::search::{Budget, Scope, Searched, search};
 use super::shrink::{Case, shrink};
-use super::trial::{Chosen, Code, Decision, What, decisions};
+use super::trial::{Chosen, Code, Decision, Log, What, decisions};
 use super::{Asked, Ended, Request, keep_quiet, run};
 use crate::{ReferenceTarget, RuleSettings, Target};
 use std::collections::{BTreeMap, BTreeSet};
@@ -276,7 +276,7 @@ fn not_with_less_is_only_said_after_a_look_at_several_frames() {
         let inside = choice.spot.place == Place::Point("inside".into());
         usize::from(inside && choice.window == 1)
     };
-    let tried = orders.run(Box::new(chooser), false).unwrap();
+    let tried = orders.run(Box::new(chooser), Log::Nothing).unwrap();
     assert_eq!(tried.cost().switches, 1);
     let what = tried.findings[0].what.clone();
     let decided = decisions(&tried.ran.trail, plan);
@@ -288,7 +288,16 @@ fn not_with_less_is_only_said_after_a_look_at_several_frames() {
 fn after_a_fix_the_other_orders_can_be_unusual_in_several_frames() {
     keep_quiet();
     let inputs = in_both();
-    let mut head = Head::new("only", None, Profile::None, 1, 0, 1, true);
+    let mut head = Head::new(
+        "only",
+        None,
+        Profile::None,
+        1,
+        0,
+        1,
+        true,
+        RuleSettings::default(),
+    );
     head.finding = "panic".to_owned();
     head.kind = "the step came too early".to_owned();
     let gone = Decision {
@@ -318,7 +327,7 @@ fn after_a_fix_the_other_orders_can_be_unusual_in_several_frames() {
         points: true,
         runs: None,
         seconds: None,
-        rules: RuleSettings::default(),
+        rules: None,
         save: None,
         json: Some(json.clone()),
     };
@@ -608,11 +617,75 @@ fn correct_code_is_not_blamed_for_calls_that_are_held_up() {
                 let time = choice.options.iter().position(|o| *o == Pick::Time);
                 time.unwrap_or(usize::from(at % (nth + 2) == 0))
             };
-            let tried = orders.run(Box::new(chooser), false).unwrap();
+            let tried = orders.run(Box::new(chooser), Log::Nothing).unwrap();
             assert!(tried.findings.is_empty(), "{:?}", tried.findings);
             held += tried.cost().held;
             overlapped += tried.ran.overlaps.len();
         }
         assert!(held > 100 && overlapped > 100, "{held} {overlapped}");
     }
+}
+
+/// With each input, it makes another mistake.
+struct Clumsy;
+
+struct ClumsyCode(Harness, AtomicU64);
+
+impl Subject for ClumsyCode {
+    fn input(&self, _: &Input) {
+        if self.1.fetch_add(1, Ordering::Relaxed) == 0 {
+            let _ = self.0.backend.destroy_heap(HeapId(99));
+        } else {
+            self.0.outcomes.report(Outcome::SlotFreed {
+                resource: ResourceId(1),
+                heap: HeapId(99),
+                offset: 0,
+                bytes: UNIT,
+            });
+        }
+    }
+
+    fn maintain(&self) {}
+
+    fn memory(&self) -> MemoryReport {
+        MemoryReport::default()
+    }
+
+    fn finish(&self) {}
+}
+
+impl Target for Clumsy {
+    fn name(&self) -> &str {
+        "clumsy"
+    }
+
+    fn configs(&self) -> Vec<String> {
+        vec!["only".to_owned()]
+    }
+
+    fn factory(&self, _: &str, _: Option<&str>) -> Result<Box<Factory<'static>>, String> {
+        Ok(Box::new(|harness| {
+            Box::new(ClumsyCode(harness, AtomicU64::new(0)))
+        }))
+    }
+}
+
+/// The step at which the report says HERE is the one of the mistake in its headline.
+#[test]
+fn the_step_that_is_marked_belongs_to_the_mistake_that_is_named() {
+    let rules = RuleSettings::default();
+    let code = Code::new(&Clumsy, "only", None, &rules, RunConfig::default()).unwrap();
+    let orders = code.orders(&trace(&[created(1), created(2)])).unwrap();
+    let run = |log| orders.run(Box::new(|_: &Choice| 0), log).unwrap();
+    let mut known = BTreeMap::new();
+    for finding in run(Log::Nothing).findings {
+        let What::Rule(rule, kind) = finding.what else {
+            panic!("{}", finding.message);
+        };
+        let at = run(Log::Until(rule, kind.clone())).known_at.unwrap();
+        known.insert(kind, at);
+    }
+    let kinds: Vec<_> = known.keys().map(String::as_str).collect();
+    assert_eq!(kinds, ["call refused", "freed twice"]);
+    assert!(known["call refused"] < known["freed twice"], "{known:?}");
 }

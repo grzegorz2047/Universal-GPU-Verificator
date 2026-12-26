@@ -241,3 +241,40 @@ fn code_that_says_nothing_about_its_locks_is_only_held_up_between_calls() {
     assert!(notes.contains("does not say that it announces"), "{notes}");
     assert_eq!(result["tried"]["overlapped"], 0);
 }
+
+/// A limit of a rule decides what is a mistake, so the file has to say with which it was found.
+#[test]
+fn a_saved_order_contains_the_settings_of_the_rules() {
+    let (saved, strict, usual) = (
+        file("strict.order"),
+        file("strict.json"),
+        file("usual.json"),
+    );
+    let limit = r#"{ "rules": { "reclaim-in-time": { "within_ms": 15 } } }"#;
+    std::fs::write(&strict, limit).unwrap();
+    std::fs::write(&usual, "{}").unwrap();
+    let [saved, strict, usual] = [&saved, &strict, &usual].map(|p| p.to_str().unwrap());
+    // Correct code, which frees everything a little later than that.
+    let args = [
+        "explore",
+        "--config",
+        "first-fit,grace-ms=1",
+        "--runs",
+        "600",
+        "--seed",
+        "5",
+        "--rules",
+        strict,
+        "--save",
+        saved,
+    ];
+    let (status, said) = ugv(&args);
+    assert_eq!(status, 1, "{said}");
+    assert!(said.contains("rule 3"), "{said}");
+    let (status, said) = ugv(&["explore", "--repeat", saved]);
+    assert_eq!(status, 1, "{said}");
+    assert!(said.contains("The saved order shows it again"), "{said}");
+    // Others can be given.
+    let (status, said) = ugv(&["explore", "--repeat", saved, "--rules", usual]);
+    assert_eq!(status, 3, "{said}");
+}

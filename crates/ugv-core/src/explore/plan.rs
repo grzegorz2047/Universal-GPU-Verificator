@@ -265,8 +265,18 @@ impl Plan {
         }
         // Leaves out the threads that have nothing to do.
         let last = named_threads.last().copied().unwrap_or(0);
-        let others = (0..own).map(|i| last.saturating_add(1 + i as u16));
-        let numbers: Vec<u16> = others.chain(named_threads).collect();
+        // Those without a number in the recording get one that is free, after all others if there
+        // is room.
+        let after = (last..=u16::MAX).skip(1);
+        let free = after.chain(
+            (1..=last)
+                .rev()
+                .filter(|n| named_threads.binary_search(n).is_err()),
+        );
+        let numbers: Vec<u16> = free
+            .take(own)
+            .chain(named_threads.iter().copied())
+            .collect();
         let mut busy = Vec::new();
         let mut kept = Vec::new();
         for (own, number) in threads.into_iter().zip(numbers) {
