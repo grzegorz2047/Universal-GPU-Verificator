@@ -1,6 +1,6 @@
 //! Makes a finding small: the fewest switches first, then as few inputs as possible.
 
-use super::search::{Budget, Scope, search};
+use super::search::{Budget, Scope, not_repeatable, search};
 use super::trial::{Code, Decision, Named, Tried, What, decisions};
 use std::collections::{BTreeMap, BTreeSet};
 use ugv_core::explore::Cost;
@@ -263,10 +263,12 @@ pub(crate) fn shrink(
     decided: Vec<Decision>,
     what: &What,
 ) -> Result<Case, String> {
+    let shown = shows(code, inputs, &decided, what)?;
+    let (tried, decided) = shown.ok_or_else(not_repeatable)?;
     let mut case = Case {
         inputs: inputs.clone(),
         decisions: decided,
-        cost: Cost::default(),
+        cost: tried.cost(),
         fewest: false,
     };
     fewer_decisions(code, &mut case, what)?;

@@ -4,6 +4,8 @@ mod file;
 mod search;
 mod shrink;
 mod table;
+#[cfg(test)]
+mod tests;
 mod trial;
 
 use crate::report::{LIMITS, Report, gaps_warning, notes, write_json};
