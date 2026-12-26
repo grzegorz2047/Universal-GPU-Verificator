@@ -3,6 +3,7 @@
 use crate::compare::Progress;
 use crate::curve::Curve;
 use crate::read::{BUDGET, Better, Budget, Kind, Limit, Run, Sample, Series, Whole};
+use std::collections::BTreeSet;
 
 /// The known part of a run is divided into this many steps.
 pub(crate) const CELLS: usize = 40;
@@ -17,11 +18,18 @@ const AT_ONCE: f64 = 8.0;
 const RARE: f64 = 0.15;
 
 /// The program can be saving if less than this part of the budget is free.
-const LOW: f64 = 0.1;
+const LOW: f64 = 0.2;
 
 /// It is saving if it grows slower than this part of the usual, for so many steps.
-const FLAT: f64 = 0.25;
+const FLAT: f64 = 0.5;
+/// Its parts still change if they do so by this part of the usual growth. Otherwise it may only
+/// have nothing to do.
+const MOVES: f64 = 0.05;
 const FLAT_STEPS: usize = 4;
+
+/// Parts may be larger than their whole by this part of the budget, as not all figures are
+/// measured at the same moment.
+const EXCESS: f64 = 0.005;
 
 /// What one run says.
 pub(crate) struct Seen<'a> {
@@ -57,6 +65,40 @@ fn worked_out(series: &Series, value: impl Fn(&Sample, f64) -> Option<f64>) -> S
         samples: samples.collect(),
         ..Series::default()
     }
+}
+
+/// What the parts leave over of their whole.
+fn rest(whole: &Series, parts: &[Curve]) -> Series {
+    worked_out(whole, |sample, v| {
+        let mut parts = parts
+            .iter()
+            .map(|part| part.progress(sample.t, sample.line));
+        parts.try_fold(v, |rest, part| Some(rest - part?))
+    })
+}
+
+/// Whether two figures change and always have the same values.
+fn the_same(a: &Series, b: &Series) -> bool {
+    let known = |series: &Series| -> Vec<(usize, f64)> {
+        let samples = series.samples.iter();
+        samples
+            .filter_map(|sample| Some((sample.line, sample.value?)))
+            .collect()
+    };
+    let (a, b) = (known(a), known(b));
+    a.len() >= FEWEST && a == b && a.iter().any(|(_, value)| *value != a[0].1)
+}
+
+/// Something that is wrong with the parts.
+pub(crate) enum Wrong {
+    /// They are larger than this whole, from here on, and by up to so much.
+    Larger {
+        of: Option<String>,
+        at: f64,
+        by: f64,
+    },
+    /// Two parts are the same.
+    Twice(String, String),
 }
 
 /// The figure that a limit is on, and whether it falls to it.
@@ -146,12 +188,7 @@ impl<'a> Seen<'a> {
                 named.push(curve);
             }
         }
-        let rest = worked_out(&used, |sample, v| {
-            let mut parts = named
-                .iter()
-                .map(|part| part.progress(sample.t, sample.line));
-            parts.try_fold(v, |rest, part| Some(rest - part?))
-        });
+        let rest = rest(&used, &named);
         parts.push(Part {
             name: None,
             of: None,
@@ -186,9 +223,76 @@ impl<'a> Seen<'a> {
         Ok(seen)
     }
 
+    /// How much more or less is in use from one sample to the next.
+    pub fn usual_change(&self) -> f64 {
+        let pairs = self.over.points.windows(2);
+        let changes = pairs.map(|pair| (pair[1].y - pair[0].y).abs());
+        let known: Vec<f64> = changes.filter(|change| !change.is_nan()).collect();
+        known.iter().sum::<f64>() / known.len().max(1) as f64
+    }
+
     /// The parts of the budget itself.
     pub fn top(&self) -> impl Iterator<Item = &Part> {
         self.parts.iter().filter(|part| part.of.is_none())
+    }
+
+    /// What is wrong with the parts: where they are larger than their whole, and which of them are
+    /// the same.
+    pub fn wrong(&self, whole: f64, grid: &Grid) -> Vec<Wrong> {
+        let mut wrong = Vec::new();
+        let known_for = self.run.known_for;
+        let named = |part: &Part| part.name.clone();
+        let of = self.parts.iter().filter_map(|part| part.of.clone());
+        let wholes: BTreeSet<String> = of.collect();
+        let rests = wholes.iter().map(|name| {
+            let parts = self
+                .parts
+                .iter()
+                .filter(|part| part.of.as_ref() == Some(name));
+            let parts = parts
+                .filter_map(named)
+                .filter_map(|name| self.run.figures.get(&name));
+            let parts: Vec<Curve> = parts.map(|s| Curve::of_time(s, known_for)).collect();
+            let rest = Curve::of_time(&rest(&self.run.figures[name], &parts), known_for);
+            (Some(name.clone()), rest.along(&self.progress.curve))
+        });
+        let own = self.parts.iter().filter(|part| part.name.is_none());
+        let own = own.map(|part| (None, part.curve.clone()));
+        for (of, rest) in own.chain(rests) {
+            let averages = rest.averages_of(grid.from, grid.edge(grid.count), grid.count);
+            let excess = |i: &usize| averages[*i].is_some_and(|rest| rest < -EXCESS * whole);
+            let Some(first) = (0..grid.count).find(excess) else {
+                continue;
+            };
+            let inside = rest.inside(grid.edge(first), grid.edge(grid.count));
+            let at = inside.iter().find(|point| point.y < 0.0);
+            let lowest = inside.iter().filter(|point| !point.y.is_nan());
+            wrong.push(Wrong::Larger {
+                of,
+                at: at.map_or(grid.edge(first), |point| point.x),
+                by: -lowest.map(|point| point.y).fold(0.0, f64::min),
+            });
+        }
+        let parts: Vec<(&String, &Series)> = self
+            .run
+            .figures
+            .iter()
+            .filter(|(_, series)| series.about.part_of.is_some())
+            .collect();
+        for (i, (a, first)) in parts.iter().enumerate() {
+            for (b, second) in &parts[i + 1..] {
+                // A part of a part may be all of it.
+                let inside = [(first, b), (second, a)];
+                if !inside
+                    .iter()
+                    .any(|(s, name)| s.about.part_of.as_ref() == Some(**name))
+                    && the_same(first, second)
+                {
+                    wrong.push(Wrong::Twice((*a).clone(), (*b).clone()));
+                }
+            }
+        }
+        wrong
     }
 
     /// Where the program was saving according to its marks.
@@ -237,7 +341,7 @@ impl<'a> Seen<'a> {
                     .iter()
                     .flat_map(|part| part[*from..last].iter().flatten());
                 let moved: f64 = moved.map(|step| step.abs()).sum();
-                (before - after) / count < usual * FLAT && moved > usual * count / 2.0
+                (before - after) / count < usual * FLAT && moved > usual * count * MOVES
             })
             .map(|from| grid.edge(from))
     }

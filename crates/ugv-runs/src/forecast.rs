@@ -1,9 +1,10 @@
 //! Where a budget goes, when it is used up, and what a change would bring.
 
-use crate::budget::{CELLS, FEWEST, Grid, Part, Seen, Steps, at_once, usual};
-use crate::compare::{Extreme, TIME};
+use crate::budget::{CELLS, FEWEST, Grid, Part, Seen, Steps, Wrong, at_once, usual};
+use crate::compare::TIME;
 use crate::curve::Curve;
 use crate::read::{Limit, Run, Whole};
+use crate::text::{one_without_settings, place, short};
 use serde::Serialize;
 
 /// What the part without a name is called.
@@ -11,7 +12,7 @@ pub(crate) const NAMELESS: &str = "without a name";
 
 /// The interval ends where the forecast is off by so many deviations. For a normal distribution,
 /// 80 of 100 cases are inside.
-const DEVIATIONS: f64 = 1.3;
+const DEVIATIONS: f64 = 1.5;
 
 /// How often the interval is meant to hold, in per cent.
 pub(crate) const HOLDS: u32 = 80;
@@ -24,6 +25,10 @@ const LONGER: usize = 10;
 
 /// Nor is it followed any further with earlier runs, in steps.
 const MOST_STEPS: usize = 100 * CELLS;
+
+/// A program that fails writes no last value. If so many of its usual changes were missing, the
+/// limit is not the right one.
+const NEAR: f64 = 3.0;
 
 /// So many parts are looked at first.
 const LARGEST: usize = 3;
@@ -164,7 +169,7 @@ pub struct PartReport {
     /// The last value.
     pub end: Option<f64>,
     /// The highest value.
-    pub highest: Option<Extreme>,
+    pub highest: Option<Highest>,
     /// How much was taken once.
     pub once: Option<f64>,
     /// How much it grows for each unit of the axis.
@@ -173,6 +178,15 @@ pub struct PartReport {
     pub steps: Vec<StepReport>,
     /// Whether the growth is more than how much the figure moves up and down.
     pub certain: bool,
+}
+
+/// The highest value of a figure.
+#[derive(Clone, Copy, Debug, Serialize)]
+pub struct Highest {
+    /// The value.
+    pub value: f64,
+    /// Where.
+    pub at: f64,
 }
 
 /// Something that was taken at once.
@@ -236,6 +250,8 @@ pub struct Basis {
     pub used_up: Option<f64>,
     /// Why it ended.
     pub end: Option<String>,
+    /// From where on it saved until its end.
+    pub saves_from: Option<f64>,
 }
 
 /// How far the limit is exceeded from the end of the known part on.
@@ -283,6 +299,14 @@ fn without(steps: Steps, grid: &Grid, ranges: &[(f64, f64)]) -> Steps {
     };
     let steps = steps.into_iter().enumerate();
     steps.map(|(i, step)| step.filter(|_| outside(i))).collect()
+}
+
+/// How many steps are outside of the ranges.
+fn counted(grid: &Grid, ranges: &[(f64, f64)]) -> f64 {
+    without(vec![Some(0.0); CELLS], grid, ranges)
+        .iter()
+        .flatten()
+        .count() as f64
 }
 
 /// The variance of one step around the usual one. If the figure tends to go on in the same
@@ -389,20 +413,17 @@ fn part(curve: &Curve, grid: &Grid, saving: &[(f64, f64)]) -> PartReport {
     let steps = without(grid.steps(curve), grid, saving);
     let far = at_once(&steps);
     let usual = usual(&steps);
-    let known = curve.points.iter().filter(|point| !point.y.is_nan());
-    let beginning = curve.at(grid.from);
-    let end = known
-        .clone()
+    let known = || curve.points.iter().filter(|point| !point.y.is_nan());
+    // Not every figure is measured at the very first and last point.
+    let beginning = known().next().filter(|point| point.x <= grid.edge(1));
+    let end = known()
         .next_back()
-        .filter(|point| point.x >= grid.edge(CELLS));
-    let end = end.map(|point| point.y);
-    let highest = known.fold(None, |highest: Option<Extreme>, point| match highest {
+        .filter(|point| point.x >= grid.edge(CELLS - 1));
+    let highest = known().fold(None, |highest: Option<Highest>, point| match highest {
         Some(highest) if highest.value >= point.y => Some(highest),
-        _ => Some(Extreme {
+        _ => Some(Highest {
             value: point.y,
-            seconds: 0.0,
-            progress: Some(point.x),
-            after: None,
+            at: point.x,
         }),
     });
     let grown = steps
@@ -410,7 +431,6 @@ fn part(curve: &Curve, grid: &Grid, saving: &[(f64, f64)]) -> PartReport {
         .zip(&far)
         .filter(|(step, far)| !**far && step.is_some())
         .count();
-    let unknown = steps.iter().filter(|step| step.is_none()).count();
     let mut taken: Vec<StepReport> = Vec::new();
     for (i, step) in steps.iter().enumerate().filter(|(i, _)| far[*i]) {
         let size = step.unwrap_or(0.0) - usual.unwrap_or(0.0);
@@ -433,14 +453,14 @@ fn part(curve: &Curve, grid: &Grid, saving: &[(f64, f64)]) -> PartReport {
     PartReport {
         name: None,
         part_of: None,
-        beginning,
-        end,
+        beginning: beginning.map(|point| point.y),
+        end: end.map(|point| point.y),
         highest,
         // What did not grow was taken once.
-        once: end
+        once: beginning
+            .and(end)
             .zip(usual)
-            .filter(|_| unknown == 0 || !saving.is_empty())
-            .map(|(end, usual)| end - usual * (CELLS - unknown) as f64),
+            .map(|(end, usual)| end.y - usual * counted(grid, saving)),
         rate: usual.map(|usual| usual / grid.wide),
         steps: taken,
         certain: usual
@@ -519,11 +539,24 @@ pub fn forecast(runs: &[Run], options: &ForecastOptions) -> Result<Forecast, Str
     };
     let limit = options.used_up_at.as_ref().or(budget.used_up_at.as_ref());
     let unit = |run: &Run, name: &str| run.figures.get(name).and_then(|f| f.about.unit.clone());
+    let axis_unit = if axis == TIME {
+        Some("s".to_owned())
+    } else {
+        unit(own, &axis)
+    };
     let mut not_used = Vec::new();
     let mut warnings = Vec::new();
     let mut earlier = Vec::new();
     for run in others {
-        let differing = differing(own, run);
+        let given = [own.settings.len(), run.settings.len()];
+        let mut differing = differing(own, run);
+        if differing.len() == given[0].max(given[1]) && given.contains(&0) && given != [0, 0] {
+            differing.clear();
+            warnings.push(format!(
+                "{}.",
+                one_without_settings([&own.file, &run.file], given)
+            ));
+        }
         if !differing.is_empty() && !options.mix_settings {
             not_used.push((run.file.clone(), differing.join(", ")));
             continue;
@@ -602,18 +635,11 @@ pub fn forecast(runs: &[Run], options: &ForecastOptions) -> Result<Forecast, Str
     sorted(&parts, None, &mut order);
     let mut together = report_of(&seen.used);
     // The parts add up to the whole.
-    let rates = parts
-        .iter()
-        .filter(|(part, _)| part.part_of.is_none())
-        .map(|(part, _)| part.rate.filter(|_| part.once.is_some()));
-    if let Some(rate) = rates
-        .sum::<Option<f64>>()
-        .filter(|_| together.once.is_some())
-    {
-        let grown = together.rate.unwrap_or(0.0) - rate;
-        let unknown = without(grid.steps(&seen.used), &grid, &saving[0]);
-        let wide = grid.wide * unknown.iter().flatten().count() as f64;
-        together.once = together.once.map(|once| once + grown * wide);
+    let first = parts.iter().filter(|(part, _)| part.part_of.is_none());
+    let rate: Option<f64> = first.map(|(part, _)| part.rate).sum();
+    if let Some((rate, grown)) = rate.zip(together.rate) {
+        let wide = grid.wide * counted(&grid, &saving[0]);
+        together.once = together.once.map(|once| once + (grown - rate) * wide);
         together.rate = Some(rate);
     }
     let sum = together
@@ -716,7 +742,7 @@ pub fn forecast(runs: &[Run], options: &ForecastOptions) -> Result<Forecast, Str
                 note = Some(format!(
                     "{} took only {} at once, so there is not so much to take away",
                     part.title(),
-                    crate::text::short(once)
+                    short(once)
                 ));
             }
         }
@@ -755,12 +781,13 @@ pub fn forecast(runs: &[Run], options: &ForecastOptions) -> Result<Forecast, Str
             note,
         })
     };
+    let all = together.rate.unwrap_or(0.0).abs();
     let top = order
         .iter()
         .map(|(part, _)| part)
         .filter(|part| part.part_of.is_none());
     let growing: Vec<&PartReport> = top
-        .filter(|part| part.certain && part.rate > Some(0.0))
+        .filter(|part| part.certain && part.rate > Some(all * SMALL))
         .collect();
     let mut what_if = Vec::new();
     for change in &options.what_if {
@@ -780,11 +807,7 @@ pub fn forecast(runs: &[Run], options: &ForecastOptions) -> Result<Forecast, Str
         }
     }
 
-    let all = together.rate.unwrap_or(0.0).abs();
-    let nameless = growing
-        .iter()
-        .take(LARGEST)
-        .any(|part| part.name.is_none() && part.rate.is_some_and(|rate| rate >= all * SMALL));
+    let nameless = growing.iter().take(LARGEST).any(|part| part.name.is_none());
     if parts.len() == 1 {
         warnings.insert(
             0,
@@ -793,14 +816,53 @@ pub fn forecast(runs: &[Run], options: &ForecastOptions) -> Result<Forecast, Str
     } else if nameless {
         warnings.insert(
             0,
-            format!("What is {NAMELESS} is among the {LARGEST} that grow most."),
+            format!("What is {NAMELESS} is among the three parts that grow most."),
         );
     }
-    let basis = |run: &Seen<'_>| Basis {
+    if let Some(saving) = &now {
+        warnings.push(format!(
+            "The program {} from {} on{}. What happens there does not count as its growth, and \
+             nobody knows how long it can do so: no upper end is named.",
+            if saving.marked {
+                "saves"
+            } else {
+                "seems to save"
+            },
+            place(saving.from, known, axis_unit.as_deref()),
+            if saving.marked {
+                ""
+            } else {
+                ": little is left, and it takes less than half of what is usual, while its parts \
+                 still change"
+            }
+        ));
+    }
+    if let Some((_, whole)) = whole.filter(|_| enough) {
+        for wrong in seen.wrong(whole, &grid) {
+            warnings.push(match wrong {
+                Wrong::Larger { of, at, by } => format!(
+                    "The parts of {} are larger than it, first at {} and by up to {}. Something \
+                     is counted twice, or is no part of it.",
+                    of.as_deref().unwrap_or("what is in use"),
+                    place(at, known, axis_unit.as_deref()),
+                    short(by)
+                ),
+                Wrong::Twice(a, b) => format!(
+                    "{a} and {b} always have the same values. If they are the same, it is counted \
+                     twice."
+                ),
+            });
+        }
+    }
+    let basis = |(run, saving): (&Seen<'_>, &Vec<(f64, f64)>)| Basis {
         file: run.run.file.clone(),
         covers: (run.progress.first, run.progress.last),
         used_up: run.used_up,
         end: run.run.end.clone(),
+        saves_from: saving
+            .last()
+            .filter(|(_, to)| to.is_infinite())
+            .map(|(from, _)| *from),
     };
     let mut notes = Vec::new();
     for run in std::iter::once(&seen).chain(&earlier) {
@@ -810,12 +872,15 @@ pub fn forecast(runs: &[Run], options: &ForecastOptions) -> Result<Forecast, Str
                 .iter()
                 .map(|note| format!("{}: {note}", run.run.file)),
         );
-        if let Some(left) = run.before_limit {
+        if let Some(left) = run
+            .before_limit
+            .filter(|left| *left > run.usual_change() * NEAR)
+        {
             warnings.push(format!(
                 "{} was used up {} before the limit. If that is usual, give the limit with \
                  --used-up-at.",
                 run.run.file,
-                crate::text::short(left)
+                short(left)
             ));
         }
     }
@@ -824,11 +889,7 @@ pub fn forecast(runs: &[Run], options: &ForecastOptions) -> Result<Forecast, Str
         file: own.file.clone(),
         notes,
         warnings,
-        axis_unit: if axis == TIME {
-            Some("s".to_owned())
-        } else {
-            unit(own, &axis)
-        },
+        axis_unit,
         unit: unit(own, &budget.figure),
         axis: axis.clone(),
         known,
@@ -840,7 +901,11 @@ pub fn forecast(runs: &[Run], options: &ForecastOptions) -> Result<Forecast, Str
         end,
         holds: HOLDS,
         what_if,
-        runs: std::iter::once(&seen).chain(&earlier).map(basis).collect(),
+        runs: std::iter::once(&seen)
+            .chain(&earlier)
+            .zip(&saving)
+            .map(basis)
+            .collect(),
         not_used,
     };
     let parts = order.iter().map(|(_, curve)| (*curve).clone()).collect();

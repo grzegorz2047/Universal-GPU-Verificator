@@ -20,6 +20,8 @@ mod budget;
 mod compare;
 mod curve;
 mod forecast;
+mod forecast_page;
+mod forecast_text;
 mod page;
 mod read;
 mod scatter;
@@ -30,8 +32,8 @@ pub use compare::{
     Row, RunReport, SettingReport, Steps, Stretch, Used, compare, sort_by_settings,
 };
 pub use forecast::{
-    Basis as RunBasis, Change, End, Forecast, ForecastOptions, ForecastReport, PartReport, Saving,
-    StepReport, WhatIfReport, forecast,
+    Basis as RunBasis, Change, End, Forecast, ForecastOptions, ForecastReport, Highest, PartReport,
+    Saving, StepReport, WhatIfReport, forecast,
 };
 pub use read::{Better, Figure, Kind, Limit, Run};
 pub use scatter::Basis;
