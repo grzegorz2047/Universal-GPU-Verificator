@@ -108,6 +108,15 @@ fn variance(steps: &[Option<f64>], usual: f64) -> f64 {
     [1, 2, 4, 5].map(of).into_iter().fold(0.0, f64::max)
 }
 
+/// At how many places a value was written. All that is between them is only a straight line.
+fn values(curve: &Curve) -> usize {
+    let written = curve
+        .points
+        .iter()
+        .filter(|point| point.written && !point.y.is_nan());
+    written.count()
+}
+
 /// Follows the run beyond its end. `saving` is where each run was saving, this one first.
 pub(crate) fn path(
     own: &Seen<'_>,
@@ -131,6 +140,13 @@ pub(crate) fn path(
     let steps: Vec<Steps> = earlier.iter().map(|run| longer.steps(&run.over)).collect();
     let mut others = mean(&steps, longer.count);
     let known = without(grid.steps(&own.over), grid, &saving[0]);
+    let values = values(&own.over);
+    if values < FEWEST {
+        return Err(format!(
+            "there are only {values} places with a value, and it takes {FEWEST} to tell how fast \
+             it grows"
+        ));
+    }
     let count = known.iter().flatten().count();
     if count < FEWEST {
         return Err(format!(
@@ -200,7 +216,7 @@ pub(crate) fn path(
 pub(crate) fn part(curve: &Curve, grid: &Grid, saving: &[(f64, f64)]) -> PartReport {
     let steps = without(grid.steps(curve), grid, saving);
     let far = at_once(&steps);
-    let usual = usual(&steps).filter(|_| grid.wide > 0.0);
+    let usual = usual(&steps).filter(|_| grid.wide > 0.0 && values(curve) >= FEWEST);
     let known = || curve.points.iter().filter(|point| !point.y.is_nan());
     // Not every figure is measured at the very first and last point.
     let beginning = known().next().filter(|point| point.x <= grid.edge(1));
