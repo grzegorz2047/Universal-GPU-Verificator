@@ -267,6 +267,13 @@ test that fails without the fix.
 * Code that looks at fences outside of its maintenance steps. It can see a fence that finished
   after the recorded time of the input. This follows from the design and was not measured; no
   attached code does it and records its inputs.
+* Code in which two calls overlap in a way that matters. A replay makes one call after the
+  other, and a recording does not say how far each one was. The test allocator in
+  `crates/ugv-c/tests/c/twin.c` gives its lock back while it submits, and each submission waits
+  for everything that the other queues have by then. If one is held up before its signal, the
+  next one does not wait for it, but in the replay it does. With every seventh submission held
+  up for 5 ms there, 5 of 8 live runs differed from their replay. An input that comes in while a
+  maintenance step has given its lock back can have the same effect.
 * Code that asks how much memory is free. The answers are not recorded. No attached code does
   this either.
 * Code that reads the clock after it has recorded an input. The replay has the recorded time,
