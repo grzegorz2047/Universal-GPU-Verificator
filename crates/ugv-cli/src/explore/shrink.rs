@@ -1,13 +1,42 @@
-//! Makes a finding small: the fewest switches first, then as few inputs as possible.
+//! Makes a finding small: the fewest switches first, then as few inputs as possible, until nothing
+//! more can go or a limit is reached.
 
 use super::search::{Budget, Scope, not_repeatable, search};
 use super::trial::{Code, Decision, Log, Named, Tried, What, decisions};
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 use ugv_core::explore::Cost;
 use ugv_trace::{Input, InputTrace, ListId, QueueId, Recorded, ResourceId, UseKind};
 
 /// So many orders are tried in the small workload to find one with fewer switches.
 const FEWER: u64 = 20_000;
+
+/// So many runs in all, or it stays as large as it is. Few findings need a tenth of it.
+const MOST: u64 = 200_000;
+
+/// How long it may take to make a finding small.
+pub(crate) struct Limit<'a> {
+    runs: Cell<u64>,
+    /// Which part of the time is over, from 0 to 1, if the time is limited.
+    time: Option<&'a dyn Fn() -> f64>,
+}
+
+impl<'a> Limit<'a> {
+    pub fn new(time: Option<&'a dyn Fn() -> f64>) -> Self {
+        Self {
+            runs: Cell::new(MOST),
+            time,
+        }
+    }
+
+    fn is_over(&self) -> bool {
+        self.runs.get() == 0 || self.time.is_some_and(|time| time() >= 1.0)
+    }
+
+    fn use_up(&self, runs: u64) {
+        self.runs.set(self.runs.get().saturating_sub(runs));
+    }
+}
 
 /// A workload and an order of it in which something is wrong.
 pub(crate) struct Case {
@@ -16,6 +45,8 @@ pub(crate) struct Case {
     pub cost: Cost,
     /// All orders of this workload with fewer switches and moved fences were tried.
     pub fewest: bool,
+    /// The limit was reached before nothing more could be left out.
+    pub cut_short: bool,
 }
 
 /// Something that can be left out.
@@ -208,9 +239,10 @@ fn sensible(records: &[Recorded<Input>], stays: &[bool]) -> bool {
 
 /// Leaves out as many `items` as possible. `fails` says whether the rest still shows the
 /// finding. After Zeller and Hildebrandt, "Simplifying and Isolating Failure-Inducing Input",
-/// 2002, without the tests of single parts.
+/// 2002, without the tests of single parts. Ends early when the limit is reached.
 fn fewest<T: Copy + Ord>(
     items: &[T],
+    limit: &Limit<'_>,
     mut fails: impl FnMut(&[T]) -> Result<bool, String>,
 ) -> Result<Vec<T>, String> {
     let mut left = items.to_vec();
@@ -219,6 +251,10 @@ fn fewest<T: Copy + Ord>(
         let mut from = 0;
         let mut smaller = false;
         while from < left.len() {
+            if limit.is_over() {
+                return Ok(left);
+            }
+            limit.use_up(1);
             let to = (from + size).min(left.len());
             let mut rest = left.clone();
             rest.drain(from..to);
@@ -267,6 +303,7 @@ pub(crate) fn shrink(
     inputs: &InputTrace,
     decided: Vec<Decision>,
     what: &What,
+    limit: &Limit<'_>,
 ) -> Result<Case, String> {
     let shown = shows(code, inputs, &decided, what)?;
     let (tried, decided) = shown.ok_or_else(not_repeatable)?;
@@ -275,23 +312,24 @@ pub(crate) fn shrink(
         decisions: decided,
         cost: tried.cost(),
         fewest: false,
+        cut_short: false,
     };
-    fewer_decisions(code, &mut case, what)?;
+    fewer_decisions(code, &mut case, what, limit)?;
     loop {
-        fewer_inputs(code, &mut case, what)?;
-        fewer_decisions(code, &mut case, what)?;
-        if sum(case.cost) == 0 {
-            case.fewest = true;
+        fewer_inputs(code, &mut case, what, limit)?;
+        fewer_decisions(code, &mut case, what, limit)?;
+        case.fewest = sum(case.cost) == 0;
+        if limit.is_over() {
+            case.cut_short = true;
+            return Ok(case);
+        }
+        if case.fewest {
             return Ok(case);
         }
         // In a small workload, all orders with fewer switches can be tried. Those with everything
         // unusual in one frame come first: they are fewer. But only all of them show that there is
         // nothing with less.
         let orders = code.orders(&case.inputs)?;
-        let budget = Budget {
-            runs: FEWER,
-            time: None,
-        };
         let mut better = None;
         for anywhere in [false, true] {
             let scope = Scope {
@@ -300,7 +338,12 @@ pub(crate) fn shrink(
                 anywhere,
                 ..Scope::default()
             };
+            let budget = Budget {
+                runs: FEWER.min(limit.runs.get()),
+                time: limit.time,
+            };
             let searched = search(&orders, &budget, &scope)?;
+            limit.use_up(searched.counts.orders);
             case.fewest = anywhere && searched.levels.iter().all(|l| l.complete);
             better = searched.found;
             if better.is_some() {
@@ -308,6 +351,7 @@ pub(crate) fn shrink(
             }
         }
         let Some(better) = better else {
+            case.cut_short = !case.fewest && limit.is_over();
             return Ok(case);
         };
         case.decisions = decisions(&better.ran.trail, orders.runner.plan());
@@ -315,12 +359,17 @@ pub(crate) fn shrink(
     }
 }
 
-fn fewer_decisions(code: &Code<'_>, case: &mut Case, what: &What) -> Result<(), String> {
+fn fewer_decisions(
+    code: &Code<'_>,
+    case: &mut Case,
+    what: &What,
+    limit: &Limit<'_>,
+) -> Result<(), String> {
     let all: Vec<usize> = (0..case.decisions.len()).collect();
     let pick = |some: &[usize]| -> Vec<Decision> {
         some.iter().map(|i| case.decisions[*i].clone()).collect()
     };
-    let left = fewest(&all, |some| {
+    let left = fewest(&all, limit, |some| {
         Ok(shows(code, &case.inputs, &pick(some), what)?.is_some())
     })?;
     // Without some of them, others can be impossible.
@@ -331,22 +380,27 @@ fn fewer_decisions(code: &Code<'_>, case: &mut Case, what: &What) -> Result<(), 
     Ok(())
 }
 
-fn fewer_inputs(code: &Code<'_>, case: &mut Case, what: &What) -> Result<(), String> {
+fn fewer_inputs(
+    code: &Code<'_>,
+    case: &mut Case,
+    what: &What,
+    limit: &Limit<'_>,
+) -> Result<(), String> {
     loop {
         let parts = Parts::new(case.inputs.records());
-        let limit = case.cost;
+        let most = case.cost;
         let mut best = None;
         let part = |left: &[Unit]| {
             let left: BTreeSet<Unit> = left.iter().copied().collect();
             let out = parts.all.iter().filter(|u| !left.contains(u));
             without(&case.inputs, &parts, &out.copied().collect())
         };
-        let left = fewest(&parts.all, |left| {
+        let left = fewest(&parts.all, limit, |left| {
             let Some(inputs) = part(left) else {
                 return Ok(false);
             };
             let shown = shows(code, &inputs, &case.decisions, what)?;
-            let shown = shown.filter(|(tried, _)| sum(tried.cost()) <= sum(limit));
+            let shown = shown.filter(|(tried, _)| sum(tried.cost()) <= sum(most));
             let still = shown.is_some();
             if let Some((tried, decided)) = shown {
                 best = Some((inputs, decided, tried.cost()));
@@ -359,7 +413,7 @@ fn fewer_inputs(code: &Code<'_>, case: &mut Case, what: &What) -> Result<(), Str
             case.decisions = decided;
             case.cost = cost;
         }
-        if !smaller {
+        if !smaller || limit.is_over() {
             return Ok(());
         }
     }

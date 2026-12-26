@@ -13,8 +13,9 @@ use crate::{RuleSettings, Target};
 use file::Head;
 use search::{Budget, Counts, Scope, Searched, search};
 use serde::Serialize;
-use shrink::{Case, shrink};
-use std::collections::BTreeMap;
+use shrink::{Case, Limit, shrink};
+use std::cell::Cell;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::path::PathBuf;
 use std::sync::Once;
@@ -33,7 +34,7 @@ const SECONDS: u64 = 60;
 
 /// Without a limit, so many orders are tried if a saved one shows nothing. It is not a time, so
 /// that the report is always the same.
-const AFTER_A_FIX: u64 = 20_000;
+const AFTER_A_FIX: u64 = 40_000;
 
 /// What this command cannot find, in addition to the limits of all reports.
 const BLIND: [&str; 4] = [
@@ -143,6 +144,8 @@ struct FindingReport {
     held_into_the_next_frame: Option<u32>,
     /// All orders of the small workload with less than that were tried.
     fewest: bool,
+    /// Making it small took too long, so more could perhaps be left out.
+    cut_short: bool,
     inputs: usize,
     /// The order was run again so many times, and this often the same happened.
     repeats: u32,
@@ -173,11 +176,15 @@ struct Tries {
     levels: Vec<LevelReport>,
     random: u64,
     random_seed: Option<u64>,
-    /// Frames of the workload, and in which of them there were decisions.
+    /// Frames of the workload, and in which of them something unusual was tried, counted from 0,
+    /// without the random orders. None if it was all of them.
     frames: usize,
     windows: Option<Vec<usize>>,
     /// Except in random orders, everything unusual in an order is in one of these frames.
     one_frame: bool,
+    /// Only after a fix, and only if the levels above were too large.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    same_threads: Option<SameThreads>,
     /// How often a call could not begin, because the code says that it would only wait for a lock.
     beginnings_left_out: u64,
     /// Orders in which two calls were open at once.
@@ -189,6 +196,31 @@ struct Tries {
     /// The same of the orders in which rules 1 and 2 had something to check, because memory was
     /// used again.
     memory_reused: Reused,
+}
+
+/// Orders in which nobody is held up but the threads that the saved order holds up, during the same
+/// inputs. Orders that hold up another thread, or during another input, are left out.
+#[derive(Serialize)]
+struct SameThreads {
+    held_up: Vec<HeldUp>,
+    levels: Vec<PartReport>,
+}
+
+#[derive(Serialize)]
+struct HeldUp {
+    thread: Option<String>,
+    /// The sequence number of the input. None is between two inputs.
+    input: Option<u64>,
+}
+
+#[derive(Serialize)]
+struct PartReport {
+    switches: u32,
+    moved_fences: u32,
+    held_into_the_next_frame: u32,
+    orders: u64,
+    /// All that hold up the same threads during the same inputs. It is not all with that cost.
+    all_of_these: bool,
 }
 
 #[derive(Default, Serialize)]
@@ -206,6 +238,9 @@ struct LevelReport {
     held_into_the_next_frame: u32,
     orders: u64,
     all: bool,
+    /// If it was not all: the frames in which something unusual was tried, from 0.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    windows: Option<Vec<usize>>,
 }
 
 #[derive(Serialize)]
@@ -217,6 +252,8 @@ struct PairReport {
 #[derive(Serialize)]
 struct Timing {
     seconds: f64,
+    /// When the first finding was there, before it was made small. None if there is none.
+    found_after: Option<f64>,
     orders_per_minute: u64,
 }
 
@@ -253,6 +290,27 @@ fn with(switches: u32, fences: u32, held: u32) -> String {
     text
 }
 
+impl SameThreads {
+    fn new(at: &BTreeSet<(Option<u16>, Option<u64>)>, searched: &Searched, plan: &Plan) -> Self {
+        let names = names(plan);
+        let held_up = at.iter().map(|(thread, input)| HeldUp {
+            thread: thread.map(|t| (*names.get(&t).unwrap_or(&"a thread")).to_owned()),
+            input: *input,
+        });
+        let level = |l: &search::Level| PartReport {
+            switches: l.cost.switches,
+            moved_fences: l.cost.fences,
+            held_into_the_next_frame: l.cost.held,
+            orders: l.orders,
+            all_of_these: l.complete,
+        };
+        Self {
+            held_up: held_up.collect(),
+            levels: searched.levels.iter().map(level).collect(),
+        }
+    }
+}
+
 impl Tries {
     fn new(searched: &Searched, scope: &Scope, plan: &Plan) -> Self {
         let Counts {
@@ -268,19 +326,24 @@ impl Tries {
             held_into_the_next_frame: l.cost.held,
             orders: l.orders,
             all: l.complete,
+            windows: (!l.complete && !scope.anywhere).then(|| l.windows.iter().copied().collect()),
         };
         let pair = |((a, b), times): (&(&'static str, &'static str), &u64)| PairReport {
             pair: [a, b],
             times: *times,
         };
+        let all: BTreeSet<usize> = (searched.levels.iter())
+            .flat_map(|l| l.windows.iter().copied())
+            .collect();
         Self {
             orders: *orders,
             levels: searched.levels.iter().map(level).collect(),
             random: searched.random,
             random_seed: scope.random.filter(|_| searched.random > 0),
             frames: plan.frames(),
-            windows: searched.windows.clone(),
+            windows: (all.len() < plan.frames()).then(|| all.into_iter().collect()),
             one_frame: !scope.anywhere,
+            same_threads: None,
             beginnings_left_out: searched.left_out,
             overlapped: *overlapped,
             distinct: digests.len(),
@@ -296,16 +359,43 @@ impl Tries {
 
     fn text(&self) -> String {
         let mut text = String::new();
-        // All levels of one sum together, as long as they are complete.
+        let frames = |some: &[usize]| {
+            let some: Vec<String> = some.iter().map(|f| (f + 1).to_string()).collect();
+            let word = if some.len() == 1 { "frame" } else { "frames" };
+            format!("{word} {}", some.join(", "))
+        };
         for l in &self.levels {
             let with = with(l.switches, l.moved_fences, l.held_into_the_next_frame);
+            let only = match &l.windows {
+                Some(some) if self.frames > 1 && !some.is_empty() && some.len() < self.frames => {
+                    format!(", in {}", frames(some))
+                }
+                _ => String::new(),
+            };
             let _ = match (l.all, l.orders) {
                 (true, 1) => writeln!(text, "  the only order {with}"),
                 (true, n) => writeln!(text, "  all {} orders {with}", thousands(n)),
                 (false, 0) => writeln!(text, "  none of the orders {with}: too many"),
-                (false, 1) => writeln!(text, "  1 of the orders {with}"),
-                (false, n) => writeln!(text, "  {} of the orders {with}", thousands(n)),
+                (false, 1) => writeln!(text, "  1 of the orders {with}{only}"),
+                (false, n) => writeln!(text, "  {} of the orders {with}{only}", thousands(n)),
             };
+        }
+        if let Some(same) = &self.same_threads {
+            let _ = writeln!(
+                text,
+                "  As these are too many, then only orders that hold up the same threads during the \
+                 same inputs as the saved one. Left out: all that hold up another thread, or during \
+                 another input."
+            );
+            for l in &same.levels {
+                let with = with(l.switches, l.moved_fences, l.held_into_the_next_frame);
+                let _ = match (l.all_of_these, l.orders) {
+                    (true, 1) => writeln!(text, "    the only one of these {with}"),
+                    (true, n) => writeln!(text, "    all {} of these {with}", thousands(n)),
+                    (false, 0) => writeln!(text, "    none of these {with}: too many"),
+                    (false, n) => writeln!(text, "    {} of these {with}, not all", thousands(n)),
+                };
+            }
         }
         if self.random > 0 {
             let _ = writeln!(
@@ -315,13 +405,11 @@ impl Tries {
                 self.random_seed.unwrap_or(0)
             );
         }
-        if self.one_frame && self.frames > 1 && !self.levels.is_empty() {
+        let nowhere = self.windows.as_ref().is_some_and(Vec::is_empty);
+        if self.one_frame && self.frames > 1 && !self.levels.is_empty() && !nowhere {
             let which = match &self.windows {
                 None => format!("each of the {} frames", self.frames),
-                Some(some) => {
-                    let some: Vec<String> = some.iter().map(|f| (f + 1).to_string()).collect();
-                    format!("frame {} of {}", some.join(", "), self.frames)
-                }
+                Some(some) => format!("{} of {}", frames(some), self.frames),
             };
             let _ = writeln!(
                 text,
@@ -380,6 +468,8 @@ struct Context<'a> {
     notes: Vec<String>,
     started: Nanos,
     clock: SystemClock,
+    /// When something was found.
+    found: Cell<Option<Nanos>>,
 }
 
 pub(crate) fn run(request: &Request<'_>) -> Result<Ended, String> {
@@ -419,6 +509,7 @@ pub(crate) fn run(request: &Request<'_>) -> Result<Ended, String> {
                 notes,
                 started,
                 clock,
+                found: Cell::new(None),
             };
             context.search(&inputs, *order_seed)
         }
@@ -442,6 +533,7 @@ pub(crate) fn run(request: &Request<'_>) -> Result<Ended, String> {
                 notes: Vec::new(),
                 started,
                 clock,
+                found: Cell::new(None),
             };
             context.repeat(&saved.workload.inputs, &saved.decisions)
         }
@@ -495,13 +587,30 @@ impl Context<'_> {
             let report = self.outcome(verdict, None, &searched.checked, tries, &orders);
             return self.show(&report, Ended::Nothing);
         };
+        let found_at = self.clock.now();
+        self.found.set(Some(found_at));
         let what = found.findings[0].what.clone();
         let decided = decisions(&found.ran.trail, plan);
-        let case = shrink(self.code, &plan.with_threads(), decided, &what)?;
+        let inputs = plan.with_threads();
+        // Whatever happens from here on, this is there.
+        let large = Case {
+            inputs: inputs.clone(),
+            decisions: decided.clone(),
+            cost: found.cost(),
+            fewest: false,
+            cut_short: true,
+        };
+        self.save(&large, &what)?;
+        let time = limit.map(|seconds| {
+            let nanos = seconds.max(1) as f64 * 1e9;
+            move || (self.clock.now() - found_at) as f64 / nanos
+        });
+        let limit = Limit::new(time.as_ref().map(|t| t as &dyn Fn() -> f64));
+        let case = shrink(self.code, &inputs, decided, &what, &limit)?;
         let orders = self.code.orders(&case.inputs)?;
         let finding = self.finding(&orders, &case, &what)?;
         let verdict = headline(&finding);
-        self.save(&case, &finding)?;
+        self.save(&case, &what)?;
         let report = self.outcome(verdict, Some(finding), &found.verdict, tries, &orders);
         self.show(&report, Ended::Found)
     }
@@ -553,24 +662,31 @@ impl Context<'_> {
         let mut checked = None;
         if found.is_none() {
             let most = self.head.switches + self.head.moved_fences;
-            let budget = Budget {
-                runs: self.request.runs.unwrap_or(AFTER_A_FIX),
-                time: None,
-            };
+            let runs = self.request.runs.unwrap_or(AFTER_A_FIX);
+            let budget = |runs| Budget { runs, time: None };
             let mut scope = Scope {
                 below: Some(most + 1),
                 anywhere: true,
+                known: Some(BTreeSet::new()),
                 ..Scope::default()
             };
-            let mut searched = search(&orders, &budget, &scope)?;
-            if searched.found.is_none() && searched.levels.iter().any(|l| !l.complete) {
-                // Too many. Then only those that hold up the same threads.
-                scope.at = Some(saved.iter().map(|d| (d.thread, d.seq)).collect());
+            let mut searched = search(&orders, &budget(runs.div_ceil(2)), &scope)?;
+            let too_many = searched.levels.iter().any(|l| !l.complete);
+            let mut same = None;
+            if searched.found.is_none() && too_many {
+                // Then only those that hold up the same threads.
+                let at: BTreeSet<_> = saved.iter().map(|d| (d.thread, d.seq)).collect();
+                scope.at = Some(at.clone());
                 scope.random = Some(1);
-                searched = search(&orders, &budget, &scope)?;
+                scope.known = searched.known.take();
+                let rest = runs.saturating_sub(searched.counts.orders);
+                let more = search(&orders, &budget(rest), &scope)?;
+                same = Some(SameThreads::new(&at, &more, plan));
+                searched.and_then(more);
             }
             found = searched.found.take();
             tries = Tries::new(&searched, &scope, plan);
+            tries.same_threads = same;
             checked = Some(searched.checked);
         }
         let Some(found) = found else {
@@ -592,7 +708,9 @@ impl Context<'_> {
             decisions: decisions(&found.ran.trail, plan),
             cost: found.cost(),
             fewest: false,
+            cut_short: false,
         };
+        self.found.set(Some(self.clock.now()));
         let finding = self.finding(&orders, &case, &what)?;
         let (shown, verdict) = match (is_same, again) {
             (true, true) => (
@@ -621,7 +739,7 @@ impl Context<'_> {
             ),
         };
         let verdict = format!("{verdict}\n{}", headline(&finding));
-        self.save(&case, &finding)?;
+        self.save(&case, &what)?;
         let mut report = self.outcome(verdict, Some(finding), &found.verdict, tries, &orders);
         report.repeat = repeat(shown);
         self.show(&report, Ended::Found)
@@ -652,6 +770,7 @@ impl Context<'_> {
             moved_fences: None,
             held_into_the_next_frame: None,
             fewest: false,
+            cut_short: false,
             inputs: 0,
             repeats: 0,
             repeated: 0,
@@ -724,6 +843,7 @@ impl Context<'_> {
             moved_fences: Some(case.cost.fences),
             held_into_the_next_frame: Some(case.cost.held),
             fewest: case.fewest,
+            cut_short: case.cut_short,
             inputs: case.inputs.records().len(),
             repeats: REPEATS,
             repeated,
@@ -733,13 +853,14 @@ impl Context<'_> {
         })
     }
 
-    fn save(&self, case: &Case, finding: &FindingReport) -> Result<(), String> {
+    fn save(&self, case: &Case, what: &What) -> Result<(), String> {
         let Some(path) = &self.request.save else {
             return Ok(());
         };
+        let (finding, kind) = file::finding(what);
         let head = Head {
-            finding: finding.what.clone(),
-            kind: finding.kind.clone(),
+            finding,
+            kind,
             switches: case.cost.switches,
             moved_fences: case.cost.fences,
             ..self.head.clone()
@@ -787,12 +908,18 @@ impl Context<'_> {
     }
 
     fn show(&self, outcome: &Outcome, ended: Ended) -> Result<Ended, String> {
-        let seconds = (self.clock.now() - self.started) as f64 / 1e9;
+        let since = |at: Nanos| (at - self.started) as f64 / 1e9;
+        let seconds = since(self.clock.now());
+        let found_after = self.found.get().map(since);
         let report = Report {
             result: outcome,
             timing: Timing {
                 seconds,
-                orders_per_minute: (outcome.tried.orders as f64 / seconds.max(1e-9) * 60.0) as u64,
+                found_after,
+                orders_per_minute: {
+                    let seconds = found_after.unwrap_or(seconds).max(1e-9);
+                    (outcome.tried.orders as f64 / seconds * 60.0) as u64
+                },
             },
         };
         let json = self.request.json.as_deref();
@@ -815,8 +942,13 @@ fn verdict_of_nothing() -> Verdict {
     }
 }
 
+/// What the threads with these numbers are called.
+fn names(plan: &Plan) -> BTreeMap<u16, &str> {
+    plan.numbers().iter().copied().zip(plan.threads()).collect()
+}
+
 fn step(d: &Decision, plan: &Plan) -> String {
-    let names: BTreeMap<u16, &str> = plan.numbers().iter().copied().zip(plan.threads()).collect();
+    let names = names(plan);
     let thread = d
         .thread
         .map(|t| names.get(&t).copied().unwrap_or("a thread"));
@@ -881,7 +1013,12 @@ fn headline(finding: &FindingReport) -> String {
     } else {
         ""
     };
-    format!("{what}, {}{less}.", with(switches, fences, held))
+    let large = if finding.cut_short {
+        " It took too long to make this smaller, so less may be enough."
+    } else {
+        ""
+    };
+    format!("{what}, {}{less}.{large}", with(switches, fences, held))
 }
 
 fn text(r: &Outcome) -> String {

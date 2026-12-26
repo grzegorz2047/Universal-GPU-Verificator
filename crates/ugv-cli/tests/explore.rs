@@ -143,7 +143,7 @@ fn a_long_workload_is_looked_at_through_windows() {
     let frames = tried["frames"].as_u64().unwrap();
     assert!(!windows.is_empty() && frames > 100, "{tried}");
     assert!((windows.len() as u64) < frames);
-    assert!(said.contains("Tried: frame "), "{said}");
+    assert!(said.contains("Tried: frames "), "{said}");
     assert!(tried["random"].as_u64().unwrap() >= 35, "{tried}");
 }
 

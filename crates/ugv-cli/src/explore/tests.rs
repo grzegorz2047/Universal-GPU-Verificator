@@ -2,7 +2,7 @@
 
 use super::file::{self, Head};
 use super::search::{Budget, Scope, Searched, search};
-use super::shrink::{Case, shrink};
+use super::shrink::{Case, Limit, shrink};
 use super::trial::{Chosen, Code, Decision, Log, What, decisions};
 use super::{Asked, Ended, Request, keep_quiet, run};
 use crate::{ReferenceTarget, RuleSettings, Target};
@@ -304,7 +304,14 @@ fn not_with_less_is_only_said_after_a_look_at_several_frames() {
     assert_eq!(tried.cost().switches, 1);
     let what = tried.findings[0].what.clone();
     let decided = decisions(&tried.ran.trail, plan);
-    let case = shrink(&code, &plan.with_threads(), decided, &what).unwrap();
+    let case = shrink(
+        &code,
+        &plan.with_threads(),
+        decided,
+        &what,
+        &Limit::new(None),
+    )
+    .unwrap();
     assert_eq!((case.cost, case.fewest), (Cost::default(), true));
 }
 
@@ -336,6 +343,7 @@ fn after_a_fix_the_other_orders_can_be_unusual_in_several_frames() {
         decisions: vec![gone],
         cost: Cost::default(),
         fewest: true,
+        cut_short: false,
     };
     let dir = std::env::temp_dir();
     let name = |what: &str| dir.join(format!("ugv-{}-{what}", std::process::id()));
@@ -594,7 +602,14 @@ fn a_finding_stays_the_same_one_when_it_is_made_small() {
         let found = search(&orders, &budget, &scope).unwrap().found.unwrap();
         let plan = orders.runner.plan();
         let decided = decisions(&found.ran.trail, plan);
-        let case = shrink(&code, &plan.with_threads(), decided, &what).unwrap();
+        let case = shrink(
+            &code,
+            &plan.with_threads(),
+            decided,
+            &what,
+            &Limit::new(None),
+        )
+        .unwrap();
         let one = Cost {
             switches: 1,
             ..Cost::default()
@@ -712,4 +727,67 @@ fn the_step_that_is_marked_belongs_to_the_mistake_that_is_named() {
     let kinds: Vec<_> = known.keys().map(String::as_str).collect();
     assert_eq!(kinds, ["call refused", "freed twice"]);
     assert!(known["call refused"] < known["freed twice"], "{known:?}");
+}
+
+/// The limit ends the work, and the report says that it was not finished.
+#[test]
+fn making_a_finding_small_has_a_limit() {
+    keep_quiet();
+    let rules = RuleSettings::default();
+    let code = Code::new(&InBoth, "only", None, &rules, RunConfig::default()).unwrap();
+    let inputs = in_both();
+    let orders = code.orders(&inputs).unwrap();
+    let plan = orders.runner.plan();
+    let chooser = |choice: &Choice| {
+        let inside = choice.spot.place == Place::Point("inside".into());
+        usize::from(inside && choice.window == 1)
+    };
+    let tried = orders.run(Box::new(chooser), Log::Nothing).unwrap();
+    let what = tried.findings[0].what.clone();
+    let decided = decisions(&tried.ran.trail, plan);
+    // The time is over at once.
+    let time = || 1.0;
+    let limit = Limit::new(Some(&time));
+    let case = shrink(&code, &plan.with_threads(), decided, &what, &limit).unwrap();
+    assert!(case.cut_short && !case.fewest);
+    assert_eq!(case.cost.switches, 1);
+    assert_eq!(case.inputs.records().len(), inputs.records().len());
+}
+
+/// The frames that are named are those in which something was tried, and not those that were
+/// planned.
+#[test]
+fn a_search_that_stops_early_names_the_frames_that_it_tried() {
+    let rules = RuleSettings::default();
+    let target = Steps(1, 1);
+    let run = RunConfig {
+        settle_ns: 0,
+        ..RunConfig::default()
+    };
+    let code = Code::new(&target, "only", None, &rules, run).unwrap();
+    // So many frames that the first batch does not come to the last ones.
+    let step = Input::Maintenance;
+    let inputs: Vec<Input> = (1..=100).flat_map(|id| [created(id), step]).collect();
+    let orders = code.orders(&trace(&inputs)).unwrap();
+    // The time is over when the first batch is.
+    let asked = AtomicU64::new(0);
+    let time = || match asked.fetch_add(1, Ordering::Relaxed) {
+        0 => 1e-9,
+        n if n < 4 => 2e-9,
+        _ => 1.0,
+    };
+    let budget = Budget {
+        runs: u64::MAX,
+        time: Some(&time),
+    };
+    let scope = Scope::default();
+    let searched = search(&orders, &budget, &scope).unwrap();
+    let level = &searched.levels[0];
+    // The recorded order, and in each frame of a batch the step first.
+    assert_eq!((level.orders, level.complete), (65, false));
+    assert_eq!(level.windows, (0..64).collect());
+    let tries = super::Tries::new(&searched, &scope, orders.runner.plan());
+    assert_eq!(tries.windows, Some((0..64).collect()));
+    let text = tries.text();
+    assert!(text.contains(", 63, 64 of 100."), "{text}");
 }

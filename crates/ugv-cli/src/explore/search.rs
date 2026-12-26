@@ -52,6 +52,9 @@ pub(crate) struct Level {
     pub orders: u64,
     /// All of them were tried.
     pub complete: bool,
+    /// In which frames there was something unusual in one of these orders. In random orders, it can
+    /// be in several, and they are not here.
+    pub windows: BTreeSet<usize>,
 }
 
 /// Counts of some orders that were tried.
@@ -67,6 +70,16 @@ pub(crate) struct Counts {
 }
 
 impl Counts {
+    /// Adds the counts of other orders.
+    pub fn add(&mut self, other: Counts) {
+        self.orders += other.orders;
+        self.overlapped += other.overlapped;
+        for (pair, times) in other.pairs {
+            *self.pairs.entry(pair).or_default() += times;
+        }
+        self.digests.extend(other.digests);
+    }
+
     fn count(&mut self, tried: &Tried, plan: &Plan) {
         self.orders += 1;
         self.overlapped += u64::from(!tried.ran.overlaps.is_empty());
@@ -92,11 +105,38 @@ pub(crate) struct Searched {
     /// The same of the orders in which rules 1 and 2 had something to check. In all others, no
     /// memory was used again.
     pub reused: Counts,
-    /// The frames in which there were decisions, without the random orders. None if it was all.
+    /// The frames that got a turn if there were too many of them, without the random orders.
     pub windows: Option<Vec<usize>>,
+    /// With those of the scope, checksums of the orders that are counted.
+    pub known: Option<BTreeSet<u64>>,
     /// Which rules were checked in at least one order.
     pub checked: Verdict,
     pub found: Option<Tried>,
+}
+
+impl Searched {
+    /// Adds what came out of a second search that did not count what was known. The levels stay
+    /// those of the first one.
+    pub fn and_then(&mut self, more: Searched) {
+        self.random += more.random;
+        self.left_out += more.left_out;
+        self.counts.add(more.counts);
+        self.reused.add(more.reused);
+        self.found = self.found.take().or(more.found);
+        merge(&mut self.checked, &more.checked);
+    }
+}
+
+/// Notes which rules were checked.
+fn merge(checked: &mut Verdict, more: &Verdict) {
+    if checked.rules.is_empty() {
+        checked.rules.clone_from(&more.rules);
+    }
+    for (all, new) in checked.rules.iter_mut().zip(&more.rules) {
+        if let Status::Skipped { .. } = all.1 {
+            all.1 = new.1.clone();
+        }
+    }
 }
 
 /// Which orders to try. The default is all, until the first finding.
@@ -115,6 +155,9 @@ pub(crate) struct Scope {
     pub all: bool,
     /// Try random orders with this seed when no further level fits.
     pub random: Option<u64>,
+    /// These were counted before. They are run again if others follow from them, but every order is
+    /// counted only once.
+    pub known: Option<BTreeSet<u64>>,
 }
 
 /// Follows an order until a place, takes another option there, and does nothing unusual after
@@ -236,6 +279,12 @@ fn sum(cost: Cost) -> u32 {
     cost.switches + cost.fences
 }
 
+/// The frame in which something unusual is decided first.
+fn window(tried: &Tried) -> Option<usize> {
+    let first = tried.ran.trail.iter().find(|c| c.taken != 0);
+    first.map(|c| c.window)
+}
+
 struct Search<'a, 'b> {
     orders: &'a Orders<'b>,
     budget: &'a Budget<'a>,
@@ -244,12 +293,22 @@ struct Search<'a, 'b> {
     /// When the measurement of the speed began, and how many runs that are not counted belong to
     /// it.
     measured: (f64, u64),
+    /// All runs that belong to an order, also if it was known.
+    runs: u64,
     out: Searched,
 }
 
 impl Search<'_, '_> {
     fn count(&mut self, tried: &Tried) {
         let plan = self.orders.runner.plan();
+        self.runs += 1;
+        if let Some(known) = &mut self.out.known {
+            let mut hasher = DefaultHasher::new();
+            taken(tried).hash(&mut hasher);
+            if !known.insert(hasher.finish()) {
+                return;
+            }
+        }
         self.out.left_out += tried.ran.left_out;
         self.out.counts.count(tried, plan);
         let rules = &tried.verdict.rules;
@@ -260,15 +319,7 @@ impl Search<'_, '_> {
         if says_something(Rule::ReuseAfterFence) && says_something(Rule::CleanBeforeRead) {
             self.out.reused.count(tried, plan);
         }
-        let checked = &mut self.out.checked;
-        if checked.rules.is_empty() {
-            checked.rules.clone_from(&tried.verdict.rules);
-        }
-        for (all, new) in checked.rules.iter_mut().zip(&tried.verdict.rules) {
-            if let Status::Skipped { .. } = all.1 {
-                all.1 = new.1.clone();
-            }
-        }
+        merge(&mut self.out.checked, &tried.verdict);
     }
 
     /// Notes the orders that differ from this one first at a place after `from`.
@@ -278,8 +329,7 @@ impl Search<'_, '_> {
     fn branch(&mut self, tried: &Tried, from: usize) {
         let trail = &tried.ran.trail;
         let before = taken(tried);
-        let window = trail.iter().find(|c| c.taken != 0).map(|c| c.window);
-        let window = window.filter(|_| !self.scope.anywhere);
+        let window = window(tried).filter(|_| !self.scope.anywhere);
         let cost = tried.cost();
         let mut places = 0;
         for (i, choice) in trail.iter().enumerate() {
@@ -321,7 +371,7 @@ impl Search<'_, '_> {
 
     /// How many orders still fit into this part of the budget.
     fn rest(&self, part: f64) -> u64 {
-        let done = self.out.counts.orders;
+        let done = self.runs;
         let runs = (self.budget.runs as f64 * part) as u64;
         let runs = runs.saturating_sub(done);
         let Some(time) = self.budget.time else {
@@ -380,6 +430,7 @@ impl Search<'_, '_> {
         let mut orders = Self::recorded(cost);
         let mut complete = true;
         let mut found = false;
+        let mut windows = BTreeSet::new();
         while let Some(nodes) = self.levels.get_mut(&cost).filter(|nodes| !nodes.is_empty()) {
             let batch: Vec<Node> = nodes.drain(..nodes.len().min(BATCH)).collect();
             if self.rest_for_levels() < batch.len() as u64 {
@@ -409,6 +460,7 @@ impl Search<'_, '_> {
                     return Err(not_repeatable());
                 }
                 orders += 1;
+                windows.extend(window(&tried));
                 self.count(&tried);
                 if found {
                     continue;
@@ -438,6 +490,7 @@ impl Search<'_, '_> {
             cost,
             orders,
             complete,
+            windows,
         });
         Ok(!found)
     }
@@ -488,6 +541,7 @@ pub(crate) fn search(
         scope,
         levels: BTreeMap::new(),
         measured: (0.0, 0),
+        runs: 0,
         out: Searched {
             levels: Vec::new(),
             random: 0,
@@ -495,6 +549,7 @@ pub(crate) fn search(
             counts: Counts::default(),
             reused: Counts::default(),
             windows: None,
+            known: scope.known.clone(),
             checked: Verdict::default(),
             found: None,
         },
@@ -541,6 +596,7 @@ pub(crate) fn search(
                     cost,
                     orders,
                     complete: false,
+                    windows: BTreeSet::new(),
                 });
                 continue;
             }

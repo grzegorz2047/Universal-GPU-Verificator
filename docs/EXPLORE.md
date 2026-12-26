@@ -116,7 +116,8 @@ is a fence that the code finds further than the recording says.
 2. Then all orders without a switch, then all with one switch or one moved fence, then with two,
    and so on, as long as half of the budget lasts (`--runs`, `--seconds`). The report says "all"
    only for a level that was finished. In such an order, all that is unusual is in one frame. In a
-   long recording, only some frames get a turn, and the report says which.
+   long recording, only some frames get a turn. The report names those in which something was tried,
+   which are fewer if the search ends early.
 3. If a level does not fit, the rest are random orders over the whole workload, by *probabilistic
    concurrency testing* (Burckhardt and others, 2010): each thread has a random priority, the
    highest goes on, and at random places the one that goes on falls to the lowest. The paper has a
@@ -257,6 +258,9 @@ needed: fewest switches first, then as few inputs as possible, as long as the sa
 the same reason. The application could still have made it, and a plain `replay` of it breaks no
 rule. "Not with less" means that all orders of the small workload with fewer switches were tried,
 also those with something unusual in several frames. If there are more than 20,000, it is not said.
+This may take as long as the search was allowed to, and 200,000 runs at most. If that is not enough,
+the report says that less may do. With `--save`, the finding is written down before it is made small,
+and once more after that.
 
 **Repeated.** The order was run 10 more times, and the report says in how many the same happened.
 
@@ -279,9 +283,10 @@ during this input. So a new lock at the beginning does not move everything after
 of the rules from `--rules`. If you give others with `--repeat`, they replace them.
 
 If the finding does not show again, `ugv` tries the small workload in other orders: all with as many
-switches and moved fences as the finding needed or, if these are more than 20,000, those that hold
-up the same threads during the same inputs. What is unusual in them can be in several frames. Then
-it says one of these:
+switches and moved fences as the finding needed. If these are more than 20,000, it goes on with those
+that hold up the same threads during the same inputs, and with random ones, until there were 40,000 in
+all. The report says then which ones were left out. What is unusual in them can be in several frames.
+`--runs` sets another number for all of them together. Then it says one of these:
 
 * The saved order shows it again, or the same rule broke in another order. Exit status 1. It is
   the same only if the kind of the violation is, too, such as "destroyed while in use".
