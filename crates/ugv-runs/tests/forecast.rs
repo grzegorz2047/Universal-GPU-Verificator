@@ -431,7 +431,7 @@ const SETS: [Programs; 4] = [
 ];
 
 /// Seeds that nobody had looked at begin so much later.
-const UNSEEN: u64 = 640_000;
+const UNSEEN: u64 = 1_280_000;
 
 /// They were run once with 2,000 programs each, after the last change of the command, and decided
 /// how well it works. docs/RUNS.md has the table.

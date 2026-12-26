@@ -334,38 +334,41 @@ This was measured on generated programs, with seeds that were run once, after th
 method. It is compared with two trivial methods: a straight line through the last third of what is
 known, and "it ends where the earlier runs ended". The numbers say how far the most likely end is
 from the real one: the median, and what 95 of 100 programs stay below. There are 2,000 programs of
-each kind. A row counts only those for which every method in it has an answer, ROWS.
+each kind. A row counts only those for which every method in it has an answer, and says how
+many these are: the rows without earlier runs rest on about 400 of the 2,000.
 
-| Programs of many kinds | Known | `ugv` | A straight line | As the earlier runs |
-|---|---|---|---|---|
-| with 1 to 5 earlier runs that were used up | 25 % | 4.3 %, 26 % | 23.3 %, 136 % | 4.9 %, 34 % |
-| | 50 % | 3.5 %, 22 % | 12.0 %, 75 % | 4.9 %, 33 % |
-| | 75 % | 2.3 %, 16 % | 5.8 %, 39 % | 4.9 %, 26 % |
-| without | 25 % | 18.5 %, 59 % | 20.8 %, 183 % | - |
-| | 50 % | 12.0 %, 38 % | 11.6 %, 85 % | - |
-| | 75 % | 5.9 %, 25 % | 5.9 %, 34 % | - |
+| Programs of many kinds | Known | Programs that count | `ugv` | A straight line | As the earlier runs |
+|---|---|---|---|---|---|
+| with 1 to 5 earlier runs that were used up | 25 % | 1,503 | 4.5 %, 26 % | 23.3 %, 137 % | 5.0 %, 31 % |
+| | 50 % | 1,563 | 3.8 %, 22 % | 12.7 %, 90 % | 5.0 %, 31 % |
+| | 75 % | 1,573 | 2.5 %, 18 % | 6.3 %, 41 % | 5.0 %, 26 % |
+| without | 25 % | 398 | 18.0 %, 52 % | 23.5 %, 144 % | - |
+| | 50 % | 419 | 11.5 %, 34 % | 12.2 %, 90 % | - |
+| | 75 % | 419 | 6.3 %, 23 % | 5.8 %, 37 % | - |
 
-| Programs that take most of the budget at the beginning, and then grow slowly | Known | `ugv` | A straight line | As the earlier runs |
-|---|---|---|---|---|
-| with 1 to 5 earlier runs that were used up | 25 % | 7.2 %, 33 % | 17.2 %, 105 % | 7.1 %, 28 % |
-| | 50 % | 5.3 %, 23 % | 10.1 %, 47 % | 7.1 %, 28 % |
-| | 75 % | 3.5 %, 17 % | 5.1 %, 27 % | 7.1 %, 25 % |
-| without | 25 % | **64 %**, 73 % | 18.2 %, 128 % | - |
-| | 50 % | **24 %**, 47 % | 10.8 %, 59 % | - |
-| | 75 % | **8.1 %**, 23 % | 5.3 %, 26 % | - |
+| Programs that take most of the budget at the beginning, and then grow slowly | Known | Programs that count | `ugv` | A straight line | As the earlier runs |
+|---|---|---|---|---|---|
+| with 1 to 5 earlier runs that were used up | 25 % | 1,547 | 7.3 %, 35 % | 17.5 %, 117 % | 7.2 %, 31 % |
+| | 50 % | 1,586 | 5.3 %, 23 % | 9.5 %, 45 % | 7.2 %, 31 % |
+| | 75 % | 1,593 | 3.5 %, 18 % | 4.8 %, 28 % | 7.2 %, 26 % |
+| without | 25 % | 397 | **65 %**, 73 % | 16.6 %, 97 % | - |
+| | 50 % | 407 | **27 %**, 47 % | 10.0 %, 47 % | - |
+| | 75 % | 407 | **8.5 %**, 23 % | 4.9 %, 26 % | - |
 
 * **Give it an earlier run.** That helps far more than any method. After a quarter of the run, the
   earlier ends alone say as much: in another set of programs, those that react when little is left,
   they were better, 4.4 % against 4.9 %.
-* **Without an earlier run, a straight line is as good** in the usual case, and only worse in the bad
+* **Without an earlier run, a straight line is nearly as good** in the usual case, and only worse in the bad
   ones. If a program takes most of its budget at the beginning, the line is much better: as long as
   the beginning is more than 15 of 100 known steps, it counts as growth, and the end is named far too
   early.
-* **The interval** is meant to hold in 80 of 100 cases. For the programs of many kinds, it held in
-  83 to 90, and those with both ends in 82 to 88. The weak places are all without earlier runs:
-  * Programs that react when little is left: 67 of 100 after half of the run.
+* **The interval** is meant to hold in 80 of 100 cases. For the programs of many kinds with
+  earlier runs, it held in 82 to 92, and those with both ends in 81 to 91. The weak places are all
+  without earlier runs:
+  * Programs that react when little is left: 74 of 100 after a quarter of the run and 76 after
+    half of it. On the seeds that decided before these, it was 67 after half.
   * Programs that take most at the beginning, after a quarter of the run: of the intervals with
-    both ends, only 34 of 100 held.
+    both ends, only 29 of 100 held.
 * **With earlier runs, programs that take most at the beginning** get an interval that nearly always
   holds, but says little: it is half as wide as the whole run after 75 % of it, and wider before.
 
