@@ -3,6 +3,7 @@
 use crate::curve::{Curve, Point, STEPS};
 use crate::read::{Better, Kind, Run, Sample, Series};
 use crate::scatter::{Averages, Basis, CHANCE, MOVEMENTS, Sides, between_runs};
+use crate::text;
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -49,8 +50,8 @@ pub struct Report {
     pub compared: (f64, f64),
     /// Settings with different values.
     pub settings: Vec<SettingReport>,
-    /// Whether at least one run has no settings at all.
-    pub settings_missing: bool,
+    /// How many settings each run gives.
+    pub settings_given: [usize; 2],
     /// Figures for which a run gives no kind.
     pub without_kind: [Vec<String>; 2],
     /// Figures that only one run has.
@@ -236,6 +237,19 @@ pub struct Judged {
     pub share: f64,
     /// Whether it goes to the end of the compared part, or nearly.
     pub to_the_end: bool,
+    /// How many runs were used. It changes where one of them ends or has a gap.
+    pub used: Vec<Used>,
+}
+
+/// How many runs of each side were used in a part of the axis.
+#[derive(Clone, Debug, Serialize)]
+pub struct Used {
+    /// Where the part begins.
+    pub from: f64,
+    /// Where it ends.
+    pub to: f64,
+    /// The runs of A and of B, the two themselves included.
+    pub runs: [usize; 2],
 }
 
 /// The averages in 100 steps of the compared part.
@@ -462,7 +476,7 @@ pub fn compare(
         },
         compared: (from, to),
         settings: settings([a, b]),
-        settings_missing: a.settings.is_empty() || b.settings.is_empty(),
+        settings_given: [a, b].map(|run| run.settings.len()),
         without_kind: [a, b].map(|run| {
             let figures = run
                 .figures
@@ -681,7 +695,13 @@ fn further_notes(runs: [&Run; 2], further: [&[Run]; 2]) -> Vec<String> {
             let file = &run.file;
             found.extend(run.notes.iter().map(|note| format!("{file}: {note}")));
             let other: Vec<String> = settings([side, run]).into_iter().map(|s| s.name).collect();
-            if !other.is_empty() {
+            let given = [side, run].map(|run| run.settings.len());
+            if given[0].min(given[1]) == 0 && given != [0, 0] {
+                found.push(format!(
+                    "{file} counts as a run of the same kind, but {}",
+                    text::one_without_settings([&side.file, file], given)
+                ));
+            } else if !other.is_empty() {
                 let other = other.join(", ");
                 found.push(format!(
                     "{file} counts as a run of the same kind, but it has other settings: {other}"
@@ -794,6 +814,7 @@ fn figure(pair: &[Curve; 2], further: &[Vec<Averages>; 2], range: (f64, f64)) ->
         means,
         limits: mut scatter,
         factors,
+        runs,
     } = between_runs(&groups);
     let mut basis = Basis::BetweenRuns;
     if scatter.iter().all(Option::is_none) {
@@ -860,6 +881,14 @@ fn figure(pair: &[Curve; 2], further: &[Vec<Averages>; 2], range: (f64, f64)) ->
             to: edge(last.0 + 1),
             share: known.len() as f64 / STEPS as f64,
             to_the_end: last.0 + 1 + NEAR >= STEPS,
+            used: known
+                .chunk_by(|one, next| runs[one.0] == runs[next.0])
+                .map(|steps| Used {
+                    from: edge(steps[0].0),
+                    to: edge(steps[steps.len() - 1].0 + 1),
+                    runs: runs[steps[0].0],
+                })
+                .collect(),
         }),
         parting: parting.map(|(stretch, _)| stretch),
         passing: passing.map(|(stretch, _)| stretch),

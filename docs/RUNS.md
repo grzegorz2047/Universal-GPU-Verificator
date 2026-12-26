@@ -75,12 +75,18 @@ part**, because a single amount depends on how often the program takes a sample.
 
 ## How it compares
 
-**The axis** is a total that both files have. Name it in the files or with `--axis`. There is
-no default. With `--axis time` the report begins with a warning.
+**The axis** is a total that both files have. Name it in the files or with `--axis`; one of
+the two files is enough. There is no default, and if the files name different ones, `ugv`
+asks for `--axis`. With `--axis time` the report begins with a warning.
+
+**The marks** are listed with the progress and time at which each run reached them. One that
+only one run has is "not reached" in the other. If a run has the same mark again, that is
+`NAME (2)`, and is compared with the second one of the other run.
 
 **Between two samples** the report reads the straight line between them over the time, for the
 figures and for the axis. Samples with the same time belong together if they are in the same
-line; otherwise the last progress before them in the file counts.
+line. A value in a line of its own belongs to the last progress with the same time before it in
+the file or, if there is none, to the first one after it.
 
 ### Gaps
 
@@ -143,8 +149,8 @@ difference is given in standard deviations of a single value between runs:
 (20,000 pairs without a difference; 500 pairs in which one figure jumps at a known point.)
 
 If the settings of the two sides differ, `--same FILE...` is enough for all further runs:
-each belongs to the side with the same `settings`. If they fit both sides or none, `ugv`
-asks for `--same-a` and `--same-b`.
+each belongs to the side with the same `settings`, that is, all names and all values are
+equal. If they fit both sides or none, `ugv` asks for `--same-a` and `--same-b`.
 
 **Without further runs**, the report only knows how much a figure moves from sample to sample
 within one run: the scatter is four times the mean distance of a sample from the straight
@@ -159,8 +165,11 @@ two runs differ, and a few runs cannot tell how often that happens.
 a false difference in about one of five comparisons. The report says how many it checked, and
 how many differences chance alone would give.
 
-**Not known everywhere.** If a side or the scatter is not known in a part of the axis, for
-example because the further runs ended early, the report says which part was judged.
+**Runs that end early or have gaps.** Each step is judged with the runs that are known there,
+as long as there is one of each side and a second one of at least one side: with fewer runs,
+the difference has to be larger. The report says where fewer runs were used, if that is more
+than 5 of the 100 steps. Where fewer than that are known, nothing is judged, and the report
+says which part was judged.
 
 ### How each run ended
 

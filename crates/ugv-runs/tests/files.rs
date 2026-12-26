@@ -853,3 +853,117 @@ fn a_kind_that_only_one_file_gives_is_said() {
         "{total}"
     );
 }
+
+#[test]
+fn a_report_says_where_fewer_runs_were_used() {
+    let run = |file, end: u32, free: u32, more: u32| {
+        let free = |t: u32| free + if t < 60 { 0 } else { more };
+        let lines: Vec<String> = (0..=end).map(|t| sample(t.into(), t, free(t))).collect();
+        read(file, &format!("{FIRST}\n{}", lines.join("\n")))
+    };
+    let (a, b) = (run("a", 100, 500, 0), run("b", 100, 500, 90));
+    let of_b = [run("b2", 100, 502, 90), run("b3", 100, 498, 90)];
+    let compared = |of_a: &[Run]| compare(&a, &b, [of_a, &of_b], None).unwrap();
+    let early = compared(&[run("a2", 40, 501, 0), run("a3", 45, 499, 0)]);
+    let free = &early.report.figures[0];
+    assert!((free.parting.as_ref().unwrap().from - 60.0).abs() <= 1.0);
+    let used: Vec<_> = free
+        .judged
+        .as_ref()
+        .unwrap()
+        .used
+        .iter()
+        .map(|used| used.runs)
+        .collect();
+    assert_eq!(used, [[3, 3], [2, 3], [1, 3]]);
+    let text = early.text();
+    let expected = "Fewer runs were used there: 2 of A and 3 of B from 40 MiB to 45 MiB, \
+                    1 of A and 3 of B from 45 MiB to 100 MiB";
+    assert!(text.contains(expected), "{text}");
+    // Runs never end at exactly the same point.
+    let text = compared(&[run("a2", 98, 501, 0), run("a3", 97, 499, 0)]).text();
+    assert!(!text.contains("Fewer runs"), "{text}");
+}
+
+#[test]
+fn a_value_in_its_own_line_belongs_to_the_progress_with_the_same_time() {
+    // The order of the two lines makes no difference.
+    let run = |free_first: bool| {
+        let mut lines = vec![FIRST.to_owned()];
+        for t in 0..=20 {
+            let loaded = format!(r#"{{"t":{t},"values":{{"loaded":{}}}}}"#, t * 100);
+            let free = format!(r#"{{"t":{t},"values":{{"free":{}}}}}"#, 1000 - t * t);
+            lines.extend(if free_first {
+                [free, loaded]
+            } else {
+                [loaded, free]
+            });
+        }
+        lines
+    };
+    for row in &of(&run(true), &run(false)).report.figures[0].rows {
+        let t = row.at / 100.0;
+        assert_eq!(row.values, [Some(1000.0 - t * t); 2]);
+    }
+}
+
+#[test]
+fn a_run_without_settings_takes_one_line() {
+    let lines = steady(50, |_| "1".to_owned());
+    let settings: Vec<String> = (0..40).map(|i| format!(r#""s{i}":{i}"#)).collect();
+    let first = format!(r#"{{"settings":{{{}}},"#, settings.join(","));
+    let with = |file| {
+        read(
+            file,
+            &format!(
+                "{}\n{}",
+                FIRST.replacen('{', &first, 1),
+                lines[1..].join("\n")
+            ),
+        )
+    };
+    let without = read("a", &lines.join("\n"));
+    let further = [with("a2")];
+    let comparison = compare(&without, &with("b"), [&further, &[]], None).unwrap();
+    for report in [comparison.text(), comparison.page("")] {
+        assert!(
+            report.contains("A gives no settings, B gives 40."),
+            "{report}"
+        );
+        assert!(
+            report.contains("but a gives no settings, a2 gives 40."),
+            "{report}"
+        );
+        assert!(
+            !report.contains("not given") && !report.contains("s39"),
+            "{report}"
+        );
+    }
+    let neither = compare(&without, &without, [&[], &[]], None).unwrap();
+    assert!(neither.text().contains("Neither run gives settings."));
+}
+
+#[test]
+fn files_that_name_different_axes_need_a_choice() {
+    let run = |axis: &str| {
+        let line = |t: u32| format!(r#"{{"t":{t},"values":{{"loaded":{t},"done":{t}}}}}"#);
+        let mut lines = vec![format!(
+            r#"{{"ugv_run":1{axis},"figures":{{"loaded":{{"kind":"total"}},"done":{{"kind":"total"}}}}}}"#
+        )];
+        lines.extend((0..50).map(line));
+        read("log", &lines.join("\n"))
+    };
+    let (loaded, done, none) = (
+        run(r#","axis":"loaded""#),
+        run(r#","axis":"done""#),
+        run(""),
+    );
+    let refused = compare(&loaded, &done, [&[], &[]], None).err().unwrap();
+    assert!(refused.contains("choose one with --axis"), "{refused}");
+    assert!(compare(&loaded, &done, [&[], &[]], Some("done")).is_ok());
+    // One file is enough.
+    assert_eq!(
+        compare(&none, &done, [&[], &[]], None).unwrap().report.axis,
+        "done"
+    );
+}

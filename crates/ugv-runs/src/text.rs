@@ -1,6 +1,8 @@
 //! The report as text.
 
-use crate::compare::{Comparison, FigureReport, Gaps, Report, RunReport, Stretch, TIME};
+use crate::compare::{
+    Comparison, FigureReport, Gaps, Judged, Report, RunReport, Stretch, TIME, Used,
+};
 use crate::curve::STEPS;
 use crate::read::{Better, Kind};
 use crate::scatter::Basis;
@@ -15,6 +17,9 @@ const LIMITS: [&str; 5] = [
     "of the differences that go away again, it names only the longest one, and none that is \
      shorter than 15 of 100 parts of what was compared",
 ];
+
+/// So many places with fewer runs are listed for each figure.
+const PLACES: usize = 4;
 
 /// So many decimals that a value of this size has about four digits.
 pub(crate) fn decimals(size: f64) -> usize {
@@ -36,6 +41,21 @@ pub(crate) fn number(value: f64, decimals: usize) -> String {
     } else {
         text
     }
+}
+
+/// `1 value`, `2 values`.
+fn count(number: usize, what: &str) -> String {
+    let s = if number == 1 { "" } else { "s" };
+    format!("{number} {what}{s}")
+}
+
+/// One of two runs gives settings and the other none.
+pub(crate) fn one_without_settings(names: [&str; 2], given: [usize; 2]) -> String {
+    let (without, with) = if given[0] == 0 { (0, 1) } else { (1, 0) };
+    format!(
+        "{} gives no settings, {} gives {}",
+        names[without], names[with], given[with]
+    )
 }
 
 /// A number on its own in a sentence.
@@ -153,6 +173,7 @@ impl FigureReport {
                 report.at(judged.to)
             );
         }
+        text.push_str(&judged.used(report));
         text
     }
 
@@ -186,15 +207,43 @@ impl FigureReport {
     }
 }
 
+impl Judged {
+    /// Where fewer runs were used than there are, if that is more than a few steps.
+    fn used(&self, report: &Report) -> String {
+        let all = report.further.each_ref().map(|runs| runs.len() + 1);
+        let fewer = |used: &&Used| used.runs != all;
+        let wide = self
+            .used
+            .iter()
+            .filter(fewer)
+            .map(|used| used.to - used.from);
+        let (from, to) = report.compared;
+        if wide.sum::<f64>() <= (to - from) * 0.05 {
+            return String::new();
+        }
+        let parts = self.used.iter().filter(fewer).map(|used| {
+            let [a, b] = used.runs;
+            let (from, to) = (report.at(used.from), report.at(used.to));
+            format!("{a} of A and {b} of B from {from} to {to}")
+        });
+        let mut parts: Vec<String> = parts.collect();
+        if parts.len() > PLACES {
+            let more = parts.len() - PLACES;
+            parts.truncate(PLACES);
+            parts.push(format!("and in {} more", count(more, "place")));
+        }
+        format!(". Fewer runs were used there: {}", parts.join(", "))
+    }
+}
+
 impl Gaps {
     fn text(&self, report: &Report) -> Option<String> {
         let mut parts = Vec::new();
         if self.count > 0 {
             let (from, to) = self.longest.unwrap_or_default();
-            let gaps = if self.count == 1 { "gap" } else { "gaps" };
             parts.push(format!(
-                "{} {gaps}, {} of the compared part, the longest from {} to {}",
-                self.count,
+                "{}, {} of the compared part, the longest from {} to {}",
+                count(self.count, "gap"),
                 percent(Some(self.share * 100.0)).trim_start_matches('+'),
                 short(from),
                 report.at(to)
@@ -205,8 +254,8 @@ impl Gaps {
         }
         if self.nowhere > 0 {
             parts.push(format!(
-                "{} values at a time of unknown progress",
-                self.nowhere
+                "{} at a time of unknown progress",
+                count(self.nowhere, "value")
             ));
         }
         (!parts.is_empty()).then(|| parts.join("; "))
@@ -235,6 +284,11 @@ impl Report {
         }
     }
 
+    /// If one run gives no settings, all those of the other one would only be listed as missing.
+    pub(crate) fn show_settings(&self) -> bool {
+        !self.settings.is_empty() && !self.settings_given.contains(&0)
+    }
+
     pub(crate) fn by_time(&self) -> bool {
         self.axis == TIME
     }
@@ -249,16 +303,19 @@ impl Report {
                     .to_owned(),
             );
         }
-        if self.settings.len() > 1 {
+        if self.show_settings() && self.settings.len() > 1 {
             warnings.push(format!(
                 "{} settings differ. The causes of a difference cannot be told apart.",
                 self.settings.len()
             ));
         }
-        if self.settings_missing {
-            warnings.push(
-                "A run has no settings, so this report cannot say what was changed.".to_owned(),
-            );
+        if self.settings_given.contains(&0) {
+            let who = if self.settings_given == [0, 0] {
+                "Neither run gives settings".to_owned()
+            } else {
+                one_without_settings(["A", "B"], self.settings_given)
+            };
+            warnings.push(format!("{who}. This report cannot say what was changed."));
         }
         let within =
             |figure: &&FigureReport| figure.basis == Basis::WithinOneRun && figure.name != TIME;
@@ -351,15 +408,13 @@ impl Report {
 
     /// How the figures were checked.
     pub(crate) fn checked(&self) -> String {
-        let count = self.checked;
-        let figures = if count == 1 { "figure" } else { "figures" };
-        let mut text = format!("{count} {figures} checked. ");
+        let mut text = format!("{} checked. ", count(self.checked, "figure"));
         let [a, b] = self.further.each_ref().map(|runs| runs.len() + 1);
         let _ = match self.by_chance {
             Some(differences) => write!(
                 text,
                 "Each one is judged by the averages of the runs of its side, {a} of A and {b} of \
-                 B. Chance alone would give about {} differences.",
+                 B where all are known. Chance alone would give about {} differences.",
                 short(differences)
             ),
             None => write!(
@@ -618,10 +673,10 @@ impl Comparison {
         for warning in r.warnings() {
             line(&format!("  WARNING: {warning}"));
         }
-        if !r.settings.is_empty() {
+        if r.show_settings() {
             line("  Settings that differ:");
             line(table(&r.setting_table()).trim_end_matches('\n'));
-        } else if !r.settings_missing {
+        } else if r.settings.is_empty() && r.settings_given[0] > 0 {
             line("  No setting that is given differs.");
         }
         for fact in r.facts() {

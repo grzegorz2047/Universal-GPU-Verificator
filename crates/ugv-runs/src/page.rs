@@ -283,10 +283,10 @@ impl Comparison {
                 escape(&warning)
             );
         }
-        if !r.settings.is_empty() {
+        if r.show_settings() {
             page.push_str("<h3>Settings that differ</h3>\n");
             page.push_str(&table(&r.setting_table()));
-        } else if !r.settings_missing {
+        } else if r.settings.is_empty() && r.settings_given[0] > 0 {
             page.push_str("<p>No setting that is given differs.</p>\n");
         }
         page.push_str(&list(&r.facts()));

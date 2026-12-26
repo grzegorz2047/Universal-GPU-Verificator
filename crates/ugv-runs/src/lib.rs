@@ -25,7 +25,7 @@ mod text;
 
 pub use compare::{
     Bound, Comparison, EndReport, Extreme, FigureReport, Gaps, Judged, MarkReport, Pause, Report,
-    Row, RunReport, SettingReport, Steps, Stretch, compare, sort_by_settings,
+    Row, RunReport, SettingReport, Steps, Stretch, Used, compare, sort_by_settings,
 };
 pub use read::{Better, Figure, Kind, Run};
 pub use scatter::Basis;

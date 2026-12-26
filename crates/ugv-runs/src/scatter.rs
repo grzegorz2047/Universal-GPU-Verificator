@@ -53,6 +53,8 @@ pub(crate) struct Sides {
     pub limits: Averages,
     /// So many deviations of a single run. It is larger where fewer runs are known.
     pub factors: Averages,
+    /// How many runs of A and of B are known.
+    pub runs: Vec<[usize; 2]>,
 }
 
 /// Puts the runs of each side together, those of A and those of B.
@@ -102,6 +104,9 @@ pub(crate) fn between_runs(groups: &[Vec<&Averages>; 2]) -> Sides {
     Sides {
         means: [side(&groups[0]), side(&groups[1])],
         limits: limits.iter().map(|limit| Some(limit.as_ref()?.0)).collect(),
+        runs: (0..STEPS)
+            .map(|i| groups.each_ref().map(|group| known(group, i).len()))
+            .collect(),
         factors: limits.iter().map(|limit| Some(limit.as_ref()?.1)).collect(),
     }
 }
