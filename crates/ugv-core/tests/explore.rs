@@ -1001,6 +1001,49 @@ fn after_a_panic_the_code_can_have_a_destructor_that_calls_the_backend() {
 }
 
 thread_local! {
+    static AFTER: std::cell::RefCell<Option<After>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Belongs to a thread. When that ends, it takes the lock and calls the backend.
+struct After(Harness, Arc<Mutex<()>>, Arc<AtomicUsize>);
+
+impl Drop for After {
+    fn drop(&mut self) {
+        self.2.fetch_add(1, Ordering::SeqCst);
+        let held = locks::hold("l", &*self.1, || {
+            self.1.lock().unwrap_or_else(PoisonError::into_inner)
+        });
+        let _ = self.0.backend.signal(QueueId(0), 1);
+        drop(held);
+    }
+}
+
+/// On Windows, a thread that ends has a lock of the system, and without that, no thread of the next
+/// order could begin. So nothing of a thread may end after a panic in it.
+#[test]
+fn a_thread_that_panicked_does_not_end() {
+    let ended = Arc::new(AtomicUsize::new(0));
+    let count = ended.clone();
+    let ends = in_time(move || {
+        let lock = Arc::new(Mutex::new(()));
+        let act = move |harness: &Harness, input: &Input| {
+            let take = || lock.lock().unwrap_or_else(PoisonError::into_inner);
+            let _held = locks::hold("l", &*lock, take);
+            if *input == STEP {
+                let after = After(harness.clone(), lock.clone(), count.clone());
+                AFTER.with(|own| *own.borrow_mut() = Some(after));
+                panic!("the step panics");
+            }
+        };
+        let all = program(&[(1, created(1)), (1, STEP)], act).all();
+        all.into_iter().map(|ran| ran.end).collect::<Vec<_>>()
+    });
+    let panicked = |end: &End| matches!(end, End::Panicked { task: Some(1), .. });
+    assert!(ends.len() > 1 && ends.iter().all(panicked), "{ends:?}");
+    assert_eq!(ended.load(Ordering::SeqCst), 0);
+}
+
+thread_local! {
     /// What this thread has kept for itself.
     static OWN: std::cell::RefCell<Vec<Cached>> = const { std::cell::RefCell::new(Vec::new()) };
 }
@@ -1233,6 +1276,90 @@ fn whoever_gives_a_lock_back_lets_the_one_go_first_that_tries_to_get_it() {
         steps.any(|s| matches!(s.what, Did::Tried(_, false)))
     };
     assert!(all.iter().any(failed));
+}
+
+/// The same, but the others take both locks in the other order without an attempt. Then they do not
+/// try again: they wait. `givers` of the threads give the first lock back if they do not get the
+/// second one.
+fn some_give_way_to_one_that_waits(givers: u64) {
+    let all = in_time(move || {
+        let locks = Arc::new([(); 2].map(Mutex::new));
+        let act = move |harness: &Harness, input: &Input| {
+            let take = |i: usize| {
+                let name = ["a", "b"][i];
+                locks::hold(name, &locks[i], || locks[i].lock().unwrap())
+            };
+            if *input == STEP {
+                let _b = take(1);
+                let _a = take(0);
+                harness.points.hit("has both");
+                return;
+            }
+            loop {
+                let _a = take(0);
+                let try_lock = || locks[1].try_lock().ok();
+                if locks::try_hold("b", &locks[1], try_lock).is_some() {
+                    return;
+                }
+            }
+        };
+        let mut records = vec![(1, created(1)), (1, STEP)];
+        records.extend((1..givers).map(|n| (1, view(n + 1, n as u32 - 1, n))));
+        program(&records, act).up_to(2)
+    });
+    let ends: Vec<_> = all.iter().filter(|ran| ran.end != End::Finished).collect();
+    assert!(ends.is_empty(), "{:?}", ends[0].end);
+    let failed = |ran: &&Ran| {
+        let mut steps = ran.steps.iter();
+        steps.any(|s| matches!(s.what, Did::Tried(_, false)))
+    };
+    assert!(all.iter().filter(failed).count() > 1);
+}
+
+#[test]
+fn whoever_gives_a_lock_back_also_lets_the_one_go_first_that_waits_for_it() {
+    some_give_way_to_one_that_waits(1);
+}
+
+/// Two that give way must not let only each other go first.
+#[test]
+fn two_that_give_a_lock_back_both_let_the_third_one_go_first() {
+    some_give_way_to_one_that_waits(2);
+}
+
+/// The attempt of a fourth one that fails must not make the two forget whom they let go first.
+#[test]
+fn an_attempt_that_fails_does_not_change_who_goes_first() {
+    let all = in_time(|| {
+        let locks = Arc::new([(); 2].map(Mutex::new));
+        let act = move |harness: &Harness, input: &Input| {
+            let name = |i: usize| ["a", "b"][i];
+            let take = |i: usize| locks::hold(name(i), &locks[i], || locks[i].lock().unwrap());
+            let attempt = |i: usize| {
+                let try_lock = || locks[i].try_lock().ok();
+                locks::try_hold(name(i), &locks[i], try_lock)
+            };
+            match input {
+                Input::Maintenance => {
+                    let _b = take(1);
+                    let _a = take(0);
+                    harness.points.hit("has both");
+                }
+                Input::FirstUse {
+                    queue: QueueId(1), ..
+                } => while attempt(0).is_none() {},
+                _ => loop {
+                    let _a = take(0);
+                    if attempt(1).is_some() {
+                        return;
+                    }
+                },
+            }
+        };
+        let views = [(1, view(2, 0, 1)), (1, view(3, 1, 2))];
+        program(&[&[(1, created(1)), (1, STEP)], &views[..]].concat(), act).up_to(2)
+    });
+    assert!(all.iter().all(|ran| ran.end == End::Finished));
 }
 
 /// The books are looked at after the last call of a frame, and that can be on a thread that the

@@ -234,7 +234,7 @@ impl<'a> Runner<'a> {
                     crate::locks::watched_by(id);
                 }
                 if let Err(panic) = catch_unwind(AssertUnwindSafe(|| calls.work(me))) {
-                    calls.panicked(panic_message(&*panic));
+                    calls.stay_after(panic_message(&*panic));
                 }
             };
             let start = |name: String, what: Box<dyn FnOnce() + Send>| {

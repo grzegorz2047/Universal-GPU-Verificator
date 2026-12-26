@@ -114,8 +114,9 @@ struct Thread {
     moved: bool,
     /// Locks that it tried to take in this call and did not get.
     missed: BTreeSet<usize>,
-    /// Locks that it gave back while others were about to try them again. These go first.
-    owes: BTreeSet<usize>,
+    /// Locks that it gave back so that others can have them, with these other threads. They go first,
+    /// until they have got it.
+    owes: BTreeMap<usize, BTreeSet<usize>>,
     /// The lock that it is about to take or to try.
     next_lock: Option<usize>,
     /// All its calls are over, and it runs destructors. Windows holds a lock of its own meanwhile,
@@ -130,6 +131,8 @@ struct Lock {
     name: Arc<str>,
     thread: usize,
     shared: bool,
+    /// The thread has tried to take another one since, and did not get it.
+    in_vain: bool,
 }
 
 /// Which lock a call wants first, by the name of the lock.
@@ -232,7 +235,7 @@ impl Gate {
             held_up: false,
             moved: false,
             missed: BTreeSet::new(),
-            owes: BTreeSet::new(),
+            owes: BTreeMap::new(),
             next_lock: None,
             ends: false,
             last: Place::Begins,
@@ -376,17 +379,20 @@ impl Gate {
         }
     }
 
-    /// It would take a lock that it has just given back, although another one tries to get it. If it
-    /// did that each time, nobody would ever come further: that is how threads that take two locks
-    /// in another order, and let go of the first one if they do not get the second, stay out of a
-    /// deadlock.
+    /// It would take a lock that it has just given back, although another one tries to get it or
+    /// waits for it. If it did that each time, nobody would ever come further: that is how threads
+    /// that take two locks in another order, and let go of the first one if they do not get the
+    /// second, stay out of a deadlock.
     fn is_too_soon(s: &State, thread: usize) -> bool {
         let own = &s.threads[thread];
-        let Some(lock) = own.next_lock.filter(|lock| own.owes.contains(lock)) else {
+        let Some((lock, others)) = own.next_lock.and_then(|l| own.owes.get_key_value(&l)) else {
             return false;
         };
-        let mut others = s.threads.iter();
-        others.any(|t| matches!(t.at, At::Again(address, _) if address == lock))
+        let wants = |other: &usize| match &s.threads[*other].at {
+            At::Again(address, _) | At::Wants(address, _) => address == lock,
+            _ => false,
+        };
+        others.iter().any(wants)
     }
 
     /// It is ending and can go on, so there is nothing to choose.
@@ -995,6 +1001,14 @@ impl Gate {
         self.journal.add(Observed::End(stage));
     }
 
+    /// The code panicked in a call of this thread. It stays here, like those that are in the middle of
+    /// something. Its destructors could need what one of them has, and on Windows, no other thread
+    /// could begin meanwhile, also none of the next run.
+    pub fn stay_after(&self, message: String) -> ! {
+        self.panicked(message);
+        park();
+    }
+
     /// The code panicked on this thread.
     pub fn panicked(&self, message: String) {
         let me = self.me();
@@ -1116,12 +1130,21 @@ impl Announced {
     }
 
     fn take(&self, address: usize, name: Arc<str>, shared: bool) {
-        self.gate.lock().locks.push(Lock {
+        let mut s = self.gate.lock();
+        s.locks.push(Lock {
             address,
             name,
             thread: self.me,
             shared,
+            in_vain: false,
         });
+        for others in s
+            .threads
+            .iter_mut()
+            .filter_map(|t| t.owes.get_mut(&address))
+        {
+            others.remove(&self.me);
+        }
     }
 
     fn note(&self, what: Did) {
@@ -1178,15 +1201,14 @@ impl Watch for Announced {
             let message = self.gate.describe(&s, &message);
             self.gate.stop(&mut s, Err(message));
         }
-        // Whoever let this one go first has done so.
-        for thread in &mut s.threads {
-            thread.owes.remove(&lock);
-        }
-        let missed = &mut s.threads[self.me].missed;
+        let own = &mut s.threads[self.me];
         if taken {
-            missed.remove(&lock);
+            own.missed.remove(&lock);
         } else {
-            missed.insert(lock);
+            own.missed.insert(lock);
+            for held in s.locks.iter_mut().filter(|l| l.thread == self.me) {
+                held.in_vain = true;
+            }
         }
         drop(s);
         if taken {
@@ -1201,10 +1223,18 @@ impl Watch for Announced {
         };
         let own = |l: &Lock| l.address == lock && l.thread == self.me;
         if let Some(i) = s.locks.iter().rposition(own) {
-            let name = s.locks.remove(i).name;
-            let waits = |t: &Thread| matches!(t.at, At::Again(address, _) if address == lock);
-            if s.threads.iter().any(waits) {
-                s.threads[self.me].owes.insert(lock);
+            let Lock { name, in_vain, .. } = s.locks.remove(i);
+            let waits = |t: &Thread| match t.at {
+                At::Again(address, _) => address == lock,
+                // Then this one gives way. Otherwise it is an ordinary lock that both want.
+                At::Wants(address, _) => address == lock && in_vain,
+                _ => false,
+            };
+            let others = s.threads.iter().enumerate();
+            let others: Vec<usize> = others.filter(|(_, t)| waits(t)).map(|(i, _)| i).collect();
+            if !others.is_empty() {
+                let owes = &mut s.threads[self.me].owes;
+                owes.entry(lock).or_default().extend(others);
             }
             drop(s);
             self.note(Did::Gives(name));
