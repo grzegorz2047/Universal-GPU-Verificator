@@ -308,6 +308,12 @@ impl ForecastReport {
         for (i, run) in self.runs.iter().enumerate() {
             let (from, to) = run.covers;
             let end = match (&run.end, run.used_up) {
+                (_, Some(at)) if run.other_budget.is_some() => {
+                    format!("with the budget of this run, used up at {}", self.at(at))
+                }
+                (_, None) if run.other_budget.is_some() => {
+                    "with the budget of this run, not known to be used up".to_owned()
+                }
                 (_, Some(at)) => format!("used up at {}", self.at(at)),
                 (Some(end), None) => format!(
                     "not used up, so the budget lasts at least that long there; it ended: {end}"

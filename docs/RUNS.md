@@ -240,7 +240,8 @@ There are four additions:
 * **What is used and has no name** is what the parts leave over. Nothing has to be written for
   it. A part can also have parts that do not add up to it.
 * **A run without `used_up`** counts as one that ended for another reason, unless it reached the
-  limit. The budget lasted *at least* that long. The same goes for a run without an `end`.
+  limit. The budget lasted *at least* that long. The same goes for a run without an `end`. If the
+  file has `used_up`, that counts and not the limit.
 
 ### What an older `ugv` does with such a file
 
@@ -265,7 +266,7 @@ them, checks them, and does not use them.
 
    A change holds from the beginning of the run: `growth -50%` also takes away half of what the
    part has grown so far. This is arithmetic. A program that has more may also load more, and
-   then the change brings less.
+   then the change brings less. A part and a part of it cannot be changed together.
 4. **What this rests on:** the runs, how far each one goes, and those that were not used.
 
 `--json FILE` writes the same as data, and `--html FILE` a page with curves. The exit status is 0
@@ -284,7 +285,7 @@ much more is in use after each step.
 * **With earlier runs,** the forecast follows what they did at the same progress, on average. So
   a large scene is expected where they had it. If this run has grown faster or slower than they
   did, **half** of that difference goes on: some of it is chance. After the end of the last
-  earlier run, their usual rate and the whole difference go on.
+  earlier run, their usual rate goes on, and still half of the difference.
 * **Where earlier runs were used up** counts, too. The most likely end is between that place (the
   middle one, if there are several) and the end that this run points to by itself. After a quarter
   of the way there, the run itself counts for a quarter, after half of the way for a half.
@@ -292,17 +293,22 @@ much more is in use after each step.
   and how far off the rate can be because of that. If steps next to each other tend to be off in
   the same direction, two, four or five together show more scatter, and the largest counts. The
   interval ends at one and a half standard deviations to both sides. It gets wider with the
-  distance, and faster where no run has been.
+  distance: the longer the way, the more an error of the rate counts.
 * **If the program saves,** the steps from there on tell nothing about what it would like to have,
-  and are left out. No upper end is named then. It saves if a `saves` in the file says so. Without
-  that, the report says that it *seems* to save if less than a fifth of the budget is left up to
-  the end of the known part, at least four steps there took less than half of the usual, and the
-  parts still change.
-* **It cannot be said** if fewer than 10 values or 10 steps are known, if nothing grows, or if the end would be
-  more than ten times as far away as what is known.
+  and are left out. If it still does so at the end, no upper end is named. Only a `saves` in the
+  file says so; nothing is guessed. If a run grows more slowly while little is left, and there is no
+  `saves`, the report asks for one, and all numbers stay as they are.
+* **It cannot be said** if fewer than 10 values or 10 steps are known, if nothing grows, if the end
+  would be more than ten times as far away as what is known, or if the run already got further than
+  the whole interval.
 
-What is **without a name** is worked out only in lines that have a value for every part, if there
-are such lines. A part that is written less often makes it known less often, too.
+What is **without a name** is worked out only in lines that have a value for every part, if most
+lines are like that. A part that is written less often makes it known less often, too. If the
+figures are mostly in lines of their own, the values between two of them count instead.
+
+**If the budget of an earlier run had another size,** the report says so. What counts then is where
+that run reached the limit of *this* run. If it never did, it only lasted at least that long. If the
+limit is on a figure that does not count the budget, its end is not used.
 
 A run that was closed early is never taken for an end. It shows what comes as far as it goes, and
 that is all. Earlier runs whose `settings` differ are named and not used, unless `--mix-settings`

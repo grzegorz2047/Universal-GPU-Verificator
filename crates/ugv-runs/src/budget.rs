@@ -17,15 +17,11 @@ const AT_ONCE: f64 = 8.0;
 /// If more steps than this part of all are like that, it is how the figure grows.
 const RARE: f64 = 0.15;
 
-/// The program can be saving if less than this part of the budget is free.
+/// It is told if a run grows slower than this part of the usual, for so many steps, while less than
+/// this part of the budget is left.
+const SLOW: f64 = 0.5;
+const SLOW_STEPS: usize = 4;
 const LOW: f64 = 0.2;
-
-/// It is saving if it grows slower than this part of the usual, for so many steps.
-const FLAT: f64 = 0.5;
-/// Its parts still change if they do so by this part of the usual growth. Otherwise it may only
-/// have nothing to do.
-const MOVES: f64 = 0.05;
-const FLAT_STEPS: usize = 4;
 
 /// Parts may be larger than their whole by this part of the budget, as not all figures are
 /// measured at the same moment.
@@ -42,10 +38,14 @@ pub(crate) struct Seen<'a> {
     pub parts: Vec<Part>,
     /// How far the limit is exceeded. The budget is used up when this reaches 0.
     pub over: Curve,
-    /// Where the budget was used up.
+    /// Where the budget was used up. With another budget, this is where it would have been.
     pub used_up: Option<f64>,
-    /// The free amount or other figure at the end of a run that was used up before its limit.
+    /// How far away the limit was when the file says that the budget was used up.
     pub before_limit: Option<f64>,
+    /// Where the limit was reached, although the file says that the budget was not used up.
+    pub not_the_limit: Option<f64>,
+    /// How large its budget was, if that was not the one that is asked about.
+    pub other_budget: Option<f64>,
 }
 
 /// A part of the budget, or what has no name.
@@ -69,22 +69,46 @@ fn worked_out(series: &Series, value: impl Fn(&Sample, f64) -> Option<f64>) -> S
 }
 
 /// What the parts leave over of their whole, against the time. Only lines with all of them count,
-/// if there are any: between two values of a part, it could have been anything.
+/// as between two values of a part, it could have been anything. Nothing if most lines do not have
+/// all of them.
 fn rest(run: &Run, whole: &Series, parts: &[&Series]) -> Option<Curve> {
-    let at = |part: &Series, line: usize| {
-        let place = part
-            .samples
-            .binary_search_by_key(&line, |sample| sample.line);
-        part.samples[place.ok()?].value
-    };
-    let mut rest = worked_out(whole, |sample, v| {
-        let mut parts = parts.iter().map(|part| at(part, sample.line));
-        parts.try_fold(v, |rest, part| Some(rest - part?))
-    });
-    rest.samples.retain(|sample| sample.value.is_some());
-    if rest.samples.is_empty() {
+    let mut rest = Vec::new();
+    let mut passed = vec![0; parts.len()];
+    for sample in &whole.samples {
+        let place = |sample: &Sample| (sample.t, sample.line);
+        // A `null` is a gap, also in a line of its own.
+        let mut gap = sample.value.is_none();
+        let mut left = sample.value;
+        for (part, passed) in parts.iter().zip(&mut passed) {
+            let mut here = None;
+            while let Some(next) = part.samples.get(*passed) {
+                if place(next) > place(sample) {
+                    break;
+                }
+                gap |= next.value.is_none();
+                here = next.value.filter(|_| next.line == sample.line);
+                *passed += 1;
+            }
+            left = left.zip(here).map(|(left, part)| left - part);
+        }
+        let lines = [gap.then_some(None), left.map(Some)];
+        rest.extend(
+            lines
+                .into_iter()
+                .flatten()
+                .map(|value| Sample { value, ..*sample }),
+        );
+    }
+    let count = |samples: &[Sample]| samples.iter().filter(|s| s.value.is_some()).count();
+    let rarest = parts.iter().map(|part| count(&part.samples)).min();
+    let all = count(&whole.samples).min(rarest.unwrap_or(usize::MAX));
+    if count(&rest) == 0 || 2 * count(&rest) < all {
         return None;
     }
+    let rest = Series {
+        samples: rest,
+        ..Series::default()
+    };
     // Some parts may be written so rarely that their usual distance is what counts.
     let curve = Curve::of_time(&rest, None);
     let longer = run.known_for.filter(|known_for| *known_for > curve.usual);
@@ -95,7 +119,7 @@ fn rest(run: &Run, whole: &Series, parts: &[&Series]) -> Option<Curve> {
     })
 }
 
-/// The same with values between two samples, if no lines have all of them.
+/// The same with values between two samples, if most lines do not have all of them.
 fn rest_between(run: &Run, whole: &Series, parts: &[&Series]) -> Curve {
     let parts: Vec<Curve> = parts
         .iter()
@@ -116,6 +140,25 @@ fn parts_of<'a>(run: &'a Run, of: &str) -> Vec<&'a Series> {
     parts
         .filter(|series| series.about.part_of.as_deref() == Some(of))
         .collect()
+}
+
+/// Whether a part is inside of another one, however deep.
+pub(crate) fn inside(run: &Run, part: &str, whole: &str) -> bool {
+    let of = |name: &str| run.figures.get(name)?.about.part_of.as_deref();
+    std::iter::successors(of(part), |name| of(name)).any(|name| name == whole)
+}
+
+/// How large the budget is at the beginning and at the end.
+pub(crate) fn whole(run: &Run, budget: &Budget) -> Option<(f64, f64)> {
+    match &budget.whole {
+        Whole::Number(whole) => Some((*whole, *whole)),
+        Whole::Figure(name) => {
+            let samples = run.figures.get(name)?.samples.iter();
+            let mut known = samples.filter_map(|sample| sample.value);
+            let first = known.next()?;
+            Some((first, known.next_back().unwrap_or(first)))
+        }
+    }
 }
 
 /// Whether two figures change and always have the same values.
@@ -165,11 +208,13 @@ pub(crate) fn falls(run: &Run, budget: &Budget, limit: &Limit) -> Result<bool, S
 }
 
 impl<'a> Seen<'a> {
+    /// `asked` is how large the budget is that is asked about, at the beginning.
     pub fn new(
         run: &'a Run,
         budget: &Budget,
         limit: Option<&Limit>,
         axis: &str,
+        asked: Option<f64>,
     ) -> Result<Self, String> {
         let progress = Progress::new(run, axis)?;
         let file = &run.file;
@@ -181,6 +226,12 @@ impl<'a> Seen<'a> {
             series.ok_or_else(|| format!("{file}: `{name}` has no values"))
         };
         let of_time = |series: &Series| Curve::of_time(series, run.known_for);
+        let own = self::whole(run, budget).map(|(first, _)| first);
+        let other_budget = own.filter(|own| asked.is_some_and(|asked| asked != *own));
+        // With the budget that is asked about, so much more would have been free.
+        let more = other_budget
+            .zip(asked)
+            .map_or(0.0, |(own, asked)| asked - own);
         let counted = series(&budget.figure)?;
         let whole = match &budget.whole {
             Whole::Number(_) => None,
@@ -198,16 +249,22 @@ impl<'a> Seen<'a> {
             }
         });
         let over = match limit {
-            None if budget.free => worked_out(counted, |_, v| Some(-v)),
-            None => worked_out(counted, |sample, v| Some(v - whole(sample)?)),
+            None if budget.free => worked_out(counted, |_, v| Some(-v - more)),
+            None => worked_out(counted, |sample, v| Some(v - whole(sample)? - more)),
             Some(limit) => {
                 let sign = if falls(run, budget, limit)? {
                     -1.0
                 } else {
                     1.0
                 };
+                // What is used is compared with the limit itself.
+                let more = if budget.free && limit.figure == budget.figure {
+                    more
+                } else {
+                    0.0
+                };
                 worked_out(series(&limit.figure)?, |_, v| {
-                    Some((v - limit.value) * sign)
+                    Some((v - limit.value) * sign - more)
                 })
             }
         };
@@ -240,27 +297,28 @@ impl<'a> Seen<'a> {
             .iter()
             .find(|point| point.y >= 0.0)
             .map(|point| point.x);
-        let mut seen = Self {
+        let last = over.points.iter().rev().find(|point| !point.y.is_nan());
+        let left = last.map(|last| -last.y);
+        let on_budget = limit.is_none_or(|limit| limit.figure == budget.figure);
+        // The file knows best how the run ended, but only for its own budget.
+        let says = run.used_up.filter(|_| other_budget.is_none());
+        let used_up = match says {
+            Some(true) => Some(progress.last),
+            Some(false) => None,
+            None => reached.filter(|_| other_budget.is_none() || on_budget),
+        };
+        Ok(Self {
             run,
+            before_limit: left.filter(|_| says == Some(true)),
+            not_the_limit: reached.filter(|_| says == Some(false)),
             in_use,
             used,
             parts,
             over,
-            used_up: reached,
-            before_limit: None,
+            used_up,
+            other_budget,
             progress,
-        };
-        if reached.is_none() && run.used_up == Some(true) {
-            let last = seen
-                .over
-                .points
-                .iter()
-                .rev()
-                .find(|point| !point.y.is_nan());
-            seen.before_limit = last.map(|last| -last.y);
-            seen.used_up = Some(seen.progress.last);
-        }
-        Ok(seen)
+        })
     }
 
     /// How much more or less is in use from one sample to the next.
@@ -284,7 +342,8 @@ impl<'a> Seen<'a> {
         let mut wholes: Vec<String> = of.collect::<BTreeSet<_>>().into_iter().collect();
         wholes.insert(0, BUDGET.to_owned());
         for of in wholes {
-            let whole_figure = self.run.figures.get(&of).unwrap_or(&self.in_use);
+            let figure = self.run.figures.get(&of).filter(|_| of != BUDGET);
+            let whole_figure = figure.unwrap_or(&self.in_use);
             let parts = parts_of(self.run, &of);
             // Values of the same moment can be compared one by one, others only on average.
             let exact = rest(self.run, whole_figure, &parts);
@@ -328,12 +387,7 @@ impl<'a> Seen<'a> {
         for (i, (a, first)) in parts.iter().enumerate() {
             for (b, second) in &parts[i + 1..] {
                 // A part of a part may be all of it.
-                let inside = [(first, b), (second, a)];
-                if !inside
-                    .iter()
-                    .any(|(s, name)| s.about.part_of.as_ref() == Some(**name))
-                    && the_same(first, second)
-                {
+                if !inside(self.run, a, b) && !inside(self.run, b, a) && the_same(first, second) {
                     wrong.push(Wrong::Twice((*a).clone(), (*b).clone()));
                 }
             }
@@ -361,35 +415,22 @@ impl<'a> Seen<'a> {
         saving
     }
 
-    /// Where the program seems to save: little is free until the end, and it hardly grows, while
-    /// its parts still change.
-    pub fn flat(&self, whole: f64, grid: &Grid) -> Option<f64> {
+    /// From where on it grows more slowly until the end, while little is left.
+    pub fn slower(&self, whole: f64, grid: &Grid) -> Option<f64> {
+        let steps = grid.steps(&self.over);
         let left = |i: usize| self.over.at(grid.edge(i)).map(|over| -over);
         let last = (0..=grid.count).rev().find(|i| left(*i).is_some())?;
-        let low = (0..=last)
-            .rev()
-            .take_while(|i| left(*i).is_none_or(|left| left <= whole * LOW));
-        let low = low.last()?;
-        let steps = grid.steps(&self.over);
-        let parts: Vec<Steps> = self.top().map(|part| grid.steps(&part.curve)).collect();
-        (low..last)
-            .find(|from| {
-                let (Some(before), Some(after)) = (left(*from), left(last)) else {
-                    return false;
-                };
-                let count = (last - from) as f64;
-                let usual = usual(&steps[..*from]);
-                let Some(usual) = usual.filter(|usual| *usual > 0.0 && last - from >= FLAT_STEPS)
-                else {
-                    return false;
-                };
-                let moved = parts
-                    .iter()
-                    .flat_map(|part| part[*from..last].iter().flatten());
-                let moved: f64 = moved.map(|step| step.abs()).sum();
-                (before - after) / count < usual * FLAT && moved > usual * count * MOVES
-            })
-            .map(|from| grid.edge(from))
+        let slower = |from: &usize| {
+            let little = (*from..=last).all(|i| left(i).is_none_or(|left| left <= whole * LOW));
+            let took = left(*from).zip(left(last)).map(|(from, last)| from - last);
+            let usual = usual(&steps[..*from]).map(|usual| usual * (last - from) as f64);
+            little
+                && took
+                    .zip(usual)
+                    .is_some_and(|(took, usual)| took < usual * SLOW)
+        };
+        let from = (0..=last.checked_sub(SLOW_STEPS)?).find(slower);
+        from.map(|from| grid.edge(from))
     }
 }
 

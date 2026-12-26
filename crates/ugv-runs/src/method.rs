@@ -1,6 +1,6 @@
 //! The method of the forecast: what a part took, and how the run goes on. docs/RUNS.md explains it.
 
-use crate::budget::{CELLS, FEWEST, Grid, Seen, Steps, at_once, usual};
+use crate::budget::{self, CELLS, FEWEST, Grid, Seen, Steps, at_once, usual};
 use crate::curve::Curve;
 use crate::forecast::{Highest, PartReport, StepReport};
 
@@ -8,14 +8,14 @@ use crate::forecast::{Highest, PartReport, StepReport};
 /// 1.3 would hold in 80 of 100 cases, but how much the steps scatter is an estimate, too.
 const DEVIATIONS: f64 = 1.5;
 
-/// If earlier runs show what comes, this part of the difference to them goes on.
+/// With earlier runs, this part of the difference to them goes on, also after their end.
 const GOES_ON: f64 = 0.5;
 
 /// A line is made longer by up to so many times what is known.
 pub(crate) const LONGER: usize = 10;
 
 /// Nor is it followed any further with earlier runs, in steps.
-pub(crate) const MOST_STEPS: usize = 100 * CELLS;
+const MOST_STEPS: usize = 100 * CELLS;
 
 /// How far the limit is exceeded from the end of the known part on.
 pub(crate) struct Path {
@@ -23,6 +23,9 @@ pub(crate) struct Path {
     pub over: Vec<f64>,
     /// How far this can be off.
     pub wide: Vec<f64>,
+    /// How many steps of this run are known in earlier runs, too, and whether these show what comes.
+    pub shared: usize,
+    pub shown: bool,
 }
 
 impl Path {
@@ -158,7 +161,8 @@ pub(crate) fn path(
         .iter()
         .zip(&others)
         .filter(|(own, other)| own.is_some() && other.is_some());
-    let shown = others[CELLS..].iter().any(Option::is_some) && both.count() >= FEWEST;
+    let shared = both.count();
+    let shown = others[CELLS..].iter().any(Option::is_some) && shared >= FEWEST;
     let mut beyond = 0.0;
     if shown {
         let growing = steps.into_iter().zip(&saving[1..]);
@@ -182,24 +186,30 @@ pub(crate) fn path(
     let count = apart.iter().flatten().count() as f64;
     let goes_on = if shown { GOES_ON } else { 1.0 };
 
-    let last = own.over.averages_of(end - grid.wide / 2.0, end, 1)[0];
-    let slope = known.iter().flatten().sum::<f64>() / known.iter().flatten().count() as f64;
+    // The average of the last half step scatters less than the last value, and is a quarter of a
+    // step behind. It says nothing if something was taken at once there.
     let now = own.over.points.last().map_or(0.0, |point| point.y);
-    let mut over = last.map_or(now, |last| last + slope / 4.0);
+    let average = own.over.averages_of(end - grid.wide / 2.0, end, 1)[0];
+    let average = average.filter(|_| !at_once(&known)[CELLS - 1]);
+    let own_usual = budget::usual(&known).unwrap_or(0.0);
+    let start = average.map(|average| average + own_usual / 4.0);
+    // The limit is not reached yet, whatever the average says.
+    let mut over = start.filter(|start| *start < 0.0).unwrap_or(now);
     let mut path = Path {
         at: vec![end],
         over: vec![over],
         wide: vec![0.0],
+        shared,
+        shown,
     };
-    // How far the usual step is taken on. An error of it counts as often.
-    let mut far = 0.0;
     for i in CELLS..others.len().max(CELLS * (1 + LONGER)) {
         let other = others.get(i).copied().flatten();
         over += other.unwrap_or(beyond) + goes_on * usual;
-        far += if other.is_some() { goes_on } else { 1.0 };
         path.at.push(grid.edge(i + 1));
         path.over.push(over);
         let steps = (i + 1 - CELLS) as f64;
+        // An error of the usual step counts as often as it is taken on.
+        let far = goes_on * steps;
         path.wide
             .push(DEVIATIONS * (variance * (steps + far * far / count)).sqrt());
     }

@@ -53,6 +53,7 @@ pub struct Figure {
 
 /// The name of the budget for its parts.
 pub(crate) const BUDGET: &str = "budget";
+const THE_BUDGET: &str = "`budget` is the budget itself and no name for a figure";
 
 /// What a file says about its budget.
 #[derive(Clone, Debug)]
@@ -205,7 +206,7 @@ fn budget(
             .map(|(_, about)| about)
     };
     if about(BUDGET).is_some() {
-        return Err("`budget` is the budget itself and no name for a figure".to_owned());
+        return Err(THE_BUDGET.to_owned());
     }
     let mut counted = vec![&figure];
     if let Whole::Figure(name) = &whole {
@@ -518,6 +519,7 @@ fn lines(bytes: &[u8], names: &mut Names) -> Result<(Vec<Head>, Vec<Part>, bool)
             latest = t;
         }
         latest = latest.max(t);
+        let has_budget = heads[part.head].budget.is_some();
         let mut add = |what| {
             part.entries.push(Entry {
                 line: number,
@@ -528,6 +530,9 @@ fn lines(bytes: &[u8], names: &mut Names) -> Result<(Vec<Head>, Vec<Part>, bool)
         for (name, value) in line.values.unwrap_or_default().0 {
             if name == "time" {
                 return Err(error("`time` is the time itself and no name for a figure"));
+            }
+            if name == BUDGET && has_budget {
+                return Err(error(THE_BUDGET));
             }
             if value.is_some_and(|value| value.abs() > LARGEST) {
                 return Err(error(&format!(

@@ -1,10 +1,10 @@
 //! Where a budget goes, when it is used up, and what a change would bring.
 
-use crate::budget::{CELLS, FEWEST, Grid, Part, Seen, Wrong};
+use crate::budget::{CELLS, FEWEST, Grid, Part, Seen, Wrong, inside, whole};
 use crate::compare::TIME;
-use crate::curve::Curve;
-use crate::method::{LONGER, MOST_STEPS, Path, counted, part, path, values};
-use crate::read::{Budget, Limit, Run, Whole};
+use crate::curve::{Curve, Point};
+use crate::method::{LONGER, Path, counted, part, path, values};
+use crate::read::{Limit, Run, Whole};
 use crate::text::{one_without_settings, place, short};
 use serde::Serialize;
 
@@ -20,6 +20,10 @@ const NEAR: f64 = 3.0;
 
 /// So many parts are looked at first.
 const LARGEST: usize = 3;
+
+/// If a part is known in less than this share of the steps of the whole, the parts say nothing about
+/// the rate of the whole.
+const ALMOST: f64 = 0.9;
 
 /// What the smallest part of all growth is that is worth a warning.
 const SMALL: f64 = 0.01;
@@ -131,7 +135,7 @@ pub struct ForecastReport {
     pub parts: Vec<PartReport>,
     /// All that is in use.
     pub together: PartReport,
-    /// From where on the program saves.
+    /// From where on the program saves until the end of the file.
     pub saving: Option<Saving>,
     /// When the budget is used up.
     pub end: End,
@@ -184,13 +188,11 @@ pub struct StepReport {
     pub size: f64,
 }
 
-/// The program needs less than it would like to.
+/// The file says that the program needs less than it would like to.
 #[derive(Clone, Debug, Serialize)]
 pub struct Saving {
     /// From where on.
     pub from: f64,
-    /// Whether the file says so. Otherwise it only looks like that.
-    pub marked: bool,
 }
 
 /// When the budget is used up.
@@ -232,8 +234,10 @@ pub struct Basis {
     pub file: String,
     /// The part of the axis that it covers.
     pub covers: (f64, f64),
-    /// Where its budget was used up.
+    /// Where its budget was used up. With another budget, this is where it would have been.
     pub used_up: Option<f64>,
+    /// How large its budget was, if that was not the one of this run.
+    pub other_budget: Option<f64>,
     /// Why it ended.
     pub end: Option<String>,
     /// From where on it saved until its end.
@@ -318,19 +322,6 @@ fn unit(run: &Run, figure: &str) -> Option<String> {
     run.figures.get(figure)?.about.unit.clone()
 }
 
-/// How large the budget is at the beginning and at the end.
-fn whole(run: &Run, budget: &Budget) -> Option<(f64, f64)> {
-    match &budget.whole {
-        Whole::Number(whole) => Some((*whole, *whole)),
-        Whole::Figure(name) => {
-            let samples = run.figures.get(name)?.samples.iter();
-            let mut known = samples.filter_map(|sample| sample.value);
-            let first = known.next()?;
-            Some((first, known.next_back().unwrap_or(first)))
-        }
-    }
-}
-
 /// Everything that an end is worked out from.
 struct Asked<'a> {
     seen: Seen<'a>,
@@ -338,11 +329,12 @@ struct Asked<'a> {
     parts: Vec<PartReport>,
     /// Where the known part begins and ends.
     known: (f64, f64),
-    /// How far any run got.
+    /// How far earlier runs show what comes.
     seen_to: f64,
     /// The figure that the limit is on, if that is not what counts the budget.
     other_limit: Option<String>,
-    saves: bool,
+    /// Where this run was saving.
+    saving: Vec<(f64, f64)>,
     by_time: bool,
 }
 
@@ -355,11 +347,40 @@ impl Asked<'_> {
         (took > 0.0).then_some((progress.last - progress.first) / took)
     }
 
+    /// How much of the way up to here is growth, and was not taken while the program saved.
+    fn grew_for(&self, at: f64) -> f64 {
+        let (first, last) = self.known;
+        let saved = self.saving.iter().map(|(from, to)| {
+            let (from, to) = (from.max(first), to.min(last).min(at));
+            (to - from).max(0.0)
+        });
+        at - first - saved.sum::<f64>()
+    }
+
     /// Where the limit is reached if `more` is in use.
     fn end(&self, more: &dyn Fn(f64) -> f64) -> End {
-        let more = |at: f64| more(at) + self.seen.before_limit.unwrap_or(0.0);
-        let mut points = self.seen.over.points.iter();
-        let reached = points.find(|point| point.y + more(point.x) >= 0.0);
+        let got_to = self.seen.progress.last;
+        // With what is in use now, or less, the run got as far as it did.
+        let got_to = if more(got_to) <= 0.0 {
+            got_to
+        } else {
+            self.known.1
+        };
+        let before = self.seen.before_limit.unwrap_or(0.0);
+        // What the run survived is not its end.
+        let survived_to = self.seen.used_up.unwrap_or(f64::INFINITY);
+        let points = || self.seen.over.points.iter();
+        let survived = |point: &&Point| point.y + before >= 0.0 && point.x < survived_to;
+        let last = points().rfind(|point| !point.y.is_nan());
+        if self.seen.used_up.is_none() && last.is_some_and(|last| survived(&last)) {
+            return End::unknown(
+                "the limit is reached at the end of the run, but the file says that the budget \
+                 was not used up"
+                    .to_owned(),
+            );
+        }
+        let more = |at: f64| more(at) + before;
+        let reached = points().find(|p| p.y + more(p.x) >= 0.0 && !survived(p));
         if let Some(point) = reached {
             let at = Some(point.x);
             return End {
@@ -382,14 +403,24 @@ impl Asked<'_> {
             });
         };
         let likely = path.end(0.0, &more);
+        let saves = self.saving.last().is_some_and(|(_, to)| to.is_infinite());
+        let to = path.end(-1.0, &more).filter(|_| !saves);
+        if to.is_some_and(|to| to < got_to) {
+            return End::unknown(
+                "this run got further than to where the budget would be used up, but how much is \
+                 in use is not known for its last part"
+                    .to_owned(),
+            );
+        }
+        let likely = likely.map(|likely| likely.max(got_to));
         let seconds = likely.zip(self.speed()).filter(|_| !self.by_time);
         End {
             reached: false,
             likely,
-            from: Some(from),
-            to: path.end(-1.0, &more).filter(|_| !self.saves),
+            from: Some(from.max(got_to)),
+            to,
             line_from: Some(self.seen_to),
-            seconds: seconds.map(|(likely, speed)| (likely - self.known.1) / speed),
+            seconds: seconds.map(|(likely, speed)| (likely - got_to) / speed),
             why: None,
         }
     }
@@ -426,10 +457,22 @@ impl Asked<'_> {
                 "the limit is on `{name}`, and nobody knows how it depends on the parts"
             ));
         }
+        for (i, a) in changes.iter().enumerate() {
+            for b in &changes[i + 1..] {
+                for (part, whole) in [(a, b), (b, a)] {
+                    if inside(self.seen.run, &part.name, &whole.name) {
+                        unknown = Some(format!(
+                            "{} is a part of {}, so nobody knows how much both take away together",
+                            part.name, whole.name
+                        ));
+                    }
+                }
+            }
+        }
         let more = |at: f64| {
             let each = found.iter().map(|(by, rate)| match by {
                 By::Amount(amount) => *amount,
-                By::Growth(percent) => rate * percent / 100.0 * (at - self.known.0),
+                By::Growth(percent) => rate * percent / 100.0 * self.grew_for(at),
             });
             each.sum()
         };
@@ -456,28 +499,28 @@ impl End {
 fn warnings(
     runs: &[Seen<'_>],
     grid: &Grid,
-    whole: Option<f64>,
+    whole: Option<(f64, f64)>,
+    other_limit: bool,
     saving: Option<&Saving>,
+    slower: Option<f64>,
     at: &dyn Fn(f64) -> String,
 ) -> Vec<String> {
     let mut warnings = Vec::new();
     if let Some(saving) = saving {
-        let (saves, why) = if saving.marked {
-            ("saves", "")
-        } else {
-            (
-                "seems to save",
-                ": little is left, and it takes less than half of what is usual, while its parts \
-                 still change",
-            )
-        };
         warnings.push(format!(
-            "The program {saves} from {} on{why}. What happens there does not count as its \
-             growth, and nobody knows how long it can do so: no upper end is named.",
+            "The program saves from {} on. What happens there does not count as its growth, and \
+             nobody knows how long it can do so: no upper end is named.",
             at(saving.from)
         ));
     }
-    let wrong = whole.map(|whole| runs[0].wrong(whole, grid));
+    if let Some(from) = slower {
+        warnings.push(format!(
+            "It grows more slowly since {}. If it saves there, mark it with `saves`.",
+            at(from)
+        ));
+    }
+    let whole_now = whole.filter(|_| grid.wide > 0.0).map(|(_, whole)| whole);
+    let wrong = whole_now.map(|whole| runs[0].wrong(whole, grid));
     warnings.extend(wrong.into_iter().flatten().map(|wrong| match wrong {
         Wrong::Larger { of, at: from, by } => format!(
             "The parts of {} are larger than it, first at {} and by up to {}. Something is \
@@ -491,6 +534,27 @@ fn warnings(
         ),
     }));
     for run in runs {
+        if let Some((own, (asked, _))) = run.other_budget.zip(whole) {
+            warnings.push(format!(
+                "{} had a budget of {}, and this run has {}. {}",
+                run.run.file,
+                short(own),
+                short(asked),
+                if other_limit {
+                    "Where it was used up does not count."
+                } else {
+                    "What counts is where it reached the limit of this run."
+                }
+            ));
+        }
+        if let Some(reached) = run.not_the_limit {
+            warnings.push(format!(
+                "{} reached the limit at {}, but says that the budget was not used up. If that is \
+                 usual, give another limit with --used-up-at.",
+                run.run.file,
+                at(reached)
+            ));
+        }
         let left = run.before_limit;
         if let Some(left) = left.filter(|left| *left > run.usual_change() * NEAR) {
             warnings.push(format!(
@@ -523,7 +587,8 @@ pub fn forecast(runs: &[Run], options: &ForecastOptions) -> Result<Forecast, Str
     let limit = options.used_up_at.as_ref().or(budget.used_up_at.as_ref());
     let earlier = by_settings(own, others, options.mix_settings);
     // This run is the first one.
-    let mut seen = vec![Seen::new(own, budget, limit, axis)?];
+    let mut seen = vec![Seen::new(own, budget, limit, axis, None)?];
+    let whole = whole(own, budget);
     for run in earlier.runs {
         let its = run.budget.as_ref().unwrap_or(budget);
         for (name, other) in [(axis, axis), (&budget.figure, &its.figure)] {
@@ -534,7 +599,13 @@ pub fn forecast(runs: &[Run], options: &ForecastOptions) -> Result<Forecast, Str
                 ));
             }
         }
-        seen.push(Seen::new(run, its, limit, axis)?);
+        seen.push(Seen::new(
+            run,
+            its,
+            limit,
+            axis,
+            whole.map(|(first, _)| first),
+        )?);
     }
     let points = &seen[0].over.points;
     let (Some(first), Some(last)) = (points.first(), points.last()) else {
@@ -549,37 +620,21 @@ pub fn forecast(runs: &[Run], options: &ForecastOptions) -> Result<Forecast, Str
         count: CELLS,
     };
     let enough = grid.wide > 0.0;
-    let whole = whole(own, budget);
     // Otherwise what is over the limit is what is used, but for a constant.
     let other_limit = limit.map(|limit| &limit.figure);
     let other_limit = other_limit
         .filter(|figure| **figure != budget.figure)
         .cloned();
 
-    // Where each run was saving.
-    let saving = seen.iter().map(|run| -> Vec<(f64, f64)> {
-        let mut saving = run.marked();
-        let to = run.over.points.last().map_or(known.1, |last| last.x);
-        let count = ((to - known.0) / grid.wide).floor().min(MOST_STEPS as f64) as usize;
-        if let Some((_, whole)) = whole
-            && other_limit.is_none()
-            && enough
-            && saving.is_empty()
-        {
-            let from = run.flat(whole, &Grid { count, ..grid });
-            saving.extend(from.map(|from| (from, f64::INFINITY)));
-        }
-        saving
-    });
-    let saving: Vec<Vec<(f64, f64)>> = saving.collect();
+    let saving: Vec<Vec<(f64, f64)>> = seen.iter().map(Seen::marked).collect();
     let until_the_end = |saving: &Vec<(f64, f64)>| {
         let last = saving.last().filter(|(_, to)| to.is_infinite());
         last.map(|(from, _)| *from)
     };
-    let now = until_the_end(&saving[0]).map(|from| Saving {
-        from,
-        marked: !seen[0].marked().is_empty(),
-    });
+    let now = until_the_end(&saving[0]).map(|from| Saving { from });
+    // Only a hint. It changes no number.
+    let slower = whole.filter(|_| enough && other_limit.is_none() && own.saves.is_empty());
+    let slower = slower.and_then(|(_, whole)| seen[0].slower(whole, &grid));
 
     // A part can be written less often than the run, and says something all the same.
     let tells_rates = enough && values(&seen[0].over) >= FEWEST;
@@ -599,8 +654,13 @@ pub fn forecast(runs: &[Run], options: &ForecastOptions) -> Result<Forecast, Str
     let parts: Vec<PartReport> = order.iter().map(|(part, _)| part.clone()).collect();
     let first = || parts.iter().filter(|part| part.part_of.is_none());
     let mut together = part(&seen[0].used, &grid, &saving[0], tells_rates);
-    // The parts add up to the whole.
-    let rate: Option<f64> = first().map(|part| part.rate).sum();
+    // The parts add up to the whole, if they are known where it is.
+    let steps = |curve: &Curve| grid.steps(curve).iter().flatten().count() as f64;
+    let enough_of = ALMOST * steps(&seen[0].used);
+    let complete = seen[0].top().all(|part| steps(&part.curve) >= enough_of);
+    let rate = first()
+        .map(|part| part.rate.filter(|_| complete))
+        .sum::<Option<f64>>();
     if let Some((rate, grown)) = rate.zip(together.rate) {
         let wide = grid.wide * counted(&grid, &saving[0]);
         together.once = together.once.map(|once| once + (grown - rate) * wide);
@@ -616,7 +676,13 @@ pub fn forecast(runs: &[Run], options: &ForecastOptions) -> Result<Forecast, Str
             together.rate.filter(|_| fixed),
         )
     } else {
-        Err("the progress never changes in this run".to_owned())
+        let progress = &seen[0].progress;
+        Err(if progress.first == progress.last {
+            "the progress never changes in this run"
+        } else {
+            "how much of the budget is left is known at only one place"
+        }
+        .to_owned())
     };
 
     let axis_unit = if axis == TIME {
@@ -639,12 +705,32 @@ pub fn forecast(runs: &[Run], options: &ForecastOptions) -> Result<Forecast, Str
     }
     all_warnings.extend(earlier.warnings);
     let at = |at: f64| place(at, known, axis_unit.as_deref());
-    let whole_now = whole.map(|(_, whole)| whole).filter(|_| enough);
-    all_warnings.extend(warnings(&seen, &grid, whole_now, now.as_ref(), &at));
+    let others = other_limit.is_some();
+    all_warnings.extend(warnings(
+        &seen,
+        &grid,
+        whole,
+        others,
+        now.as_ref(),
+        slower,
+        &at,
+    ));
+    let path_of = path.as_ref().ok();
+    let shown = path_of.is_some_and(|path| path.shown);
+    if let Some(shared) = path_of.map(|path| path.shared)
+        && shared < FEWEST
+        && seen.len() > 1
+    {
+        all_warnings.push(format!(
+            "The earlier runs are not used to say when it is used up: they share only {shared} of \
+             {CELLS} equal steps with this run, and it takes {FEWEST}."
+        ));
+    }
     let basis = seen.iter().zip(&saving).map(|(run, saving)| Basis {
         file: run.run.file.clone(),
         covers: (run.progress.first, run.progress.last),
         used_up: run.used_up,
+        other_budget: run.other_budget,
         end: run.run.end.clone(),
         saves_from: until_the_end(saving),
     });
@@ -660,13 +746,13 @@ pub fn forecast(runs: &[Run], options: &ForecastOptions) -> Result<Forecast, Str
         seen_to: seen
             .iter()
             .map(|run| run.progress.last)
-            .fold(known.1, f64::max),
+            .fold(known.1, |a, b| if shown { a.max(b) } else { a }),
+        saving: saving[0].clone(),
         seen: seen.swap_remove(0),
         path,
         parts,
         known,
         other_limit,
-        saves: now.is_some(),
         by_time: axis == TIME,
     };
     let mut end = asked.end(&|_| 0.0);
