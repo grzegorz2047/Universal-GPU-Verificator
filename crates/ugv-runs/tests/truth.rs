@@ -12,8 +12,6 @@ use ugv_runs::{Comparison, FigureReport, Run, compare};
 const RUNS: [usize; 4] = [1, 2, 3, 5];
 /// The place of 3 in `RUNS`: what `docs/RUNS.md` calls a good beginning.
 const THREE: usize = 2;
-/// Lengths of a passing difference in per cent of the compared part.
-const LENGTHS: [f64; 4] = [12.0, 15.0, 20.0, 30.0];
 
 fn seeds(default: u64) -> std::ops::Range<u64> {
     let pairs = std::env::var("UGV_PAIRS").unwrap_or(default.to_string());
@@ -125,7 +123,7 @@ fn known_difference(shape: Shape, medium: [usize; 2], large: [usize; 2]) {
                     line.other_kind += 1;
                 }
                 let mut others = comparison.report.figures.iter();
-                if others.any(|f| f.name != name && f.name != "time" && is_called_different(f)) {
+                if others.any(|f| f.name != name && is_called_different(f)) {
                     if kind.or(other).is_some() {
                         line.others_too += 1;
                     } else {
@@ -167,17 +165,17 @@ fn known_difference(shape: Shape, medium: [usize; 2], large: [usize; 2]) {
 
 #[test]
 fn a_jump_is_found_where_it_is() {
-    known_difference(Shape::Jump, [45, 75], [75, 90]);
+    known_difference(Shape::Jump, [60, 85], [90, 95]);
 }
 
 #[test]
 fn a_difference_that_grows_slowly_is_found() {
-    known_difference(Shape::Growth, [40, 75], [75, 90]);
+    known_difference(Shape::Growth, [55, 80], [90, 95]);
 }
 
 #[test]
 fn a_difference_that_goes_away_again_is_found() {
-    known_difference(Shape::Passing, [75, 90], [90, 95]);
+    known_difference(Shape::Passing, [75, 90], [95, 95]);
 }
 
 /// How often something was judged, and with how many runs it was called different.
@@ -188,25 +186,16 @@ struct Alarms {
     /// With three runs of each side.
     parting: usize,
     passing: usize,
-    /// Until the end, or passing and at least as long as in `LENGTHS`.
-    long: [usize; 4],
 }
 
 impl Alarms {
     /// `i` is the place in `RUNS`.
-    fn add(&mut self, i: usize, figure: &FigureReport, compared: (f64, f64)) {
+    fn add(&mut self, i: usize, figure: &FigureReport) {
         self.judged[i] += usize::from(figure.judged.is_some());
         self.either[i] += usize::from(is_called_different(figure));
         if i == THREE {
-            let parting = figure.parting.is_some();
-            let length = figure.passing.as_ref().map(|p| p.to - p.from);
-            self.parting += usize::from(parting);
-            self.passing += usize::from(length.is_some());
-            for (count, least) in self.long.iter_mut().zip(LENGTHS) {
-                // Not exactly, because the ends of the steps are rounded.
-                let least = (least - 0.5) / 100.0 * (compared.1 - compared.0);
-                *count += usize::from(parting || length.is_some_and(|l| l > least));
-            }
+            self.parting += usize::from(figure.parting.is_some());
+            self.passing += usize::from(figure.passing.is_some());
         }
     }
 }
@@ -223,7 +212,7 @@ fn runs_that_differ_only_by_chance_are_not_called_different() {
             let comparison = compared(&runs, count, "loaded");
             let mut add = |name: String, report: &FigureReport| {
                 let alarms = alarms.entry((program.clean, name)).or_default();
-                alarms.add(i, report, comparison.report.compared);
+                alarms.add(i, report);
             };
             let mut any = false;
             for Figure { name, scatter, .. } in &program.figures {
@@ -233,17 +222,10 @@ fn runs_that_differ_only_by_chance_are_not_called_different() {
                 add(format!("{scatter:?}"), report);
             }
             pairs[i] += usize::from(any);
-            // If one side is faster, the time does differ.
-            if program.speeds[0] == program.speeds[1] {
-                add(
-                    "time, at the same speed".to_owned(),
-                    figure(&comparison, "time"),
-                );
-            }
         }
     }
     println!(
-        "\n| Logs | Figure or scatter | Judged | Until the end | Passing | Either, 3 runs of each side | Until the end, or passing for 12 % | 15 % | 20 % | 30 % | 2 runs | 5 runs | 1 run |\n|---|---|---|---|---|---|---|---|---|---|---|---|---|"
+        "\n| Logs | Figure or scatter | Judged | Until the end | Passing | Either, 3 runs of each side | 2 runs | 5 runs | 1 run |\n|---|---|---|---|---|---|---|---|---|"
     );
     for ((clean, name), it) in &alarms {
         let count = |n: usize, i: usize| {
@@ -254,7 +236,6 @@ fn runs_that_differ_only_by_chance_are_not_called_different() {
         };
         let mut cells = vec![count(it.parting, THREE), count(it.passing, THREE)];
         cells.push(count(it.either[THREE], THREE));
-        cells.extend(it.long.map(|n| count(n, THREE)));
         cells.extend([1, 3, 0].map(|i| count(it.either[i], i)));
         let (logs, judged) = (if *clean { "clean" } else { "others" }, it.judged[THREE]);
         println!("| {logs} | {name} | {judged} | {} |", cells.join(" | "));
@@ -265,12 +246,13 @@ fn runs_that_differ_only_by_chance_are_not_called_different() {
         let both = [false, true].map(|clean| &alarms[&(clean, figure.name.to_owned())]);
         let sum = |count: fn(&Alarms) -> usize| both.map(count).iter().sum::<usize>() as f64;
         // 1 of 100, and what chance can add to that in so few pairs: three standard deviations.
-        let expected = sum(|a| a.judged[THREE]) / 100.0;
-        assert!(
-            sum(|a| a.either[THREE]) <= expected + 3.0 * expected.sqrt(),
-            "{}",
-            figure.name
-        );
+        let allowed = |judged: f64| judged / 100.0 + 3.0 * (judged / 100.0).sqrt();
+        let two = (sum(|a| a.either[1]), sum(|a| a.judged[1]));
+        let three = (sum(|a| a.either[2]), sum(|a| a.judged[2]));
+        let five = (sum(|a| a.either[3]), sum(|a| a.judged[3]));
+        for (different, judged) in [two, three, five] {
+            assert!(different <= allowed(judged), "{}: {different}", figure.name);
+        }
     }
 }
 

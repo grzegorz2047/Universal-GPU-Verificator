@@ -64,7 +64,7 @@ jobs:
           done
           compare="./target/release/ugv runs compare old1.jsonl new1.jsonl --same old2.jsonl old3.jsonl new2.jsonl new3.jsonl"
           $compare --json runs.json --html runs.html | tee runs.txt
-          grep "free: from 5.* worse" runs.txt
+          grep "free: from 49[0-9]* MiB on: B is lower by .* worse" runs.txt
           if $compare --fail-if 'free worse by 5%' > failed.txt; then echo "the limit was not noticed"; exit 1; fi
           grep "^FAILED: free" failed.txt
       - uses: actions/upload-artifact@v4

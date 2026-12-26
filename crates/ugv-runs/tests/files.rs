@@ -78,8 +78,9 @@ fn a_missing_amount_ends_the_sum() {
     let comparison = compare(&run(1000), &run(50), [&[], &[]], None).unwrap();
     let lost = &comparison.report.figures[0];
     let values = |at: f64| lost.rows.iter().find(|row| row.at == at).unwrap().values;
-    assert_eq!(values(40.0), [Some(82.0), Some(82.0)]);
-    assert_eq!(values(60.0), [Some(122.0), None]);
+    // It begins at the first sample: what the first amount covers is not known.
+    assert_eq!(values(40.0), [Some(80.0), Some(80.0)]);
+    assert_eq!(values(60.0), [Some(120.0), None]);
     assert!(
         comparison
             .text()
@@ -490,18 +491,19 @@ fn the_report_says_how_many_differences_chance_alone_would_give() {
     let run = |file: &str, free: u32| with_setting(file, 1, move |t| free + t % 3);
     let (a, b) = (run("a", 100), run("b", 100));
     let one = compare(&a, &b, [&[], &[]], None).unwrap();
-    assert_eq!((one.report.checked, one.report.by_chance), (2, None));
-    assert!(one.text().contains("chance alone would give is not known"));
+    // The time is not judged.
+    assert_eq!((one.report.checked, one.report.by_chance), (1, None));
+    assert!(one.text().contains("This only shows where to look"));
     let more = [run("a2", 101), run("a3", 102)];
     let more = compare(&a, &b, [&more, &[]], None).unwrap();
     assert_eq!(
         (more.report.checked, more.report.by_chance),
-        (2, Some(0.02))
+        (1, Some(0.01))
     );
     let text = more.text();
-    assert!(text.contains("2 figures checked."), "{text}");
+    assert!(text.contains("1 figure checked."), "{text}");
     assert!(
-        text.contains("Chance alone would give about 0.02 differences"),
+        text.contains("Chance alone would give about 0.01 differences"),
         "{text}"
     );
 }
@@ -763,6 +765,69 @@ fn a_further_run_with_something_missing_is_named() {
     assert!(text.contains("WARNING: a2 does not have: free."), "{text}");
     assert!(
         text.contains("WARNING: a2: the last line is broken and was ignored."),
+        "{text}"
+    );
+}
+
+#[test]
+fn two_runs_are_not_together_again_because_a_further_run_ended() {
+    let run = |file, base: u32, more: u32| {
+        with_setting(file, 1, move |t| base + if t < 30 { 0 } else { more })
+    };
+    // It ends at 700 of 990.
+    let mut short = steady(70, |_| "501".to_owned());
+    short[0] = FIRST.replacen('{', r#"{"settings":{"cache":1},"#, 1);
+    let a2 = [read("a2", &short.join("\n"))];
+    let b2 = [run("b2", 501, 40)];
+    let (a, b) = (run("a", 500, 0), run("b", 500, 40));
+    let comparison = compare(&a, &b, [&a2, &b2], None).unwrap();
+    let text = comparison.text();
+    assert!(!text.contains("together again"), "{text}");
+    let free = &comparison.report.figures[0];
+    let parting = free.parting.as_ref().unwrap();
+    assert!((parting.from - 295.0).abs() < 10.0, "{parting:?}");
+    assert!(
+        text.contains("of the compared part could be judged, from 0 MiB to 7"),
+        "{text}"
+    );
+}
+
+#[test]
+fn a_sum_begins_where_both_logs_have_begun() {
+    let first =
+        r#"{"ugv_run":1,"axis":"n","figures":{"n":{"kind":"total"},"lost":{"kind":"amount"}}}"#;
+    let run = |file, begin: u32| {
+        // The first amount can be anything, as nobody knows what it covers.
+        let line = |t: u32| {
+            let lost = if t == begin { 7000 } else { 2 };
+            format!(r#"{{"t":{t},"values":{{"n":{t},"lost":{lost}}}}}"#)
+        };
+        let lines: Vec<String> = (begin..=100).map(line).collect();
+        read(file, &format!("{first}\n{}", lines.join("\n")))
+    };
+    let comparison = compare(&run("a", 0), &run("b", 20), [&[], &[]], None).unwrap();
+    let lost = &comparison.report.figures[0];
+    assert!(lost.parting.is_none());
+    assert_eq!(lost.rows.last().unwrap().values, [Some(160.0); 2]);
+    // One that begins later than both does not look like scatter.
+    let further: [&[Run]; 2] = [&[run("a2", 22)], &[run("b2", 0)]];
+    let comparison = compare(&run("a", 0), &run("b", 20), further, None).unwrap();
+    assert!(comparison.report.figures[0].noticeable.unwrap() < 100.0);
+}
+
+#[test]
+fn the_time_is_shown_but_not_judged() {
+    let run = |file, wait: u32| {
+        let t = |i: u32| i + if i < 40 { 0 } else { wait };
+        let lines: Vec<String> = (0..=100).map(|i| sample(t(i).into(), i, 1)).collect();
+        read(file, &format!("{FIRST}\n{}", lines.join("\n")))
+    };
+    let comparison = compare(&run("a", 0), &run("b", 50), [&[], &[]], None).unwrap();
+    let time = comparison.report.figures.last().unwrap();
+    assert!(time.parting.is_none() && time.judged.is_none());
+    let text = comparison.text();
+    assert!(
+        text.contains("time: not judged. Up to the end, B took 50 s more than A (+50.0%)."),
         "{text}"
     );
 }

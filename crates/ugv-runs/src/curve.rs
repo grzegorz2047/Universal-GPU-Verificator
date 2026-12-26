@@ -172,6 +172,15 @@ impl Curve {
         }
     }
 
+    /// A sum that begins at `from`, or at the first value after it, so that it is the same for
+    /// runs that began to log at different points.
+    pub fn since(mut self, from: f64) -> Self {
+        let near = self.points.get(self.index(from).saturating_sub(1));
+        let start = self.at(from).or(near.map(|near| near.y)).unwrap_or(0.0);
+        self.points.iter_mut().for_each(|point| point.y -= start);
+        self
+    }
+
     /// The first point that is not before `x`.
     pub fn index(&self, x: f64) -> usize {
         self.points.partition_point(|point| point.x < x)

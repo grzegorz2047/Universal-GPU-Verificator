@@ -1,6 +1,6 @@
 //! The report as text.
 
-use crate::compare::{Comparison, FigureReport, Gaps, Report, RunReport, Stretch};
+use crate::compare::{Comparison, FigureReport, Gaps, Report, RunReport, Stretch, TIME};
 use crate::curve::STEPS;
 use crate::read::{Better, Kind};
 use crate::scatter::Basis;
@@ -13,7 +13,7 @@ const LIMITS: [&str; 5] = [
     "nothing is said about what comes after the end of the shorter run",
     "an equal picture or equal work is not checked, only equal progress on the axis",
     "of the differences that go away again, it names only the longest one, and none that is \
-     shorter than a tenth of the compared part",
+     shorter than 15 of 100 parts of what was compared",
 ];
 
 /// So many decimals that a value of this size has about four digits.
@@ -70,7 +70,7 @@ impl FigureReport {
             let _ = write!(title, ", {unit}");
         }
         title.push_str(match self.kind {
-            Some(Kind::Amount) => ", sum so far",
+            Some(Kind::Amount) => ", sum since the beginning of the compared part",
             _ => "",
         });
         title.push_str(match self.better {
@@ -92,6 +92,22 @@ impl FigureReport {
 
     /// Where the two part, in words.
     pub(crate) fn verdict(&self, report: &Report) -> String {
+        if self.name == TIME {
+            let end = self.rows.last().map(|row| row.values);
+            let end = end.and_then(|[a, b]| Some((a?, b? - a?)));
+            let took = end.map_or(String::new(), |(a, more)| {
+                let side = if more < 0.0 { "less" } else { "more" };
+                let part = (a > 0.0).then_some(more / a * 100.0);
+                let more = short(more.abs());
+                format!(
+                    "Up to the end, B took {more} s {side} than A ({}). ",
+                    percent(part)
+                )
+            });
+            return format!(
+                "not judged. {took}A few long pauses can make any two runs differ by that"
+            );
+        }
         let Some(judged) = &self.judged else {
             return "not enough was measured to tell a difference from the scatter".to_owned();
         };
@@ -220,7 +236,7 @@ impl Report {
     }
 
     pub(crate) fn by_time(&self) -> bool {
-        self.axis == "time"
+        self.axis == TIME
     }
 
     /// What has to be known before anything else is read.
@@ -347,8 +363,8 @@ impl Report {
             ),
             None => write!(
                 text,
-                "How many differences chance alone would give is not known, because the scatter \
-                 between runs is not."
+                "This only shows where to look: the scatter between runs is not known, and \
+                 without any change, nearly every report of this kind names a difference."
             ),
         };
         text

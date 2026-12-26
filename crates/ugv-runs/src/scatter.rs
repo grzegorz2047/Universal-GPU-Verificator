@@ -51,6 +51,8 @@ pub(crate) struct Sides {
     pub means: [Averages; 2],
     /// How large the difference between the two has to be. Nothing where not enough is known.
     pub limits: Averages,
+    /// So many deviations of a single run. It is larger where fewer runs are known.
+    pub factors: Averages,
 }
 
 /// Puts the runs of each side together, those of A and those of B.
@@ -73,32 +75,34 @@ pub(crate) fn between_runs(groups: &[Vec<&Averages>; 2]) -> Sides {
         step
     };
     let steps: Vec<(f64, usize)> = (0..STEPS).map(of_step).collect();
-    let limit = |i: usize| {
+    let limit = |i: usize| -> Option<(f64, f64)> {
         let [a, b] = [&groups[0], &groups[1]].map(|group| known(group, i).len() as f64);
         if a == 0.0 || b == 0.0 {
             return None;
         }
         let around = &steps[i.saturating_sub(AROUND)..STEPS.min(i + AROUND + 1)];
-        let (mut sum, mut count, mut fewest) = (0.0, 0, usize::MAX);
+        let (mut sum, mut count, mut most) = (0.0, 0, 0);
         for (squares, further) in around.iter().filter(|(_, further)| *further > 0) {
             sum += squares;
             count += further;
             // Neighbouring steps are not further runs.
-            fewest = fewest.min(*further);
+            most = most.max(*further);
         }
         if count == 0 {
             return None;
         }
-        let deviation = (sum / count as f64 * (1.0 / a + 1.0 / b)).sqrt();
-        Some(deviation * quantile(fewest))
+        let factor = (1.0 / a + 1.0 / b).sqrt() * quantile(most);
+        Some(((sum / count as f64).sqrt() * factor, factor))
     };
+    let limits: Vec<_> = (0..STEPS).map(limit).collect();
     let side = |group: &Vec<&Averages>| {
         let of_step = |i| Some(known(group, i)).filter(|known| !known.is_empty());
         (0..STEPS).map(|i| of_step(i).map(|k| mean(&k))).collect()
     };
     Sides {
         means: [side(&groups[0]), side(&groups[1])],
-        limits: (0..STEPS).map(limit).collect(),
+        limits: limits.iter().map(|limit| Some(limit.as_ref()?.0)).collect(),
+        factors: limits.iter().map(|limit| Some(limit.as_ref()?.1)).collect(),
     }
 }
 

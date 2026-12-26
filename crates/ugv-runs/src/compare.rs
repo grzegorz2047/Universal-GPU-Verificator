@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, BTreeSet};
 const LASTING: usize = 3;
 
 /// A difference that goes away again is reported if it lasts for so many steps.
-const PASSING: usize = 10;
+const PASSING: usize = 15;
 
 /// So many steps can be missing at the end: runs of the same kind end at different points.
 const NEAR: usize = 5;
@@ -19,7 +19,7 @@ const NEAR: usize = 5;
 const ROWS: f64 = 8.0;
 
 /// The name of the time, as an axis and as a figure.
-const TIME: &str = "time";
+pub(crate) const TIME: &str = "time";
 
 /// The longest pauses that a report names for each run.
 const PAUSES: usize = 3;
@@ -503,9 +503,12 @@ pub fn compare(
             if let Some(why) = differ(of_a, series) {
                 return Err(format!("{}: `{name}`: {why}", run.file));
             }
-            Ok(Some(
-                Curve::of_time(series, run.known_for).along(&progress.curve),
-            ))
+            let curve = Curve::of_time(series, run.known_for).along(&progress.curve);
+            Ok(Some(if series.about.kind == Some(Kind::Amount) {
+                curve.since(from)
+            } else {
+                curve
+            }))
         };
         let known = |curve: Option<Curve>| curve.expect("both have it");
         let pair = [
@@ -530,22 +533,23 @@ pub fn compare(
         curves.push(pair);
     }
     if report.axis != TIME {
-        // How long the runs took to get there.
+        // How long the runs took to get there. The further runs are not needed for that.
         let time = |progress: &Progress| Curve {
             points: progress.curve.points.iter().map(turned).collect(),
             ..progress.curve
         };
         let pair = progress.each_ref().map(time);
-        let mut others: [Vec<Averages>; 2] = Default::default();
-        for (runs, others) in further.iter().zip(&mut others) {
-            let averages = |run: &Run| time(&of_further[run.file.as_str()]).averages(from, to);
-            others.extend(runs.iter().map(averages));
-        }
         report.figures.push(FigureReport {
             name: TIME.to_owned(),
             kind: Some(Kind::Total),
             unit: Some("s".to_owned()),
-            ..figure(&pair, &others, (from, to))
+            // A few long pauses can make any two runs differ, and a few runs cannot tell how
+            // often that happens.
+            judged: None,
+            parting: None,
+            passing: None,
+            noticeable: None,
+            ..figure(&pair, &Default::default(), (from, to))
         });
         curves.push(pair);
     }
@@ -789,6 +793,7 @@ fn figure(pair: &[Curve; 2], further: &[Vec<Averages>; 2], range: (f64, f64)) ->
     let Sides {
         means,
         limits: mut scatter,
+        factors,
     } = between_runs(&groups);
     let mut basis = Basis::BetweenRuns;
     if scatter.iter().all(Option::is_none) {
@@ -797,7 +802,7 @@ fn figure(pair: &[Curve; 2], further: &[Vec<Averages>; 2], range: (f64, f64)) ->
         let most = moves[0].zip(moves[1]).map(|(a, b)| a.max(b));
         scatter.fill(most.map(|most| most * MOVEMENTS));
     }
-    let known: Vec<Known> = (0..STEPS)
+    let mut known: Vec<Known> = (0..STEPS)
         .filter_map(|i| Some((i, means[0][i]?, means[1][i]?, scatter[i]?)))
         // Rounding is no difference.
         .map(|(i, a, b, scatter)| (i, a, b, scatter.max(a.abs().max(b.abs()) * 1e-9)))
@@ -807,6 +812,20 @@ fn figure(pair: &[Curve; 2], further: &[Vec<Averages>; 2], range: (f64, f64)) ->
         let (_, a, b, scatter) = *step;
         ((b - a).abs() > scatter).then_some(b > a)
     };
+    // If the difference is still there, and only the scatter is less well known because a run is
+    // missing, the two are not together again.
+    let mut last = None;
+    known.retain(|step| {
+        let (i, a, b, scatter) = *step;
+        if side(step).is_some() {
+            last = Some((b > a, scatter, factors[i]));
+            return true;
+        }
+        let still =
+            |(more, limit, before)| more == (b > a) && (b - a).abs() > limit && factors[i] > before;
+        last = last.filter(|last| still(*last));
+        last.is_none()
+    });
     let mut stretches = Vec::new();
     let mut before = 0;
     for steps in known.chunk_by(|one, next| side(one) == side(next)) {

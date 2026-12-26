@@ -57,9 +57,9 @@ You choose the names; only `time` is taken. For each one:
 | `better` | `more` or `less`. Without it, the report never says better or worse |
 
 A figure without a `kind` is treated as a level, and the report says so. Nothing is guessed
-from the values. The report shows an amount as the **sum so far**, because a single amount
-depends on how often the program takes a sample. After a `null`, that sum is not known any
-more.
+from the values. The report shows an amount as the **sum since the beginning of the compared
+part**, because a single amount depends on how often the program takes a sample. After a
+`null`, that sum is not known any more.
 
 ### What is refused, and what is only counted
 
@@ -104,12 +104,13 @@ report says so: `--axis time` compares that part.
 The part of the axis that both runs reached is divided into 100 steps, and each figure is
 averaged in every step. Two runs part at the first step from which their difference stays
 larger than the scatter, always on the same side, until the end of that part, for at least
-three steps. So the point is as exact as one step, a hundredth of the compared part. If that
-never happens, the report says "no difference that can be told from the scatter", and how
-large a difference it would have noticed.
+three steps. A jump is found within about one step, a hundredth of the compared part. If a
+difference grows slowly, the point is where it leaves the scatter, and that is later than
+where it began. If that never happens, the report says "no difference that can be told from
+the scatter", and how large a difference it would have noticed.
 
 A difference can also go away again, for example a peak that is over before the end. The
-report names the longest one for each figure, if it lasts for at least ten steps.
+report names the longest one for each figure, if it lasts for at least 15 steps.
 
 **With further runs of each side**, the scatter is measured between runs:
 
@@ -130,6 +131,17 @@ large, because the scatter itself is not well known then:
 
 So three runs of each side are a good beginning.
 
+This is measured with generated programs, in `crates/ugv-runs/tests/truth.rs`. The size of a
+difference is given in standard deviations of a single value between runs:
+
+| Runs of each side | False: called different by chance, worst figure | Found: 5 deviations | Found: 15 deviations |
+|---|---|---|---|
+| 2 | 0.99 % | 34 % | 98 % |
+| 3 | 0.57 % | 95 % | 100 % |
+| 5 | 0.73 % | 99 % | 100 % |
+
+(20,000 pairs without a difference; 500 pairs in which one figure jumps at a known point.)
+
 If the settings of the two sides differ, `--same FILE...` is enough for all further runs:
 each belongs to the side with the same `settings`. If they fit both sides or none, `ugv`
 asks for `--same-a` and `--same-b`.
@@ -137,7 +149,11 @@ asks for `--same-a` and `--same-b`.
 **Without further runs**, the report only knows how much a figure moves from sample to sample
 within one run: the scatter is four times the mean distance of a sample from the straight
 line between its neighbours. Two runs of the same program differ by more than that. So the
-point where they part then only says where to look: one run on each side proves little.
+point where they part then only says where to look: one run on each side proves little. In
+the same generated programs, 94 of 100 such reports name a difference where there is none.
+
+**The time** is shown at equal progress, too, but not judged: a few long pauses can make any
+two runs differ, and a few runs cannot tell how often that happens.
 
 **Many figures.** One figure in a hundred looks different by chance alone, so 20 figures give
 a false difference in about one of five comparisons. The report says how many it checked, and
