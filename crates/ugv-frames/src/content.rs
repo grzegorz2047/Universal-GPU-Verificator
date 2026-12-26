@@ -237,7 +237,7 @@ impl Sum {
     }
 
     fn mean(self) -> Option<f64> {
-        (self.count > 0).then(|| self.sum / self.count as f64)
+        (self.count > 0).then_some(self.sum / self.count as f64)
     }
 }
 
