@@ -59,7 +59,7 @@ pub(crate) fn one_without_settings(names: [&str; 2], given: [usize; 2]) -> Strin
 }
 
 /// A number on its own in a sentence.
-fn short(value: f64) -> String {
+pub(crate) fn short(value: f64) -> String {
     without_zeros(number(value, decimals(value)))
 }
 

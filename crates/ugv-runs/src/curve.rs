@@ -216,15 +216,20 @@ impl Curve {
 
     /// The average in each step from `from` to `to`, if at least half of the step is known.
     pub fn averages(&self, from: f64, to: f64) -> Vec<Option<f64>> {
-        let edge = |i: usize| from + (to - from) * (i as f64 / STEPS as f64);
-        let mut sums = vec![(0.0, 0.0); STEPS];
+        self.averages_of(from, to, STEPS)
+    }
+
+    /// The same with another number of steps.
+    pub fn averages_of(&self, from: f64, to: f64, steps: usize) -> Vec<Option<f64>> {
+        let edge = |i: usize| from + (to - from) * (i as f64 / steps as f64);
+        let mut sums = vec![(0.0, 0.0); steps];
         let mut step = 0;
         for pair in self.points.windows(2) {
             let [last, next] = [&pair[0], &pair[1]];
             if !next.joined || next.x <= from || next.x == last.x {
                 continue;
             }
-            while step < STEPS && edge(step + 1) <= last.x {
+            while step < steps && edge(step + 1) <= last.x {
                 step += 1;
             }
             for (i, (sum, wide)) in sums.iter_mut().enumerate().skip(step) {
@@ -239,7 +244,7 @@ impl Curve {
                 }
             }
         }
-        let half = (to - from) / STEPS as f64 / 2.0;
+        let half = (to - from) / steps as f64 / 2.0;
         let average = |(sum, wide): (f64, f64)| (wide >= half).then_some(sum / wide);
         sums.into_iter().map(average).collect()
     }
