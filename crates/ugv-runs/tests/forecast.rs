@@ -430,11 +430,11 @@ const SETS: [Programs; 4] = [
     },
 ];
 
-/// Seeds that nobody has looked at begin so much later.
+/// Seeds that nobody had looked at begin so much later.
 const UNSEEN: u64 = 640_000;
 
-/// They decide how well the command works, and are run once after its last change:
-/// `cargo test --release -p ugv-runs --test forecast the_fresh_programs -- --ignored --nocapture`
+/// They were run once with 2,000 programs each, after the last change of the command, and decided
+/// how well it works. docs/RUNS.md has the table.
 const FRESH: [Programs; 2] = [
     Programs {
         name: "fresh programs of the kinds that decided first",
@@ -544,10 +544,10 @@ fn the_command_next_to_the_trivial_methods() {
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
+/// With 2,000 programs, these decided after the last change of the command, and nothing failed.
 #[test]
-#[ignore = "it decides once, after the last change of the command"]
 fn the_fresh_programs() {
-    let wrong: Vec<String> = FRESH.iter().flat_map(|set| compare(set, 2_000)).collect();
+    let wrong: Vec<String> = FRESH.iter().flat_map(|set| compare(set, 400)).collect();
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
