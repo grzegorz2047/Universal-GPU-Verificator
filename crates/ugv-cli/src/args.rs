@@ -1,5 +1,6 @@
 use crate::{RuleSettings, Target, calibrate, compare, judge, replay, runs};
 use clap::{Args, Parser, Subcommand, ValueEnum};
+use std::ffi::OsString;
 use std::fs::File;
 use std::io::{BufReader, BufWriter, Write as _};
 use std::path::{Path, PathBuf};
@@ -266,13 +267,25 @@ fn rules(path: Option<PathBuf>) -> Result<RuleSettings, String> {
 
 /// Runs the command line for `target`. The result is the exit status.
 pub fn main_with(target: &dyn Target) -> ExitCode {
-    let cli = Cli::parse();
+    ExitCode::from(run_with(target, std::env::args_os()))
+}
+
+/// Does the same with these arguments, of which the first is the name of the program.
+pub fn run_with(target: &dyn Target, args: impl IntoIterator<Item = OsString>) -> u8 {
+    let cli = match Cli::try_parse_from(args) {
+        Ok(cli) => cli,
+        Err(message) => {
+            // Nothing can be done if this fails, and `--help` arrives here, too.
+            let _ = message.print();
+            return u8::try_from(message.exit_code()).unwrap_or(2);
+        }
+    };
     match run(target, cli.command) {
-        Ok(true) => ExitCode::SUCCESS,
-        Ok(false) => ExitCode::from(1),
+        Ok(true) => 0,
+        Ok(false) => 1,
         Err(message) => {
             eprintln!("error: {message}");
-            ExitCode::from(2)
+            2
         }
     }
 }
