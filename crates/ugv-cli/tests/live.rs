@@ -1,12 +1,14 @@
 //! Runs in real time: code that fails, and fences that pass at a bad moment.
 
+use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::sleep;
 use std::time::Duration;
 use ugv_cli::{Checker, LiveRun, ReferenceTarget, RuleSettings, Target, Watched};
-use ugv_core::{Factory, Harness, MemoryReport, Subject, Work};
+use ugv_core::live::{LiveConfig, run_and_watch};
+use ugv_core::{Event, Factory, Harness, MemoryReport, Observer, Subject, Work};
 use ugv_judge::{Rule, Status};
 use ugv_trace::synth::{Scenario, Streaming, streaming};
 use ugv_trace::{
@@ -81,6 +83,71 @@ fn a_panic_in_a_live_run_is_an_error_with_its_message() {
 }
 
 const MS: u64 = 1_000_000;
+
+thread_local! {
+    static KEPT: RefCell<Option<Kept>> = const { RefCell::new(None) };
+}
+
+/// What a maintenance step keeps for its thread. It is given back when the thread ends, and that takes
+/// a while.
+struct Kept(Arc<AtomicBool>);
+
+impl Drop for Kept {
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "gives the harness time to go on too early"
+    )]
+    fn drop(&mut self) {
+        sleep(Duration::from_millis(100));
+        self.0.store(true, Ordering::SeqCst);
+    }
+}
+
+#[derive(Default)]
+struct Keeps {
+    given_back: Arc<AtomicBool>,
+}
+
+impl Subject for Keeps {
+    fn input(&self, _: &Input) {}
+    fn maintain(&self) {
+        KEPT.with(|kept| {
+            let mut kept = kept.borrow_mut();
+            kept.get_or_insert_with(|| Kept(self.given_back.clone()));
+        });
+    }
+    fn memory(&self) -> MemoryReport {
+        // The harness asks for the last time after all of its threads.
+        assert!(self.given_back.load(Ordering::SeqCst), "asked too early");
+        MemoryReport::default()
+    }
+    fn finish(&self) {
+        assert!(self.given_back.load(Ordering::SeqCst), "ended too early");
+    }
+}
+
+#[test]
+fn what_the_maintenance_thread_keeps_is_given_back_before_the_run_ends() {
+    let config = LiveConfig {
+        settle_ns: Some(0),
+        ..LiveConfig::default()
+    };
+    let script = Scenario::Sharing.short(1);
+    run_and_watch(
+        &script,
+        config,
+        &|_: Harness| Box::new(Keeps::default()),
+        vec![Arc::new(Nobody)],
+    )
+    .unwrap();
+}
+
+/// Sees nothing. There has to be somebody, or the harness does not ask for the memory.
+struct Nobody;
+
+impl Observer for Nobody {
+    fn observe(&self, _: &Event) {}
+}
 
 /// It clears memory with a copy of its own for each use, and "frees" the resource in the
 /// first step that sees the end of that copy. No submission of the application tells a

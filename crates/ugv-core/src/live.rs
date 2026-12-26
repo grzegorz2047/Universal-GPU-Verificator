@@ -470,7 +470,7 @@ fn run<W: Write + Send + 'static>(
         let workers: Vec<_> = workers
             .map(|(index, tasks)| scope.spawn(move || live.guard(|| live.play(index, tasks))))
             .collect();
-        scope.spawn(|| live.guard(|| live.maintain(&config)));
+        let maintenance = scope.spawn(|| live.guard(|| live.maintain(&config)));
         for worker in workers {
             // It cannot fail: `guard` keeps every panic.
             let _ = worker.join();
@@ -479,6 +479,9 @@ fn run<W: Write + Send + 'static>(
             live.settle(settle_ns);
         }
         live.stop.store(true, Ordering::SeqCst);
+        // The end of the scope does not wait for the destructors of what belongs to a thread, and
+        // they can still give something back.
+        let _ = maintenance.join();
     });
     if let Some(panic) = live.failure().take() {
         resume_unwind(panic);
