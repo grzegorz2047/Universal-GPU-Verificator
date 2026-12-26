@@ -320,27 +320,44 @@ done with that figure. There is no what-if then: how it depends on the parts is 
 
 ### How well this works
 
-This was measured on 2,000 generated programs of kinds, and with seeds, that were not known while
-the method was chosen, next to two trivial methods: a straight line through the last third of what
-is known, and "it ends where the earlier runs ended". The number is how far the most likely end is
-from the real one, as the median, and what 95 of 100 programs stay below.
+This was measured on generated programs, with seeds that were run once, after the last change of the
+method. It is compared with two trivial methods: a straight line through the last third of what is
+known, and "it ends where the earlier runs ended". The numbers say how far the most likely end is
+from the real one: the median, and what 95 of 100 programs stay below. In each row, all methods are
+asked about the same programs. There are 2,000 programs of each kind.
 
-| Earlier runs | Known | `ugv` | A straight line | As the earlier runs |
+| Programs of many kinds | Known | `ugv` | A straight line | As the earlier runs |
 |---|---|---|---|---|
-| 1 to 5 of them used up | 25 % | 4.6 %, 27.4 % | 23.3 %, 141.3 % | 5.2 %, 33.1 % |
-| | 50 % | 3.6 %, 22.9 % | 12.0 %, 79.5 % | 5.2 %, 33.5 % |
-| | 75 % | 2.6 %, 17.4 % | 6.3 %, 39.3 % | 5.2 %, 28.1 % |
-| none used up | 25 % | 19.7 %, 52.2 % | 24.9 %, 164.5 % | - |
-| | 50 % | 12.1 %, 36.5 % | 10.7 %, 80.4 % | - |
-| | 75 % | 6.4 %, 22.7 % | 6.5 %, 38.9 % | - |
+| with 1 to 5 earlier runs that were used up | 25 % | 4.3 %, 26 % | 23.3 %, 136 % | 4.9 %, 34 % |
+| | 50 % | 3.5 %, 22 % | 12.0 %, 75 % | 4.9 %, 33 % |
+| | 75 % | 2.3 %, 16 % | 5.8 %, 39 % | 4.9 %, 26 % |
+| without | 25 % | 18.5 %, 59 % | 20.8 %, 183 % | - |
+| | 50 % | 12.0 %, 38 % | 11.6 %, 85 % | - |
+| | 75 % | 5.9 %, 25 % | 5.9 %, 34 % | - |
 
-So an earlier run helps far more than a better method. Without one, a straight line is as good
-in the usual case, and much worse in the bad ones.
+| Programs that take most of the budget at the beginning, and then grow slowly | Known | `ugv` | A straight line | As the earlier runs |
+|---|---|---|---|---|
+| with 1 to 5 earlier runs that were used up | 25 % | 7.2 %, 33 % | 17.2 %, 105 % | 7.1 %, 28 % |
+| | 50 % | 5.3 %, 23 % | 10.1 %, 47 % | 7.1 %, 28 % |
+| | 75 % | 3.5 %, 17 % | 5.1 %, 27 % | 7.1 %, 25 % |
+| without | 25 % | **64 %**, 73 % | 18.2 %, 128 % | - |
+| | 50 % | **24 %**, 47 % | 10.8 %, 59 % | - |
+| | 75 % | **8.1 %**, 23 % | 5.3 %, 26 % | - |
 
-The interval is meant to hold in 80 of 100 cases. It held in 84 to 89, and of the intervals with
-both ends in 82 to 86. For programs that begin to save when little is left, it held in 86 to 89;
-but without earlier runs only in 73 to 75 up to half of the way, and of those with both
-ends in 62 to 66. Such a program lasts longer than its beginning lets one expect.
+* **Give it an earlier run.** That helps far more than any method. After a quarter of the run, the
+  earlier ends alone say as much: in another set of programs, those that react when little is left,
+  they were better, 4.4 % against 4.9 %.
+* **Without an earlier run, a straight line is as good** in the usual case, and only worse in the bad
+  ones. If a program takes most of its budget at the beginning, the line is much better: as long as
+  the beginning is more than 15 of 100 known steps, it counts as growth, and the end is named far too
+  early.
+* **The interval** is meant to hold in 80 of 100 cases. For the programs of many kinds, it held in
+  83 to 90, and those with both ends in 82 to 88. The weak places are all without earlier runs:
+  * Programs that react when little is left: 67 of 100 after half of the run.
+  * Programs that take most at the beginning, after a quarter of the run: of the intervals with
+    both ends, only 34 of 100 held.
+* **With earlier runs, programs that take most at the beginning** get an interval that nearly always
+  holds, but says little: it is half as wide as the whole run after 75 % of it, and wider before.
 
 How alike the runs of a real program are decides how well this works for it, and the generator can
 only guess that.
