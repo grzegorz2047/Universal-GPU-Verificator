@@ -550,7 +550,7 @@ impl State {
                 ref accesses,
                 ref after,
             } => {
-                self.uses.submitted(queue, self.index, self.call);
+                self.uses.submitted(queue, self.call);
                 self.queues.entry(queue).or_default().submitted = point;
                 for access in accesses {
                     self.used(queue, point, *access, after, note);
@@ -684,7 +684,7 @@ impl State {
                 call, error, why, ..
             } => {
                 let refused = call == Call::Submit && error == BackendError::Invalid;
-                self.uses.call_failed(self.index, refused, self.call);
+                self.uses.call_failed(refused, self.call);
                 if matches!(error, BackendError::Invalid | BackendError::NotSignaled) {
                     self.broken(
                         (Rule::BooksBalance, "call refused"),

@@ -6,9 +6,9 @@ mod common;
 use common::{
     Q0, Q1, Script, free_one, one_in_use, one_recorded, pinned, submit_other, submitted, viewed,
 };
-use ugv_core::{AccessKind, BackendError, BackendOp, Call, Stage};
+use ugv_core::{AccessKind, BackendError, BackendOp, Call, CallId, Stage};
 use ugv_judge::{JudgeConfig, Rule};
-use ugv_trace::{Input, PoolId, ResourceId, UseKind};
+use ugv_trace::{Input, ListId, PoolId, ResourceId, SubmissionId, UseKind};
 
 const STEP: Stage = Stage::Maintain;
 const TOLD: Stage = Stage::Input;
@@ -230,4 +230,83 @@ fn without_a_moment_between_the_calls_the_figures_are_not_checked() {
     s.end(open, STEP);
     s.figures(1, 2, 3);
     assert_eq!(s.times(Rule::BooksBalance), 1);
+}
+
+/// While work with resource 1 is recorded for the list `l1`, `meanwhile` happens. Afterwards a
+/// step gives the resource back, and the list is submitted without it.
+fn while_recording(meanwhile: impl FnOnce(&Script, CallId)) -> u64 {
+    let s = one_in_use();
+    let list = ListId::new(1);
+    let input = s.begin_told(Input::FirstUse {
+        id: ResourceId(1),
+        queue: Q0,
+        kind: UseKind::View,
+        list,
+    });
+    meanwhile(&s, input);
+    s.end(input, TOLD);
+    free_in_a_step(&s);
+    s.told(in_list(1), submit_other);
+    s.times(Rule::ReuseAfterFence)
+}
+
+fn in_list(list: u64) -> Input {
+    Input::Submitted {
+        queue: Q0,
+        submission: SubmissionId(9),
+        list: ListId::new(list),
+    }
+}
+
+fn submit_1(s: &Script) {
+    s.submit(Q0, 2, 1, AccessKind::Read, [1, 0]);
+}
+
+#[test]
+fn another_list_that_is_submitted_meanwhile_leaves_the_use_as_it_is() {
+    assert_eq!(while_recording(|_, _| {}), 1);
+    // Another list with the same resource is submitted on another thread.
+    let other = |s: &Script, _| {
+        let call = s.begin_told(in_list(2));
+        submit_1(s);
+        s.end(call, TOLD);
+        s.reached(Q0, 2);
+        s.stage(STEP, |s| s.known(Q0, [2, 0]));
+    };
+    assert_eq!(while_recording(other), 1);
+    // The call itself submits it, or a step does. Then it can be this work.
+    let done = |s: &Script| {
+        s.reached(Q0, 2);
+        s.known(Q0, [2, 0]);
+    };
+    let own = |s: &Script, input| {
+        submit_1(s.go_on(input));
+        done(s);
+    };
+    assert_eq!(while_recording(own), 0);
+    let step = |s: &Script, _| {
+        s.stage(STEP, |s| {
+            submit_1(s);
+            done(s);
+        });
+    };
+    assert_eq!(while_recording(step), 0);
+}
+
+#[test]
+fn a_call_that_fails_on_another_thread_leaves_the_use_as_it_is() {
+    let failed = || BackendOp::Failed {
+        call: Call::CreateHeap,
+        error: BackendError::OutOfMemory,
+        why: "",
+        pool: None,
+        bytes: 0,
+    };
+    let other = |s: &Script, _| s.stage(STEP, |s| s.op(failed()));
+    assert_eq!(while_recording(other), 1);
+    // The code may have given up recording the use, or it is not known who that was.
+    let own = |s: &Script, input| s.go_on(input).op(failed());
+    assert_eq!(while_recording(own), 0);
+    let nobody = |s: &Script, _| s.elsewhere(failed());
+    assert_eq!(while_recording(nobody), 0);
 }

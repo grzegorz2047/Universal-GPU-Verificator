@@ -2,7 +2,7 @@
 
 use super::{About, Owner, Placed, Slot, State};
 use crate::{Rule, Violation};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use ugv_core::{CallId, PlacementId};
 use ugv_trace::{Content, Input, ListId, QueueId};
 
@@ -36,14 +36,16 @@ fn submits(input: &Input, to: QueueId) -> Option<List> {
 /// An input in a call that is open.
 struct Heard {
     call: CallId,
-    /// The index of the event.
-    index: u64,
     input: Input,
     owner: Option<Owner>,
     /// In this call, something was submitted on the queue that the input names.
     submitted: bool,
     /// In this call, a submission was refused because of what is in it.
     refused: bool,
+    /// In this call, something failed.
+    failed: bool,
+    /// What was submitted since, if it could be the use that this input is about.
+    gone: BTreeSet<PlacementId>,
 }
 
 #[derive(Default)]
@@ -54,9 +56,6 @@ pub(super) struct Uses {
     late: BTreeMap<List, Open>,
     /// Inputs in the calls that are open now.
     heard: Vec<Heard>,
-    /// The last failed call and the last submission of every queue, as indices.
-    failed_at: u64,
-    submitted_at: BTreeMap<QueueId, u64>,
 }
 
 impl Uses {
@@ -79,15 +78,30 @@ impl Uses {
     }
 
     /// A call of the backend failed.
-    pub fn call_failed(&mut self, index: u64, refused_submission: bool, call: Option<CallId>) {
-        self.failed_at = index;
-        if refused_submission {
-            self.heard_in(call).for_each(|heard| heard.refused = true);
+    pub fn call_failed(&mut self, refused_submission: bool, call: Option<CallId>) {
+        for heard in self.heard_in(call) {
+            heard.failed = true;
+            heard.refused |= refused_submission;
         }
     }
 
-    pub fn submitted(&mut self, queue: QueueId, index: u64, call: Option<CallId>) {
-        self.submitted_at.insert(queue, index);
+    /// Work with `id` was submitted. While the code still records a use, that can be the one, if
+    /// the code has not submitted it for another list.
+    fn may_be_gone(&mut self, queue: QueueId, id: PlacementId, call: Option<CallId>) {
+        let mut all = self.heard.iter().filter(|heard| Some(heard.call) == call);
+        let other = all.find_map(|heard| submits(&heard.input, queue));
+        for heard in &mut self.heard {
+            if let Input::FirstUse { queue: q, list, .. }
+            | Input::WholeUpload { queue: q, list, .. } = heard.input
+                && q == queue
+                && other.is_none_or(|other| other == (queue, list))
+            {
+                heard.gone.insert(id);
+            }
+        }
+    }
+
+    pub fn submitted(&mut self, queue: QueueId, call: Option<CallId>) {
         for heard in self.heard_in(call) {
             heard.submitted |= submits(&heard.input, queue).is_some();
         }
@@ -110,11 +124,12 @@ impl State {
             let nowhere = CallId(0);
             self.uses.heard.push(Heard {
                 call: call.unwrap_or(nowhere),
-                index: self.index,
                 input: *input,
                 owner,
                 submitted: false,
                 refused: false,
+                failed: false,
+                gone: BTreeSet::new(),
             });
             if call.is_none() {
                 self.uses_heard(nowhere);
@@ -127,18 +142,19 @@ impl State {
         let open = &mut self.uses.heard;
         let heard: Vec<_> = open.extract_if(.., |heard| heard.call == call).collect();
         for Heard {
-            index,
             input,
             owner,
             submitted,
             refused,
+            failed,
+            gone,
             ..
         } in heard
         {
             match input {
                 Input::FirstUse { queue, list, .. } | Input::WholeUpload { queue, list, .. } => {
                     if let Some(owner) = owner {
-                        self.open_use((queue, list), owner, index);
+                        self.open_use((queue, list), owner, failed, &gone);
                     }
                 }
                 Input::Submitted { queue, list, .. } => {
@@ -161,20 +177,19 @@ impl State {
         }
     }
 
-    fn open_use(&mut self, list: List, owner: Owner, since: u64) {
+    /// Some call has `failed` while the code recorded the use, and these placements were
+    /// submitted.
+    fn open_use(&mut self, list: List, owner: Owner, failed: bool, gone: &BTreeSet<PlacementId>) {
         let (from, mut placement) = self.memory_of(owner);
         // After a failed call, nobody knows if the code has recorded the use.
-        if self.uses.failed_at > since {
+        if failed {
             placement = None;
         }
         if let Some(p) = placement.and_then(|p| self.placements.get_mut(&p)) {
             p.recorded_for.insert(owner);
-            // The code may have submitted it already.
-            let submitted = self.uses.submitted_at.get(&list.0);
-            if p.last_use > since && submitted.is_some_and(|at| *at > since) {
-                placement = None;
-            }
         }
+        // The code may have submitted it already.
+        placement = placement.filter(|p| !gone.contains(p));
         let uses = self.uses.open.entry(list).or_default();
         let open = uses.entry(owner).or_insert(Use {
             from,
@@ -261,6 +276,7 @@ impl State {
     /// `submitted`, this is the list that was named or a late one. At other times it can
     /// be any list.
     pub(super) fn use_submitted(&mut self, queue: QueueId, id: PlacementId) {
+        self.uses.may_be_gone(queue, id, self.call);
         if self.uses.open.is_empty() && self.uses.late.is_empty() {
             return;
         }
