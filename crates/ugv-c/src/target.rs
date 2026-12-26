@@ -85,7 +85,7 @@ struct Table {
     memory: unsafe extern "C" fn(*mut c_void, *mut abi::Memory) -> Status,
     destroy: unsafe extern "C" fn(*mut c_void) -> Status,
     records_inputs: bool,
-    announces_all_locks: bool,
+    announces_all_locks: u32,
 }
 
 // SAFETY: `ugv.h` demands that all of these functions can be called from any thread, with the
@@ -143,7 +143,7 @@ impl CTarget {
                 memory: t.memory.ok_or_else(|| missing("memory"))?,
                 destroy: t.destroy.ok_or_else(|| missing("destroy"))?,
                 records_inputs: t.records_inputs != 0,
-                announces_all_locks: t.announces_all_locks != 0,
+                announces_all_locks: t.announces_all_locks,
             },
         })
     }
@@ -359,7 +359,11 @@ impl Subject for CSubject {
     }
 
     fn announces_all_locks(&self) -> bool {
-        self.table.announces_all_locks
+        self.table.announces_all_locks != 0
+    }
+
+    fn begins_with_a_lock(&self) -> bool {
+        self.table.announces_all_locks == 2
     }
 
     fn memory(&self) -> MemoryReport {

@@ -141,6 +141,8 @@ pub(super) struct State {
     /// How many of these did not hold a lock while they reported and another call was open.
     pub unlocked: BTreeMap<&'static str, u64>,
     pub places: u64,
+    /// See [`Ran::left_out`](super::Ran::left_out).
+    pub left_out: u64,
     streamed: u64,
     frame_seen: usize,
     end: Option<Result<End, String>>,
@@ -159,7 +161,7 @@ pub(super) struct Gate {
     /// All locks are announced.
     pub announces: OnceLock<bool>,
     /// What each task wants first, from an earlier run. Only of locks whose name no other one
-    /// has.
+    /// has, and only if the code says that it begins with a lock.
     hints: Arc<Vec<FirstLock>>,
     /// Fences can be later than recorded.
     late: bool,
@@ -225,6 +227,7 @@ impl Gate {
             overlaps: Vec::new(),
             unlocked: BTreeMap::new(),
             places: 0,
+            left_out: 0,
             streamed: 0,
             frame_seen: 0,
             end: None,
@@ -330,17 +333,17 @@ impl Gate {
 
     fn can(&self, s: &State, thread: usize) -> bool {
         match s.threads[thread].at {
-            At::Begins(task) => {
-                self.plan.tasks[task].input.at_ns <= self.clock.now()
-                    && self.ready(s, task)
-                    && !self.only_waits(s, thread, task)
-            }
+            At::Begins(task) => self.is_due(s, task) && !self.only_waits(s, thread, task),
             At::Here => true,
             At::Wants(address, shared) => Self::free(s, address, shared),
             At::Waits(queue, value) => self.gpu.wait_ends(queue, value).is_none(),
             At::Sleeps(until) => self.clock.now() >= until,
             At::Done => false,
         }
+    }
+
+    fn is_due(&self, s: &State, task: usize) -> bool {
+        self.plan.tasks[task].input.at_ns <= self.clock.now() && self.ready(s, task)
     }
 
     /// Everything that comes before the task is over.
@@ -494,6 +497,12 @@ impl Gate {
                 _ => s.threads[*t].task.unwrap_or(0),
             };
             on.sort_by_key(position);
+            let left_out = |(t, thread): (usize, &Thread)| match thread.at {
+                At::Begins(task) => self.is_due(&s, task) && self.only_waits(&s, t, task),
+                _ => false,
+            };
+            let left_out = s.threads.iter().enumerate().any(left_out);
+            s.left_out += u64::from(left_out);
             let could = current.filter(|t| on.contains(t));
             if let Some(me) = could {
                 on.retain(|t| *t != me);
@@ -829,6 +838,7 @@ impl Gate {
             });
         }
         TASK.set(None);
+        self.moved(me, None);
         let mut s = self.lock();
         if let Input::Submitted { queue, .. } = what {
             s.points.insert(index, self.gpu.last_point(queue));
@@ -892,15 +902,29 @@ impl Gate {
         Some(me)
     }
 
-    /// Notes which lock a call wants before anything else.
+    /// Notes which lock a call wants before anything else. None if it comes to another place
+    /// first, or to none at all.
     fn moved(&self, me: usize, lock: FirstLock) {
         let mut s = self.lock();
         let thread = &mut s.threads[me];
-        if !std::mem::replace(&mut thread.moved, true)
-            && let Some(task) = thread.task
-        {
-            s.first[task] = lock;
+        if std::mem::replace(&mut thread.moved, true) {
+            return;
         }
+        let Some(task) = thread.task else {
+            return;
+        };
+        if let Some(Some((name, _))) = self.hints.get(task)
+            && self.hints[task] != lock
+        {
+            let message = format!(
+                "the code says that each call begins with a lock, always the same one for the \
+                 same input. The call for sequence {} began with `{name}` in one order, but not in \
+                 another one",
+                self.plan.tasks[task].input.seq
+            );
+            self.stop(&mut s, Err(message));
+        }
+        s.first[task] = lock;
     }
 
     /// Something was reported that has to be in order, but no lock keeps others from being

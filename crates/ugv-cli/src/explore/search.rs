@@ -15,9 +15,10 @@
 
 use super::trial::{Orders, Tried, What};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::Arc;
-use ugv_core::explore::{Choice, Chooser, Cost, Pick};
-use ugv_judge::{Status, Verdict};
+use ugv_core::explore::{Choice, Chooser, Cost, Pick, Plan};
+use ugv_judge::{Rule, Status, Verdict};
 
 /// So many orders are given to the processors at once. It is the same on every computer, so
 /// that the first finding is the same, too.
@@ -41,6 +42,8 @@ struct Node {
     before: Arc<[u16]>,
     until: u32,
     option: u16,
+    /// A checksum of all places until there, and of what could be decided at them.
+    places: u64,
 }
 
 /// All orders with the same cost.
@@ -51,7 +54,7 @@ pub(crate) struct Level {
     pub complete: bool,
 }
 
-/// Counts of all orders that were tried.
+/// Counts of some orders that were tried.
 #[derive(Default)]
 pub(crate) struct Counts {
     pub orders: u64,
@@ -61,8 +64,20 @@ pub(crate) struct Counts {
     pub pairs: BTreeMap<(&'static str, &'static str), u64>,
     /// The checksums of what the code did.
     pub digests: BTreeSet<u64>,
-    /// See [`Ran::unlocked`](ugv_core::explore::Ran::unlocked).
-    pub unlocked: BTreeMap<&'static str, u64>,
+}
+
+impl Counts {
+    fn count(&mut self, tried: &Tried, plan: &Plan) {
+        self.orders += 1;
+        self.overlapped += u64::from(!tried.ran.overlaps.is_empty());
+        self.digests.insert(tried.digest);
+        let tasks = plan.tasks();
+        let pairs: BTreeSet<_> = tried.ran.overlaps.iter().collect();
+        for (a, b) in pairs {
+            let (a, b) = (tasks[*a].input.what.name(), tasks[*b].input.what.name());
+            *self.pairs.entry((a.min(b), a.max(b))).or_default() += 1;
+        }
+    }
 }
 
 /// What came out.
@@ -70,7 +85,13 @@ pub(crate) struct Searched {
     pub levels: Vec<Level>,
     /// Random orders.
     pub random: u64,
+    /// In all orders together, how often a call could not begin because the code says that it
+    /// would only wait for a lock.
+    pub left_out: u64,
     pub counts: Counts,
+    /// The same of the orders in which rules 1 and 2 had something to check. In all others, no
+    /// memory was used again.
+    pub reused: Counts,
     /// The frames in which there were decisions, without the random orders. None if it was all.
     pub windows: Option<Vec<usize>>,
     /// Which rules were checked in at least one order.
@@ -87,6 +108,9 @@ pub(crate) struct Scope {
     pub what: Option<What>,
     /// A thread that could go on is held up only during these inputs.
     pub at: Option<BTreeSet<(Option<u16>, Option<u64>)>>,
+    /// What is unusual in an order can be in several frames, also without random orders. For small
+    /// workloads.
+    pub anywhere: bool,
     /// Go on after a finding.
     pub all: bool,
     /// Try random orders with this seed when no further level fits.
@@ -196,6 +220,13 @@ fn taken(tried: &Tried) -> Arc<[u16]> {
     trail.map(|c| c.taken as u16).collect()
 }
 
+/// Adds a place, and what could be decided there, to a checksum.
+fn add_place(before: u64, choice: &Choice) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    (before, &choice.spot, &choice.options, choice.current).hash(&mut hasher);
+    hasher.finish()
+}
+
 fn sum(cost: Cost) -> u32 {
     cost.switches + cost.fences
 }
@@ -210,10 +241,17 @@ struct Search<'a, 'b> {
 
 impl Search<'_, '_> {
     fn count(&mut self, tried: &Tried) {
-        let counts = &mut self.out.counts;
-        counts.orders += 1;
-        counts.overlapped += u64::from(!tried.ran.overlaps.is_empty());
-        counts.digests.insert(tried.digest);
+        let plan = self.orders.runner.plan();
+        self.out.left_out += tried.ran.left_out;
+        self.out.counts.count(tried, plan);
+        let rules = &tried.verdict.rules;
+        let says_something = |rule: Rule| {
+            let mut all = rules.iter().filter(|(r, _)| *r == rule);
+            all.any(|(_, status)| !matches!(status, Status::Skipped { .. }))
+        };
+        if says_something(Rule::ReuseAfterFence) && says_something(Rule::CleanBeforeRead) {
+            self.out.reused.count(tried, plan);
+        }
         let checked = &mut self.out.checked;
         if checked.rules.is_empty() {
             checked.rules.clone_from(&tried.verdict.rules);
@@ -223,27 +261,24 @@ impl Search<'_, '_> {
                 all.1 = new.1.clone();
             }
         }
-        let tasks = self.orders.runner.plan().tasks();
-        let pairs: BTreeSet<_> = tried.ran.overlaps.iter().collect();
-        for (a, b) in pairs {
-            let (a, b) = (tasks[*a].input.what.name(), tasks[*b].input.what.name());
-            *counts.pairs.entry((a.min(b), a.max(b))).or_default() += 1;
-        }
-        for (what, count) in &tried.ran.unlocked {
-            *counts.unlocked.entry(what).or_default() += count;
-        }
     }
 
     /// Notes the orders that differ from this one first at a place after `from`.
     ///
-    /// Everything unusual in one order belongs to one frame. What it may differ in is
-    /// everything that is decided while a call of that frame is open.
+    /// Unless the scope says otherwise, everything unusual in one order belongs to one frame. What
+    /// it may differ in is everything that is decided while a call of that frame is open.
     fn branch(&mut self, tried: &Tried, from: usize) {
         let trail = &tried.ran.trail;
         let before = taken(tried);
         let window = trail.iter().find(|c| c.taken != 0).map(|c| c.window);
+        let window = window.filter(|_| !self.scope.anywhere);
         let cost = tried.cost();
-        for (i, choice) in trail.iter().enumerate().skip(from) {
+        let mut places = 0;
+        for (i, choice) in trail.iter().enumerate() {
+            places = add_place(places, choice);
+            if i < from {
+                continue;
+            }
             if window.is_some_and(|w| w != choice.window) {
                 continue;
             }
@@ -269,6 +304,7 @@ impl Search<'_, '_> {
                         before: before.clone(),
                         until: i as u32,
                         option: option as u16,
+                        places,
                     });
                 }
             }
@@ -306,7 +342,7 @@ impl Search<'_, '_> {
             *orders.entry(choice.window).or_default() += choice.options.len() as u64 - 1;
         }
         let most = self.rest_for_levels();
-        if orders.len() < 2 || orders.values().sum::<u64>() <= most {
+        if self.scope.anywhere || orders.len() < 2 || orders.values().sum::<u64>() <= most {
             return None;
         }
         // Spread over the workload.
@@ -356,6 +392,7 @@ impl Search<'_, '_> {
                 let same = trail.len() > until
                     && taken(&tried)[..until] == node.before[..until]
                     && trail[until].taken == usize::from(node.option)
+                    && trail[..=until].iter().fold(0, add_place) == node.places
                     && tried.cost() == cost;
                 if !same {
                     return Err(not_repeatable());
@@ -442,7 +479,9 @@ pub(crate) fn search(
         out: Searched {
             levels: Vec::new(),
             random: 0,
+            left_out: 0,
             counts: Counts::default(),
+            reused: Counts::default(),
             windows: None,
             checked: Verdict::default(),
             found: None,

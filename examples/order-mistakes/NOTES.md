@@ -109,3 +109,29 @@ or the panic that is predicted, and each moved gap with the same, apart from the
 
 All events of plain replays, also with calls that fail, are the same as before the second set was
 added, for the correct copy and for all variants of the first eleven.
+
+## The workloads changed after a review
+
+The short workloads could submit a list again whose resource had gone away in between, and no queue
+ever wrote what another one had used before. Both were corrected. So `tests/situations.rs` finds
+what the mistakes need in another number of seeds than when they were written, always of 50:
+
+| Mistake | Before | Now |
+|---|---|---|
+| `value-chosen-early` | 41 | 46 |
+| `values-not-compared-again` | 31 | 29 |
+| `never-below-the-start` | 49 | 48 |
+| `only-uses-looked-at` | 36 | 35 |
+| `flag-instead-of-count` | 23 | 31 |
+| `too-young-to-be-done` | 24 | 21 |
+| `locks-crossed` | 50 | 50 |
+| `busy-lists-left-alone` | 50 | 50 |
+| `newcomers-overwritten` | 50 | 50 |
+| `room-before-unplace` | 48 | 47 |
+| `memory-made-twice` | 13 | 11 |
+| `same-sum-nothing-changed` | 44 | 44 |
+| `enough-batches-are-over` | 22 | 31 |
+| `clean-before-it-is` | 11 | 14 |
+| `newcomers-by-position` | 46 | 46 |
+
+The mistakes, their repairs and the predictions are as they were.

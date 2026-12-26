@@ -7,7 +7,7 @@ breaks. Then it makes the order and the workload as small as it can, shows step 
 happened, and writes a file that repeats it each time.
 
 ```bash
-cargo run --release -p ugv-cli -- explore --config first-fit,grace-ms=1 --bug revived-while-being-freed --runs 2000 --save found.order
+cargo run --release -p ugv-cli -- explore --config first-fit,grace-ms=1 --bug revived-while-being-freed --workload shared-queues --seed 5 --runs 2000 --save found.order
 ```
 
 ```bash
@@ -99,8 +99,9 @@ until the process ends, as code in C cannot be interrupted there.
 
 ## Which orders are tried
 
-A **switch** is a place where a thread could have gone on and another one was chosen. If a thread
-ends its call or has to wait, choosing the next one is no switch, but all choices are tried. This
+A **switch** is a place where a thread could have gone on and another one was chosen. That is also
+so between two calls of one thread, if the next one could begin. If a thread has to wait, or has
+nothing that it could do now, choosing the next one is no switch, but all choices are tried. This
 is the definition of *iterative context bounding* (Musuvathi and Qadeer, 2007). A **moved fence**
 is a fence that the code finds further than the recording says.
 
@@ -116,8 +117,22 @@ is a fence that the code finds further than the recording says.
    fixed number of these places. Here it grows with the workload, because every frame is another
    chance.
 
-No place is a choice if no other thread could do anything there. So a thread that holds the lock
-that all others need is not held up under it, and nothing of that is counted.
+No place is a choice if no other thread could go on there. A thread that waits for a lock cannot.
+But a call that has not begun can, also if the lock that it will want is taken: perhaps it looks at
+something before that. If yours never do, say so, and these orders are left out. The report then
+says how often that was:
+
+```rust
+// in `impl Subject`: each call takes a lock before it does or looks at anything else, for the
+// same input always the same one
+fn begins_with_a_lock(&self) -> bool {
+    true
+}
+```
+
+In C and C++, that is `target.announces_all_locks = 2`. If a call begins with another lock in one of
+the orders, the command ends with a message. It cannot notice that a call looks at a variable
+first.
 
 **The GPU.** A fence passes at the latest at the time in the recording, plus an injected delay. The
 application may already have acted on it. It can pass at any time before, once the work before it
@@ -170,57 +185,61 @@ what the application does with other resources.
 
 ```text
 Broken: rule 1, reuse-after-fence (destroyed while in use), with 1 switch and no moved fence, not with less.
-p1 at 0x0..0x10000 of h1 was destroyed although the code cannot know that the work at q0 #2 is finished
+p1 at 0x0..0x200000 of h1 was destroyed although the code cannot know that the work at q0 #1 is finished
 
 The order was run 10 more times, and the same happened in 10 of them.
 
 What happened, one step in each line, with the 13 inputs that it needs. HELD UP: the thread could go on, but another one was chosen.
 
-     application                   recording 1                   recording 2                   maintenance                     GPU
-     ----------------------------  ----------------------------  ----------------------------  ------------------------------  ------------------------------
-  1  r2 is created, 64 KiB
-  2                                                              list l2 for q0 reads r2
-  3                                                              creates the heap h1, 2 MiB
-  4                                                              places r2 (p1) in h1 at 0x0
-  5                                                              list l2 is submitted to q0
-  6                                                              gives q0 work #1, which uses
-                                                                 r2
-  7                                                                                            maintenance step begins
-  8                                                                                                                            q0 has finished work #1 (value
-                                                                                                                               1)
-  9  r5 is created, 64 KiB
- 10  r5 takes the addresses of r2
- 11  reports that nobody needs r2
- 12                                                                                            maintenance step begins
- 13                                                                                            sees q0 at value 1, so it
-                                                                                               knows that q0 #1 is over
- 14                                                                                            maintenance step begins
- 15                                                                                            HELD UP at "release decided,
-                                                                                               not done"
- 16  r2 is wanted again
- 17  takes the lock `books`
- 18  reports that r2 is needed
- 19  gives the lock `books` back
- 20  the call is over
- 21                                list l10 for q0 reads r2
- 22                                the call is over
- 23                                list l10 is submitted to q0
- 24                                gives q0 work #2, which uses
-                                   r2
- 25                                the call is over
- 26                                                                                            GOES ON
- 27                                                                                            takes the lock `books`
- 28                                                                                            destroys r2 (p1), so h1 at 0x0
-                                                                                               is free <-- HERE
+     application                   recording 1                   maintenance                     GPU
+     ----------------------------  ----------------------------  ------------------------------  ------------------------------
+  1  r1 is created, 2 MiB
+  2                                                              maintenance step begins
+  3  r4 is created, 4 MiB
+  4                                list l5 for q2 writes a part
+                                   of r1
+  5                                creates the heap h1, 64 MiB
+  6                                places r1 (p1) in h1 at 0x0
+  7  r4 takes the addresses of r1
+  8  reports that nobody needs r1
+  9                                list l5 is submitted to q2
+ 10                                gives q2 work #1, which uses
+                                   r1
+ 11                                                              maintenance step begins
+ 12                                                                                              q2 has finished work #1 (value
+                                                                                                 1)
+ 13                                                              maintenance step begins
+ 14                                                              takes the lock `books`
+ 15                                                              sees q2 at value 1, so it
+                                                                 knows that q2 #1 is over
+ 16                                                              gives the lock `books` back
+ 17                                                              HELD UP at "release decided,
+                                                                 not done"
+ 18  r1 is wanted again
+ 19  takes the lock `books`
+ 20  reports that r1 is needed
+ 21  gives the lock `books` back
+ 22  the call is over
+ 23                                list l8 for q0 reads r1
+ 24                                the call is over
+ 25                                list l8 is submitted to q0
+ 26                                gives q0 work #1, which uses
+                                   r1
+ 27                                the call is over
+ 28                                                              GOES ON
+ 29                                                              takes the lock `books`
+ 30                                                              destroys r1 (p1), so h1 at 0x0
+                                                                 is free <-- HERE
 
 Tried:
-  all 153 orders with no switch and no moved fence
-  all 356 orders with no switch and 1 moved fence
+  all 190 orders with no switch and no moved fence
+  all 311 orders with no switch and 1 moved fence
   none of the orders with 1 switch and no moved fence: too many
   none of the orders with 1 switch and no moved fence, with a call held up until the end of the next frame: too many
-  52 random orders of many, over the whole workload, with the seed 1
+  4 random orders of many, over the whole workload, with the seed 1
   Except in random orders, everything unusual in an order is in one frame. Tried: each of the 8 frames.
-  Two calls were open at once in 43 of these 561 orders, and 545 of them differ in what the code did.
+  Two calls were open at once in 2 of these 505 orders, and 470 of them differ in what the code did.
+  Memory was used again, so that rules 1 and 2 had something to check, in 505 of them.
 ```
 
 This is what the first command above shows. There is a column for each thread and one for the GPU. Steps that do not matter are left out.
@@ -228,7 +247,8 @@ This is what the first command above shows. There is a column for each thread an
 **Small.** The table shows the workload that is left after everything was taken out that is not
 needed: fewest switches first, then as few inputs as possible, as long as the same rule breaks for
 the same reason. The application could still have made it, and a plain `replay` of it breaks no
-rule. "Not with less" means that all orders of the small workload with fewer switches were tried.
+rule. "Not with less" means that all orders of the small workload with fewer switches were tried,
+also those with something unusual in several frames. If there are more than 20,000, it is not said.
 
 **Repeated.** The order was run 10 more times, and the report says in how many the same happened.
 
@@ -251,11 +271,17 @@ during this input. So a new lock at the beginning does not move everything after
 
 If the finding does not show again, `ugv` tries the small workload in other orders: all with as many
 switches and moved fences as the finding needed or, if these are more than 20,000, those that hold
-up the same threads during the same inputs. Then it says one of these:
+up the same threads during the same inputs. What is unusual in them can be in several frames. Then
+it says one of these:
 
-* The same rule broke in another order, or something else did, with that order. Exit status 1.
-* None of the orders that were tried broke a rule, and whether the saved order still fits or at
-  which step it no longer does. Exit status 3. It never says "fixed".
+* The saved order shows it again, or the same rule broke in another order. Exit status 1. It is
+  the same only if the kind of the violation is, too, such as "destroyed while in use".
+* The saved order, or another one, shows something else. Exit status 1.
+* None of the orders that were tried broke a rule. Exit status 3. It never says "fixed".
+
+If the saved order no longer fits, the report says so in each of these cases, and at which step. The
+JSON report has it in `result.repeat`: `fits`, `misfit`, and `shown`, which is `again`,
+`in-another-order`, `something-else` or `nothing`.
 
 ## What it cannot find
 

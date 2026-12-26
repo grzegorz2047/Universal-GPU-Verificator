@@ -127,6 +127,17 @@ pub trait Subject: Send + Sync {
         false
     }
 
+    /// Whether each call into the code takes a lock before it does or looks at anything else,
+    /// for the same input always the same one. Only for code that announces all its locks.
+    ///
+    /// If another thread has that lock, the call could only wait for it. So `ugv explore` does
+    /// not let it begin there, which saves many orders that make no difference. But if a call
+    /// looks at something before, for example at an atomic variable, orders are left out in
+    /// which it matters. Without this, the beginning of a call can always be chosen.
+    fn begins_with_a_lock(&self) -> bool {
+        false
+    }
+
     /// Current memory figures.
     fn memory(&self) -> MemoryReport;
 

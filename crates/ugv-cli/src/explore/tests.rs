@@ -1,14 +1,18 @@
 //! The search with small programs whose orders can be counted by hand.
 
+use super::file::{self, Head};
 use super::search::{Budget, Scope, Searched, search};
-use super::shrink::shrink;
-use super::trial::{Code, What, decisions};
+use super::shrink::{Case, shrink};
+use super::trial::{Chosen, Code, Decision, What, decisions};
+use super::{Asked, Ended, Request, keep_quiet, run};
 use crate::{ReferenceTarget, RuleSettings, Target};
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, PoisonError};
-use ugv_core::explore::{Choice, Cost, Pick, RunConfig, frames};
+use ugv_core::explore::{Choice, Cost, Pick, Place, RunConfig, frames};
 use ugv_core::{
-    Access, AccessKind, Factory, Harness, MemoryReport, Placement, PlacementId, Subject, Work,
+    Access, AccessKind, Factory, Harness, MemoryReport, Placement, PlacementId, Profile, Subject,
+    Work,
 };
 use ugv_judge::Rule;
 use ugv_trace::synth::Scenario;
@@ -148,6 +152,234 @@ fn each_level_has_as_many_orders_as_counted_by_hand() {
     let some = search_in(&code, &inputs, 9, &scope);
     // The second level would need more than half of it.
     assert_eq!((some.random, some.counts.orders), (7, 9));
+}
+
+/// Two frames with one call and one step in each.
+fn two_frames() -> Vec<Input> {
+    let step = Input::Maintenance;
+    vec![created(1), step, created(2), step]
+}
+
+#[test]
+fn only_the_first_search_keeps_to_one_frame() {
+    let rules = RuleSettings::default();
+    let run = RunConfig {
+        settle_ns: 0,
+        ..RunConfig::default()
+    };
+    let target = Steps(1, 1);
+    let code = Code::new(&target, "only", None, &rules, run).unwrap();
+    let inputs = trace(&two_frames());
+    let level = |scope: Scope| {
+        let searched = search_in(&code, &inputs, 1000, &scope);
+        let level = &searched.levels[0];
+        assert_eq!((level.cost, level.complete), (Cost::default(), true));
+        level.orders
+    };
+    // In each frame, the call or the step can be first, and that is no switch. The recorded
+    // order, and one for each frame.
+    assert_eq!(level(Scope::default()), 3);
+    // And both.
+    let anywhere = Scope {
+        anywhere: true,
+        ..Scope::default()
+    };
+    assert_eq!(level(anywhere), 4);
+}
+
+/// In the second frame, it panics if the step comes in the middle of the call. It also does
+/// without a switch, if the step is first in both frames.
+struct InBoth;
+
+#[derive(Default)]
+struct Seen {
+    steps: u32,
+    early: bool,
+    inside: bool,
+    begun: BTreeSet<ResourceId>,
+}
+
+struct InBothCode(Harness, Mutex<Seen>);
+
+impl Subject for InBothCode {
+    fn input(&self, input: &Input) {
+        let seen = || self.1.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Input::ResourceCreated { id, .. } = input {
+            seen().begun.insert(*id);
+            seen().inside = true;
+            self.0.points.hit("inside");
+            seen().inside = false;
+        }
+    }
+
+    fn maintain(&self) {
+        let mut seen = self.1.lock().unwrap_or_else(PoisonError::into_inner);
+        seen.steps += 1;
+        let begun = |id| seen.begun.contains(&ResourceId(id));
+        let early = !begun(seen.steps.into());
+        let wrong = seen.steps == 2 && begun(1) && (seen.inside || (seen.early && early));
+        assert!(!wrong, "the step came too early");
+        seen.early = early;
+    }
+
+    fn memory(&self) -> MemoryReport {
+        MemoryReport::default()
+    }
+
+    fn finish(&self) {}
+}
+
+impl Target for InBoth {
+    fn name(&self) -> &str {
+        "in both"
+    }
+
+    fn configs(&self) -> Vec<String> {
+        vec!["only".to_owned()]
+    }
+
+    fn factory(&self, _: &str, _: Option<&str>) -> Result<Box<Factory<'static>>, String> {
+        Ok(Box::new(|harness| {
+            Box::new(InBothCode(harness, Mutex::default()))
+        }))
+    }
+}
+
+/// With what a workload needs for `ugv replay`.
+fn in_both() -> InputTrace {
+    let list = ListId::new(1);
+    let used = Input::FirstUse {
+        id: ResourceId(1),
+        queue: QUEUE,
+        kind: UseKind::View,
+        list,
+    };
+    let submitted = Input::Submitted {
+        queue: QUEUE,
+        submission: SubmissionId(1),
+        list,
+    };
+    let mut inputs = two_frames();
+    inputs.extend([used, submitted, Input::Maintenance]);
+    trace(&inputs)
+}
+
+#[test]
+fn not_with_less_is_only_said_after_a_look_at_several_frames() {
+    keep_quiet();
+    let rules = RuleSettings::default();
+    let code = Code::new(&InBoth, "only", None, &rules, RunConfig::default()).unwrap();
+    let orders = code.orders(&in_both()).unwrap();
+    let plan = orders.runner.plan();
+    // The step goes on while the second call is inside.
+    let chooser = |choice: &Choice| {
+        let inside = choice.spot.place == Place::Point("inside".into());
+        usize::from(inside && choice.window == 1)
+    };
+    let tried = orders.run(Box::new(chooser), false).unwrap();
+    assert_eq!(tried.cost().switches, 1);
+    let what = tried.findings[0].what.clone();
+    let decided = decisions(&tried.ran.trail, plan);
+    let case = shrink(&code, &plan.with_threads(), decided, &what).unwrap();
+    assert_eq!((case.cost, case.fewest), (Cost::default(), true));
+}
+
+#[test]
+fn after_a_fix_the_other_orders_can_be_unusual_in_several_frames() {
+    keep_quiet();
+    let inputs = in_both();
+    let mut head = Head::new("only", None, Profile::None, 1, 0, 1, true);
+    head.finding = "panic".to_owned();
+    head.kind = "the step came too early".to_owned();
+    let gone = Decision {
+        thread: Some(1),
+        seq: Some(0),
+        place: Place::Point("gone".into()),
+        nth: 1,
+        choice: Chosen::Time,
+    };
+    let case = Case {
+        inputs,
+        decisions: vec![gone],
+        cost: Cost::default(),
+        fewest: true,
+    };
+    let dir = std::env::temp_dir();
+    let name = |what: &str| dir.join(format!("ugv-{}-{what}", std::process::id()));
+    let (order, json) = (name("in-both.order"), name("in-both.json"));
+    file::save(&order, &head, &case).unwrap();
+    let request = Request {
+        target: &InBoth,
+        what: Asked::Repeat {
+            file: order.clone(),
+            config: None,
+            bug: None,
+        },
+        points: true,
+        runs: None,
+        seconds: None,
+        rules: RuleSettings::default(),
+        save: None,
+        json: Some(json.clone()),
+    };
+    let ended = run(&request).unwrap();
+    let report = std::fs::read_to_string(&json).unwrap();
+    let _ = (std::fs::remove_file(order), std::fs::remove_file(json));
+    assert!(matches!(ended, Ended::Found), "{report}");
+    assert!(report.contains("in-another-order"), "{report}");
+}
+
+/// Comes to as many places in each run, but not to the same ones.
+struct Changing;
+
+struct ChangingCode(Harness, u64);
+
+impl Subject for ChangingCode {
+    fn input(&self, _: &Input) {
+        self.0.points.hit(["one", "other"][self.1 as usize % 2]);
+    }
+
+    fn maintain(&self) {}
+
+    fn memory(&self) -> MemoryReport {
+        MemoryReport::default()
+    }
+
+    fn finish(&self) {}
+}
+
+impl Target for Changing {
+    fn name(&self) -> &str {
+        "changing"
+    }
+
+    fn configs(&self) -> Vec<String> {
+        vec!["only".to_owned()]
+    }
+
+    fn factory(&self, _: &str, _: Option<&str>) -> Result<Box<Factory<'static>>, String> {
+        let runs = AtomicU64::new(0);
+        Ok(Box::new(move |harness| {
+            let nth = runs.fetch_add(1, Ordering::Relaxed);
+            Box::new(ChangingCode(harness, nth))
+        }))
+    }
+}
+
+#[test]
+fn code_that_comes_to_other_places_each_time_is_noticed() {
+    let rules = RuleSettings::default();
+    let code = Code::new(&Changing, "only", None, &rules, RunConfig::default()).unwrap();
+    let orders = code.orders(&trace(&two_frames())).unwrap();
+    let budget = Budget {
+        runs: 1000,
+        time: None,
+    };
+    let error = search(&orders, &budget, &Scope::default()).err().unwrap();
+    assert!(
+        error.contains("something that is different each time"),
+        "{error}"
+    );
 }
 
 /// Prepares what a list uses, submits it, and forgets nothing, but a maintenance step that comes

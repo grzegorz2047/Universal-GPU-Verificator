@@ -284,21 +284,30 @@ pub(crate) fn shrink(
             case.fewest = true;
             return Ok(case);
         }
-        // In a small workload, all orders with fewer switches can be tried.
+        // In a small workload, all orders with fewer switches can be tried. Those with everything
+        // unusual in one frame come first: they are fewer. But only all of them show that there is
+        // nothing with less.
         let orders = code.orders(&case.inputs)?;
         let budget = Budget {
             runs: FEWER,
             time: None,
         };
-        let scope = Scope {
-            below: Some(sum(case.cost)),
-            what: Some(what.clone()),
-            ..Scope::default()
-        };
-        let searched = search(&orders, &budget, &scope)?;
-        let Some(better) = searched.found else {
-            let all = searched.levels.iter().all(|l| l.complete);
-            case.fewest = all && searched.windows.is_none();
+        let mut better = None;
+        for anywhere in [false, true] {
+            let scope = Scope {
+                below: Some(sum(case.cost)),
+                what: Some(what.clone()),
+                anywhere,
+                ..Scope::default()
+            };
+            let searched = search(&orders, &budget, &scope)?;
+            case.fewest = anywhere && searched.levels.iter().all(|l| l.complete);
+            better = searched.found;
+            if better.is_some() {
+                break;
+            }
+        }
+        let Some(better) = better else {
             return Ok(case);
         };
         case.decisions = decisions(&better.ran.trail, orders.runner.plan());

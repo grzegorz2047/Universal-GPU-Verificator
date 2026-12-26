@@ -4,17 +4,19 @@
 
 use crate::Planted;
 use order_mistakes::{Finding, PLANTED, SECOND};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Mutex, PoisonError};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, PoisonError, mpsc};
 use std::thread;
+use std::time::Duration;
 use ugv_cli::{Checker, LiveRun, RuleSettings, judge_recording};
 use ugv_core::live::SystemClock;
-use ugv_core::{Clock, FaultPlan, Profile, ReplayConfig, ReplayError};
-use ugv_judge::Verdict;
+use ugv_core::{Clock, FaultPlan, Nanos, Profile, ReplayConfig, ReplayError};
+use ugv_judge::{JudgeConfig, Verdict};
 use ugv_trace::InputTrace;
 use ugv_trace::synth::Scenario;
 
@@ -125,7 +127,10 @@ fn workload(scenario: Scenario) -> String {
 /// How a search ended.
 struct Ended {
     hit: Option<Hit>,
-    verdict: String,
+    /// Of a saved order: `again`, `in-another-order`, `something-else` or `nothing`.
+    shown: String,
+    /// The saved order did not fit any more at one of its steps.
+    misfit: bool,
 }
 
 /// `explore` once. The error says what went wrong with the command.
@@ -152,30 +157,25 @@ fn explore(args: &[String], seconds: u64) -> Result<Ended, String> {
             .unwrap_or(0.0),
         repeated: number("/result/finding/repeated"),
     });
-    let verdict = report.pointer("/result/verdict").and_then(Value::as_str);
-    let verdict = verdict.unwrap_or_default().to_owned();
-    Ok(Ended { hit, verdict })
+    let shown = report.pointer("/result/repeat/shown");
+    Ok(Ended {
+        hit,
+        shown: shown.and_then(Value::as_str).unwrap_or_default().to_owned(),
+        misfit: report.pointer("/result/repeat/fits") == Some(&Value::Bool(false)),
+    })
 }
 
 /// Correct programs: the name, the file next to this one, their configurations, and rules that they
-/// need.
+/// need. The grace periods are short, or no memory would be used again in so short a workload. The
+/// planted mistakes are searched for in some of the same configurations.
 const CORRECT: [(&str, &str, &[&str], Option<&str>); 5] = [
     (
         "reference allocator",
         "ugv",
-        &[
-            "first-fit,grace-ms=1",
-            "fullest-heap,grace-ms=1",
-            "first-fit",
-        ],
+        &["first-fit,grace-ms=1", "fullest-heap,grace-ms=1"],
         None,
     ),
-    (
-        "copy without a mistake",
-        "order-mistakes",
-        &["first-fit,grace-ms=1", "fullest-heap", "first-fit"],
-        None,
-    ),
+    ("copy without a mistake", "order-mistakes", &GRACE, None),
     (
         "attach-gpu-alloc",
         "attach-gpu-alloc",
@@ -185,7 +185,7 @@ const CORRECT: [(&str, &str, &[&str], Option<&str>); 5] = [
     (
         "attach-regions",
         "attach-regions",
-        &["whole-heap", "quarter-heap"],
+        &["eighth-heap", "sixteenth-heap"],
         Some("examples/attach-regions/rules.json"),
     ),
     (
@@ -196,11 +196,20 @@ const CORRECT: [(&str, &str, &[&str], Option<&str>); 5] = [
     ),
 ];
 
+const GRACE: [&str; 4] = [
+    "first-fit,grace-ms=1",
+    "first-fit,grace-ms=0",
+    "fullest-heap,grace-ms=1",
+    "fullest-heap,grace-ms=0",
+];
+
 /// Many orders of correct code. An alarm is either a mistake in it or one in `ugv`.
 fn no_alarms(options: &Options) -> Result<(), String> {
     println!(
-        "| Program | Searches | Orders | Alarms | Two calls open at once | Different to the code |\n\
-         |---|---|---|---|---|---|"
+        "Rules 1 and 2 only have something to check if memory is used again. The last three columns \
+         count only such orders.\n\n\
+         | Program | Searches | Orders | Alarms | Memory used again | Two calls open at once | \
+         Different to the code |\n|---|---|---|---|---|---|---|"
     );
     let here = std::env::current_exe().map_err(|e| e.to_string())?;
     let here = here.parent().unwrap_or(&here);
@@ -209,19 +218,19 @@ fn no_alarms(options: &Options) -> Result<(), String> {
     for (name, file, configs, rules) in CORRECT {
         let file = here.join(format!("{file}{}", std::env::consts::EXE_SUFFIX));
         if !file.exists() {
-            println!(
-                "| {name} | SKIPPED: {} is not there | | | | |",
+            return Err(format!(
+                "{} is not there; the documentation of {name} says how to build it",
                 file.display()
-            );
-            continue;
+            ));
         }
         let [
             mut searches,
             mut orders,
+            mut reused,
             mut overlapped,
             mut distinct,
             mut found,
-        ] = [0; 5];
+        ] = [0; 6];
         for seed in 1..=options.seeds {
             for scenario in Scenario::ALL {
                 // Each seed has other faults, and each configuration comes with each of them.
@@ -254,10 +263,11 @@ fn no_alarms(options: &Options) -> Result<(), String> {
                 let said = started(&file, &args, 1200)?.ok_or("it got stuck")?.1;
                 let report: Value = serde_json::from_str(&said)
                     .map_err(|e| format!("{name} {}: {e}", args.join(" ")))?;
-                let tried = &report["result"]["tried"];
+                orders += report["result"]["tried"]["orders"].as_u64().unwrap_or(0);
+                let tried = &report["result"]["tried"]["memory_reused"];
                 let number = |key: &str| tried[key].as_u64().unwrap_or(0);
                 searches += 1;
-                orders += number("orders");
+                reused += number("orders");
                 overlapped += number("overlapped");
                 distinct += number("distinct");
                 if !report["result"]["finding"].is_null() {
@@ -273,9 +283,18 @@ fn no_alarms(options: &Options) -> Result<(), String> {
                 }
             }
         }
-        println!("| {name} | {searches} | {orders} | {found} | {overlapped} | {distinct} |");
+        println!(
+            "| {name} | {searches} | {orders} | {found} | {reused} | {overlapped} | {distinct} |"
+        );
+        if reused == 0 {
+            return Err(format!(
+                "{name} never used memory again, so this says nothing"
+            ));
+        }
     }
-    println!("\nHow often two inputs were open at once:\n");
+    println!(
+        "\nHow often two inputs were open at once in the orders in which memory was used again:\n"
+    );
     let names = CORRECT.map(|(name, ..)| name);
     println!(
         "| Inputs | {} |\n|---|{}",
@@ -316,10 +335,11 @@ fn chosen(options: &Options) -> impl Iterator<Item = &'static order_mistakes::Pl
 fn explored(options: &Options) -> Result<(), String> {
     println!(
         "| Mistake | Predicted | Seeds | Orders | Seconds | Shown as | No more than predicted | \
-         Repeated |\n|---|---|---|---|---|---|---|---|"
+         Repeated | Did not end |\n|---|---|---|---|---|---|---|---|---|"
     );
     for planted in chosen(options) {
         let mut hits = Vec::new();
+        let mut stopped = 0;
         for seed in 1..=options.seeds {
             let mut args: Vec<String> = vec![
                 "--bug".into(),
@@ -341,9 +361,13 @@ fn explored(options: &Options) -> Result<(), String> {
                 let file = dir.join(format!("{}-{seed}.order", planted.name));
                 args.extend(["--save".into(), file.display().to_string()]);
             }
-            let ended = explore(&args, options.seconds)
-                .map_err(|e| format!("{} with the seed {seed}: {e}", planted.name))?;
-            hits.extend(ended.hit);
+            match explore(&args, options.seconds) {
+                Ok(ended) => hits.extend(ended.hit),
+                Err(e) => {
+                    eprintln!("{} with the seed {seed}: {e}", planted.name);
+                    stopped += 1;
+                }
+            }
         }
         let mut shown: BTreeMap<&str, u64> = BTreeMap::new();
         for hit in &hits {
@@ -357,7 +381,7 @@ fn explored(options: &Options) -> Result<(), String> {
             h.switches + h.fences <= u64::from(planted.switches + planted.moved_fences)
         });
         println!(
-            "| `{}` | {}, {} + {} | {} of {} | {} | {:.1} | {} | {} of {} | {} of {} |",
+            "| `{}` | {}, {} + {} | {} of {} | {} | {:.1} | {} | {} of {} | {} of {} | {stopped} |",
             planted.name,
             name(planted.finding),
             planted.switches,
@@ -389,31 +413,35 @@ fn saved(options: &Options, name: &str) -> Result<Vec<String>, String> {
 fn repairs(options: &Options) -> Result<(), String> {
     println!(
         "| Mistake | Saved orders | Right repair: found | Moved gap: the same found again | \
-         Moved gap: something else found | Moved gap: the file still fitted |\n\
-         |---|---|---|---|---|---|"
+         Moved gap: something else found | Moved gap: the file still fitted | Did not end |\n\
+         |---|---|---|---|---|---|---|"
     );
     for planted in chosen(options) {
         let files = saved(options, planted.name)?;
-        let [mut right, mut wrong, mut other, mut fitted] = [0; 4];
+        let [mut right, mut wrong, mut other, mut fitted, mut stopped] = [0; 5];
         for file in &files {
-            let repeat = |variant: &str| {
+            let mut repeat = |variant: &str| {
                 let bug = format!("{}:{variant}", planted.name);
-                explore(&["--repeat", file, "--bug", &bug].map(str::to_owned), 120)
+                let ended = explore(&["--repeat", file, "--bug", &bug].map(str::to_owned), 120);
+                let ended = ended.map_err(|e| {
+                    eprintln!("{file} with {bug}: {e}");
+                    stopped += 1;
+                });
+                ended.ok()
             };
-            right += u64::from(repeat("fixed")?.hit.is_some());
-            let moved = repeat("moved")?;
-            if moved.hit.is_some() {
-                let says = |part: &str| moved.verdict.contains(part);
-                if says("shows it again") || says("The same rule broke in another order") {
-                    wrong += 1;
-                } else {
-                    other += 1;
+            let fixed = repeat("fixed");
+            right += u64::from(fixed.is_some_and(|fixed| fixed.hit.is_some()));
+            if let Some(moved) = repeat("moved") {
+                match moved.shown.as_str() {
+                    "again" | "in-another-order" => wrong += 1,
+                    "something-else" => other += 1,
+                    _ => {}
                 }
+                fitted += u64::from(!moved.misfit);
             }
-            fitted += u64::from(!moved.verdict.contains("no longer fits"));
         }
         println!(
-            "| `{}` | {} | {right} | {wrong} | {other} | {fitted} |",
+            "| `{}` | {} | {right} | {wrong} | {other} | {fitted} | {stopped} |",
             planted.name,
             files.len()
         );
@@ -432,8 +460,14 @@ fn repeated(options: &Options) -> Result<(), String> {
             // Each time, the report says how often it was in 10 runs.
             for _ in 0..10 {
                 let args = ["--repeat", file].map(str::to_owned);
-                let ended = explore(&args, 60)?;
-                if ended.verdict.contains("shows it again") {
+                let ended = match explore(&args, 60) {
+                    Ok(ended) => ended,
+                    Err(e) => {
+                        eprintln!("{file}: {e}");
+                        break;
+                    }
+                };
+                if ended.shown == "again" && !ended.misfit {
                     times += ended.hit.map_or(0, |hit| hit.repeated);
                 }
             }
@@ -444,96 +478,136 @@ fn repeated(options: &Options) -> Result<(), String> {
     Ok(())
 }
 
-/// The same mistakes with what there was before.
+/// What `table one` says about one seed.
+#[derive(Default, Serialize, Deserialize)]
+struct One {
+    /// What was found before the time was over: the name of the rule, or `panic`.
+    what: Option<String>,
+    /// Runs that ended before the time was over.
+    runs: u64,
+    /// Runs in which no thread went on any more.
+    hung: u64,
+    seconds: f64,
+}
+
+/// The same mistakes with what there was before, and the same for their right repairs. Whatever
+/// is found in a repair says nothing about the mistake either.
 fn others(method: &str, options: &Options) -> Result<(), String> {
-    println!("| Mistake | Seeds | Shown as | Runs | Seconds |\n|---|---|---|---|---|");
+    println!(
+        "| Mistake | Seeds | Shown as | Seconds | Runs for a seed | Seeds with a run that hung | \
+         Right repair: found | Right repair: hung |\n|---|---|---|---|---|---|---|---|"
+    );
     // A run in real time mostly waits, so several can go on at once.
     let workers = if method == "real-time" { 4 } else { 1 };
     for planted in chosen(options) {
-        let next = AtomicU64::new(1);
-        let hits = Mutex::new(Vec::new());
-        thread::scope(|scope| {
-            for _ in 0..workers {
-                scope.spawn(|| {
-                    loop {
-                        let seed = next.fetch_add(1, Ordering::Relaxed);
-                        if seed > options.seeds {
-                            break;
+        let run = |variant: &str| -> Result<Vec<One>, String> {
+            let next = AtomicU64::new(1);
+            let all = Mutex::new(Vec::new());
+            thread::scope(|scope| {
+                for _ in 0..workers {
+                    scope.spawn(|| {
+                        loop {
+                            let seed = next.fetch_add(1, Ordering::Relaxed);
+                            if seed > options.seeds {
+                                break;
+                            }
+                            let bug = format!("{}{variant}", planted.name);
+                            let args = ["table", "one", method, &bug];
+                            let mut args: Vec<String> = args.map(str::to_owned).into();
+                            args.extend([seed.to_string(), options.seconds.to_string()]);
+                            let one = again(&args, options.seconds + STUCK).and_then(|ended| {
+                                let (_, text) = ended.ok_or("it got stuck")?;
+                                serde_json::from_str::<One>(&text).map_err(|e| e.to_string())
+                            });
+                            let one = one.map_err(|e| format!("{bug} with the seed {seed}: {e}"));
+                            let mut all = all.lock().unwrap_or_else(PoisonError::into_inner);
+                            all.push(one);
                         }
-                        let args = ["table", "one", method, planted.name];
-                        let mut args: Vec<String> = args.map(str::to_owned).into();
-                        args.extend([seed.to_string(), options.seconds.to_string()]);
-                        let hit = match again(&args, options.seconds + 60) {
-                            Ok(Some((_, text))) => serde_json::from_str::<Value>(&text).ok(),
-                            // Mostly a deadlock.
-                            _ => Some(serde_json::json!({ "what": "stuck" })),
-                        };
-                        let hit = hit.filter(|h| h["what"].is_string());
-                        let mut hits = hits.lock().unwrap_or_else(PoisonError::into_inner);
-                        hits.extend(hit);
-                    }
-                });
-            }
-        });
-        let hits = hits.into_inner().unwrap_or_else(PoisonError::into_inner);
+                    });
+                }
+            });
+            let all = all.into_inner().unwrap_or_else(PoisonError::into_inner);
+            all.into_iter().collect()
+        };
+        let (mistake, repair) = (run("")?, run(":fixed")?);
         let mut shown: BTreeMap<&str, u64> = BTreeMap::new();
-        for hit in &hits {
-            let what = hit["what"].as_str().unwrap_or_default();
+        for what in mistake.iter().filter_map(|one| one.what.as_deref()) {
             *shown.entry(what).or_default() += 1;
         }
+        let found = |all: &[One]| all.iter().filter(|one| one.what.is_some()).count();
+        let hung = |all: &[One]| all.iter().filter(|one| one.hung > 0).count();
         let shown: Vec<String> = shown
             .iter()
             .map(|(what, n)| format!("{what} {n}"))
             .collect();
-        let number = |key: &str| {
-            let all = hits.iter().filter_map(|h| h[key].as_f64());
-            median(all.collect())
-        };
+        let hits = mistake.iter().filter(|one| one.what.is_some());
         println!(
-            "| `{}` | {} of {} | {} | {} | {:.1} |",
+            "| `{}` | {} of {} | {} | {:.1} | {} | {} | {} | {} |",
             planted.name,
-            hits.len(),
+            found(&mistake),
             options.seeds,
             shown.join(", "),
-            number("runs"),
-            number("seconds")
+            median(hits.map(|one| one.seconds).collect()),
+            median(mistake.iter().map(|one| one.runs as f64).collect()),
+            hung(&mistake),
+            found(&repair),
+            hung(&repair)
         );
     }
     Ok(())
 }
 
-/// One mistake with one seed: `METHOD NAME SEED SECONDS`.
+/// One mistake, or a repair of it, with one seed: `METHOD NAME SEED SECONDS`.
 fn one(args: &[String]) -> Result<(), String> {
     let [method, name, seed, seconds] = args else {
         return Err("METHOD NAME SEED SECONDS".to_owned());
     };
-    let planted = PLANTED.iter().chain(SECOND).find(|p| p.name == *name);
+    let mistake = name.split(':').next().unwrap_or_default();
+    let planted = PLANTED.iter().chain(SECOND).find(|p| p.name == mistake);
     let planted = planted.ok_or("unknown mistake")?;
     let number = |text: &String| text.parse::<u64>().map_err(|e| e.to_string());
-    let (seed, seconds) = (number(seed)?, number(seconds)?);
-    let rules = RuleSettings::default();
-    let checker = Checker::new(&Planted, planted.config, Some(planted.name), &rules)?;
-    let clock = SystemClock::new();
-    let (what, runs) = if method == "real-time" {
-        let what = real_time(&checker, planted.workload, seed, &rules)?;
-        // The steps end with the last input, but a queue can be busy for seconds after that. Then
-        // correct code breaks rule 3, too, and nobody would take that for a hint.
-        let right = format!("{}:fixed", planted.name);
-        let right = Checker::new(&Planted, planted.config, Some(&right), &rules)?;
-        let same = match &what {
-            Some(_) => real_time(&right, planted.workload, seed, &rules)?,
-            None => None,
-        };
-        (what.filter(|what| same.as_ref() != Some(what)), 1)
-    } else {
-        thread_switches(&checker, planted.workload, seed, seconds)
+    let task = Task {
+        workload: planted.workload,
+        config: planted.config,
+        bug: name.clone(),
+        seed: number(seed)?,
+        until: number(seconds)? * 1_000_000_000,
+        clock: SystemClock::new(),
     };
-    let seconds = clock.now() as f64 / 1e9;
+    let one = if method == "real-time" {
+        real_time(task)?
+    } else {
+        thread_switches(&task)?
+    };
     println!(
         "{}",
-        serde_json::json!({ "what": what, "runs": runs, "seconds": seconds })
+        serde_json::to_string(&one).map_err(|e| e.to_string())?
     );
     Ok(())
+}
+
+/// What `table one` has to do.
+struct Task {
+    workload: Scenario,
+    config: &'static str,
+    bug: String,
+    seed: u64,
+    until: Nanos,
+    clock: SystemClock,
+}
+
+impl Task {
+    fn checker<'a>(&self, rules: &'a RuleSettings) -> Result<Checker<'a>, String> {
+        Checker::new(&Planted, self.config, Some(&self.bug), rules)
+    }
+
+    fn is_over(&self) -> bool {
+        self.clock.now() >= self.until
+    }
+
+    fn seconds(&self) -> f64 {
+        self.clock.now() as f64 / 1e9
+    }
 }
 
 fn broken(verdict: &Verdict) -> Option<String> {
@@ -541,40 +615,104 @@ fn broken(verdict: &Verdict) -> Option<String> {
     first.map(|v| v.rule.name().to_owned())
 }
 
-/// The workload of six seconds, once, with threads that nobody holds up.
-fn real_time(
-    checker: &Checker<'_>,
-    scenario: Scenario,
-    seed: u64,
-    rules: &RuleSettings,
-) -> Result<Option<String>, String> {
-    match LiveRun::of_script(checker, &scenario.quick(seed)) {
-        Ok(run) => {
-            let verdict = judge_recording(&run.recording, &Planted, rules);
-            Ok(broken(&verdict.map_err(|e| e.to_string())?))
-        }
-        Err(e) if e.to_string().contains("panicked") => Ok(Some("panic".to_owned())),
-        Err(e) => Err(e.to_string()),
+/// So many runs in real time go on at once for one seed. They mostly wait.
+const AT_ONCE: usize = 8;
+
+/// A run in real time that takes so much longer than the last one could has hung.
+const HUNG: Nanos = 20_000_000_000;
+
+/// Runs with threads that nobody holds up, one after the other until the time is over. Every second
+/// one is of the short workload that `explore` uses, and the others are of the usual one, if that
+/// fits into the time. After the last input, maintenance goes on until all queues are empty and the
+/// limit of rule 3 is over. So correct code breaks nothing.
+fn real_time(task: Task) -> Result<One, String> {
+    let settle = JudgeConfig::default().reclaim_within_ns + 500_000_000;
+    let fits = |inputs: &InputTrace| {
+        let last = inputs.records().last().map_or(0, |r| r.at_ns);
+        last + settle < task.until
+    };
+    let mut workloads = vec![task.workload.short(task.seed)];
+    workloads.extend(Some(task.workload.quick(task.seed)).filter(fits));
+    let shared = Arc::new((task, workloads));
+    let (tell, hear) = mpsc::channel::<Result<Option<String>, String>>();
+    let begun = Arc::new(AtomicUsize::new(0));
+    let stop = Arc::new(AtomicBool::new(false));
+    // A run in which the threads wait for each other never ends, and this must not wait for it.
+    for _ in 0..AT_ONCE {
+        let (shared, tell, begun, stop) =
+            (shared.clone(), tell.clone(), begun.clone(), stop.clone());
+        thread::spawn(move || {
+            let (task, workloads) = &*shared;
+            let rules = RuleSettings::default();
+            while !stop.load(Ordering::Relaxed) && !task.is_over() {
+                let nth = begun.fetch_add(1, Ordering::Relaxed);
+                let run = || -> Result<Option<String>, String> {
+                    let checker = task.checker(&rules)?;
+                    let inputs = &workloads[nth % workloads.len()];
+                    match LiveRun::until_settled(&checker, inputs, settle) {
+                        Ok(run) => {
+                            let verdict = judge_recording(&run.recording, &Planted, &rules);
+                            Ok(broken(&verdict.map_err(|e| e.to_string())?))
+                        }
+                        Err(e) if e.to_string().contains("panicked") => {
+                            Ok(Some("panic".to_owned()))
+                        }
+                        Err(e) => Err(e.to_string()),
+                    }
+                };
+                if tell.send(run()).is_err() {
+                    return;
+                }
+            }
+        });
     }
+    drop(tell);
+    let task = &shared.0;
+    let mut one = One::default();
+    let mut ended = 0;
+    loop {
+        let wait = (task.until + HUNG).saturating_sub(task.clock.now());
+        match hear.recv_timeout(Duration::from_nanos(wait)) {
+            Ok(what) => {
+                let what = what?;
+                ended += 1;
+                if !task.is_over() {
+                    one.runs += 1;
+                    if what.is_some() {
+                        one.what = what;
+                        one.seconds = task.seconds();
+                        // Nothing more has to be known about this seed.
+                        stop.store(true, Ordering::Relaxed);
+                        return Ok(one);
+                    }
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                one.hung = (begun.load(Ordering::Relaxed) - ended) as u64;
+                break;
+            }
+        }
+    }
+    Ok(one)
 }
 
 /// Replays with forced switches, on all processors, each with other places for them. Every second
 /// one is of the short workload that `explore` uses, and the others are of the usual one.
-fn thread_switches(
-    checker: &Checker<'_>,
-    scenario: Scenario,
-    seed: u64,
-    seconds: u64,
-) -> (Option<String>, usize) {
-    let workloads: [InputTrace; 2] = [scenario.short(seed), scenario.quick(seed)];
-    let clock = SystemClock::new();
+fn thread_switches(task: &Task) -> Result<One, String> {
+    let rules = RuleSettings::default();
+    let checker = task.checker(&rules)?;
+    let workloads: [InputTrace; 2] = [
+        task.workload.short(task.seed),
+        task.workload.quick(task.seed),
+    ];
     let next = AtomicUsize::new(0);
-    let found: Mutex<Option<String>> = Mutex::default();
-    let look = || found.lock().unwrap_or_else(PoisonError::into_inner);
+    let one: Mutex<One> = Mutex::default();
+    let look = || one.lock().unwrap_or_else(PoisonError::into_inner);
     thread::scope(|scope| {
         for _ in 0..thread::available_parallelism().map_or(1, usize::from) {
             scope.spawn(|| {
-                while look().is_none() && clock.now() < seconds * 1_000_000_000 {
+                while look().what.is_none() && !task.is_over() {
                     let nth = next.fetch_add(1, Ordering::Relaxed);
                     let inputs = &workloads[nth % 2];
                     let last = inputs.records().last().map_or(0, |r| r.at_ns);
@@ -585,18 +723,32 @@ fn thread_switches(
                         ..ReplayConfig::default()
                     };
                     let judged = checker.replay(inputs, &config);
-                    let what = broken(&judged.verdict).or(match judged.summary {
-                        Err(ReplayError::Panicked { .. }) => Some("panic".to_owned()),
-                        Err(_) => Some("stuck".to_owned()),
-                        Ok(_) => None,
-                    });
-                    if what.is_some() {
-                        *look() = what;
+                    let (panic, hung) = match judged.summary {
+                        // `ugv` gave up after 20 s. The forced switch asks for something that the
+                        // held thread keeps, in correct code, too. So this says nothing.
+                        Err(ReplayError::Panicked { message, .. })
+                            if message.contains("did not return within") =>
+                        {
+                            (None, 1)
+                        }
+                        Err(ReplayError::Panicked { .. }) => (Some("panic".to_owned()), 0),
+                        Err(_) => (None, 1),
+                        Ok(_) => (None, 0),
+                    };
+                    let mut one = look();
+                    one.hung += hung;
+                    if !task.is_over() && hung == 0 {
+                        one.runs += 1;
+                        if let Some(what) = broken(&judged.verdict).or(panic)
+                            && one.what.is_none()
+                        {
+                            one.what = Some(what);
+                            one.seconds = task.seconds();
+                        }
                     }
                 }
             });
         }
     });
-    let found = look().take();
-    (found, next.load(Ordering::Relaxed))
+    Ok(one.into_inner().unwrap_or_else(PoisonError::into_inner))
 }

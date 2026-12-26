@@ -16,7 +16,8 @@ const RUNS: &str = "1200";
 fn seed(planted: &Planted) -> &'static str {
     match planted.name {
         "value-chosen-early" => "4",
-        "flag-instead-of-count" => "2",
+        "values-not-compared-again" | "never-below-the-start" | "only-uses-looked-at" => "2",
+        "flag-instead-of-count" => "6",
         "memory-made-twice" => "5",
         _ => "1",
     }
@@ -112,7 +113,9 @@ fn every_planted_mistake_is_found_and_repeats_until_it_is_repaired() {
         // The right repair gives no finding, and the report never says that it is one.
         let repeat = |variant: &str| {
             let bug = format!("{name}:{variant}");
-            let args = ["--repeat", file.to_str().unwrap(), "--bug", &bug];
+            let mut args = vec!["--repeat", file.to_str().unwrap(), "--bug", &bug];
+            // The command `table repairs` tries more.
+            args.extend(["--runs", "4000"]);
             explore(&format!("{name}-{variant}"), &args)
         };
         let (status, said, result) = repeat("fixed");
@@ -154,11 +157,48 @@ fn a_file_that_no_longer_fits_says_at_which_step() {
     let changed = text.replacen("\"place\":\"", "\"place\":\"point gone, ", 1);
     assert_ne!(changed, text);
     std::fs::write(&other, changed).unwrap();
-    let (status, said, _) = explore("another", &["--repeat", other.to_str().unwrap()]);
+    let again = |file: &Path| explore("another", &["--repeat", file.to_str().unwrap()]);
+    let (status, said, result) = again(&other);
     assert_eq!(status, 1, "{said}");
     assert!(said.contains("no longer fits at step 1 of "), "{said}");
     assert!(
         said.contains("The same rule broke in another order"),
         "{said}"
     );
+    assert_eq!(result["repeat"]["fits"], false);
+    assert_eq!(result["repeat"]["shown"], "in-another-order");
+    // Also if what is left of the order still breaks the rule.
+    let (head, rest) = text.split_once('\n').unwrap();
+    let (decision, _) = rest.split_once('\n').unwrap();
+    let gone = decision.replacen("\"place\":\"", "\"place\":\"point gone, ", 1);
+    std::fs::write(&other, format!("{head}\n{gone}\n{rest}")).unwrap();
+    let (status, said, result) = again(&other);
+    assert_eq!(status, 1, "{said}");
+    assert!(said.contains("no longer fits at step 1 of "), "{said}");
+    assert!(said.contains("What is left of it shows it again"), "{said}");
+    assert_eq!(result["repeat"]["fits"], false);
+    assert_eq!(result["repeat"]["shown"], "again");
+    let (_, _, result) = again(&file);
+    assert_eq!(result["repeat"]["fits"], true);
+    assert_eq!(result["repeat"]["misfit"], Value::Null);
+}
+
+/// The same rule can break in another way, which is another mistake.
+#[test]
+fn another_kind_of_the_same_rule_is_something_else() {
+    let planted = PLANTED.iter().find(|p| p.name == "room-before-unplace");
+    let (file, _, result) = found(planted.unwrap(), "kind");
+    let kind = result["finding"]["kind"].as_str().unwrap();
+    let text = std::fs::read_to_string(&file).unwrap();
+    let (from, to) = (format!("\"kind\":\"{kind}\""), "\"kind\":\"leaked\"");
+    let changed = text.replacen(&from, to, 1);
+    assert_ne!(changed, text);
+    std::fs::write(&file, changed).unwrap();
+    let (status, said, result) = explore("kind", &["--repeat", file.to_str().unwrap()]);
+    assert_eq!(status, 1, "{said}");
+    assert!(
+        said.contains("shows something else than rule 4, books-balance (leaked)"),
+        "{said}"
+    );
+    assert_eq!(result["repeat"]["shown"], "something-else");
 }

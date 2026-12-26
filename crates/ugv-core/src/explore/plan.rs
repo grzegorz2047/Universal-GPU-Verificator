@@ -190,8 +190,7 @@ impl Plan {
                     list.thread
                 }
                 Input::Submitted { queue, list, .. } | Input::Discarded { queue, list } => {
-                    let key = (queue, list);
-                    let list = lists.entry(key).or_default();
+                    let list = lists.entry((queue, list)).or_default();
                     if list.last.is_none() {
                         // Nothing was recorded, so it is over at once.
                         list.thread = recording.thread();
@@ -207,7 +206,8 @@ impl Plan {
                     if let Input::Submitted { submission, .. } = input.what {
                         submissions.entry((queue, submission)).or_default().push(i);
                     } else {
-                        lists.remove(&key);
+                        // What is recorded with this number from now on comes after it.
+                        list.uses.clear();
                     }
                     thread
                 }

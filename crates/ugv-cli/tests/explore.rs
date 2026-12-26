@@ -24,7 +24,7 @@ fn ugv(args: &[&str]) -> (i32, String) {
     (status, if status == 2 { errors } else { said })
 }
 
-const REVIVED: [&str; 7] = [
+const REVIVED: [&str; 11] = [
     "explore",
     "--bug",
     "revived-while-being-freed",
@@ -32,6 +32,10 @@ const REVIVED: [&str; 7] = [
     "first-fit,grace-ms=1",
     "--runs",
     "2000",
+    "--workload",
+    "shared-queues",
+    "--seed",
+    "5",
 ];
 
 #[test]
@@ -55,7 +59,6 @@ fn a_mistake_that_no_replay_shows_is_found_shown_and_repeated() {
         "HELD UP at \"release decided,",
         "GOES ON",
         "is free <-- HERE",
-        "all 153 orders with no switch and no moved fence",
         "ThreadSanitizer",
         "LIMITS",
     ] {
@@ -107,7 +110,7 @@ fn a_mistake_that_does_not_depend_on_the_order_is_called_that() {
 #[test]
 fn a_finding_can_need_no_switch_at_all() {
     let mut args = CARELESS.to_vec();
-    args.extend(["--workload", "shared-queues"]);
+    args.extend(["--workload", "shared-queues", "--seed", "5"]);
     let (status, said) = ugv(&args);
     assert_eq!(status, 1, "{said}");
     let sentence = "(old contents read), with no switch and no moved fence.";

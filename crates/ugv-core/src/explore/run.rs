@@ -61,6 +61,10 @@ pub struct Ran {
     /// How often a thread came to a place where another one could have been chosen, if it
     /// could have gone on.
     pub places: u64,
+    /// At so many places, a call was not allowed to begin, because the code says that it would
+    /// only wait for a lock. See
+    /// [`Subject::begins_with_a_lock`](crate::Subject::begins_with_a_lock).
+    pub left_out: u64,
     /// Everything that happened, if it was asked for.
     pub steps: Vec<Step>,
 }
@@ -112,7 +116,8 @@ impl<'a> Runner<'a> {
                 let one = s.names.get(name).is_some_and(|all| all.len() == 1);
                 one.then(|| lock.clone())?
             };
-            hints = Some(s.first.iter().map(only).collect::<Vec<_>>());
+            let begins = gate.subject().is_some_and(|code| code.begins_with_a_lock());
+            hints = begins.then(|| s.first.iter().map(only).collect::<Vec<_>>());
             gate.announces.get().copied().unwrap_or(false)
         })?;
         let (_, announces) = ran;
@@ -251,6 +256,7 @@ impl<'a> Runner<'a> {
             overlaps: std::mem::take(&mut s.overlaps),
             unlocked: std::mem::take(&mut s.unlocked),
             places: s.places,
+            left_out: s.left_out,
             steps: steps.map_or(Vec::new(), |steps| {
                 std::mem::take(&mut *steps.lock().unwrap_or_else(PoisonError::into_inner))
             }),

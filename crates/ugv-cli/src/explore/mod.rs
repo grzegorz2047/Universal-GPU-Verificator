@@ -95,12 +95,39 @@ struct Outcome {
     notes: Vec<String>,
     /// In a sentence or two.
     verdict: String,
+    /// Only if a saved order was run again.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    repeat: Option<RepeatReport>,
     /// Only if something was found.
     finding: Option<FindingReport>,
     /// Rules that were never checked.
     skipped: Vec<SkippedRule>,
     tried: Tries,
     limits: Vec<&'static str>,
+}
+
+/// What became of a saved order.
+#[derive(Clone, Serialize)]
+struct RepeatReport {
+    /// All of its steps were still possible. None if it was not run, because the workload breaks
+    /// a rule in its recorded order, too.
+    fits: Option<bool>,
+    /// The first step that was not.
+    misfit: Option<String>,
+    shown: Shown,
+}
+
+/// What a saved order led to.
+#[derive(Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+enum Shown {
+    /// It shows the same rule and the same kind of violation.
+    Again,
+    /// Another order of the same workload does.
+    InAnotherOrder,
+    /// It, or another order, shows something else.
+    SomethingElse,
+    Nothing,
 }
 
 #[derive(Serialize)]
@@ -148,11 +175,26 @@ struct Tries {
     /// Frames of the workload, and in which of them there were decisions.
     frames: usize,
     windows: Option<Vec<usize>>,
+    /// Except in random orders, everything unusual in an order is in one of these frames.
+    one_frame: bool,
+    /// How often a call could not begin, because the code says that it would only wait for a lock.
+    beginnings_left_out: u64,
     /// Orders in which two calls were open at once.
     overlapped: u64,
     /// So many orders differ in what the code did.
     distinct: usize,
     /// In how many orders two such inputs overlapped, for each pair of them.
+    pairs: Vec<PairReport>,
+    /// The same of the orders in which rules 1 and 2 had something to check, because memory was
+    /// used again.
+    memory_reused: Reused,
+}
+
+#[derive(Default, Serialize)]
+struct Reused {
+    orders: u64,
+    overlapped: u64,
+    distinct: usize,
     pairs: Vec<PairReport>,
 }
 
@@ -211,14 +253,14 @@ fn with(switches: u32, fences: u32, held: u32) -> String {
 }
 
 impl Tries {
-    fn new(searched: &Searched, seed: Option<u64>, plan: &Plan) -> Self {
+    fn new(searched: &Searched, scope: &Scope, plan: &Plan) -> Self {
         let Counts {
             orders,
             overlapped,
             pairs,
             digests,
-            ..
         } = &searched.counts;
+        let reused = &searched.reused;
         let level = |l: &search::Level| LevelReport {
             switches: l.cost.switches,
             moved_fences: l.cost.fences,
@@ -234,12 +276,20 @@ impl Tries {
             orders: *orders,
             levels: searched.levels.iter().map(level).collect(),
             random: searched.random,
-            random_seed: seed.filter(|_| searched.random > 0),
+            random_seed: scope.random.filter(|_| searched.random > 0),
             frames: plan.frames(),
             windows: searched.windows.clone(),
+            one_frame: !scope.anywhere,
+            beginnings_left_out: searched.left_out,
             overlapped: *overlapped,
             distinct: digests.len(),
             pairs: pairs.iter().map(pair).collect(),
+            memory_reused: Reused {
+                orders: reused.orders,
+                overlapped: reused.overlapped,
+                distinct: reused.digests.len(),
+                pairs: reused.pairs.iter().map(pair).collect(),
+            },
         }
     }
 
@@ -264,7 +314,7 @@ impl Tries {
                 self.random_seed.unwrap_or(0)
             );
         }
-        if self.frames > 1 && !self.levels.is_empty() {
+        if self.one_frame && self.frames > 1 && !self.levels.is_empty() {
             let which = match &self.windows {
                 None => format!("each of the {} frames", self.frames),
                 Some(some) => {
@@ -278,6 +328,14 @@ impl Tries {
                  Tried: {which}."
             );
         }
+        if self.beginnings_left_out > 0 {
+            let _ = writeln!(
+                text,
+                "  At {} places in these orders, a call was not allowed to begin: the code says that \
+                 each call begins with a lock, and somebody had it.",
+                thousands(self.beginnings_left_out)
+            );
+        }
         if self.orders > 1 {
             let _ = writeln!(
                 text,
@@ -286,6 +344,12 @@ impl Tries {
                 thousands(self.overlapped),
                 thousands(self.orders),
                 thousands(self.distinct as u64)
+            );
+            let _ = writeln!(
+                text,
+                "  Memory was used again, so that rules 1 and 2 had something to check, in {} of \
+                 them.",
+                thousands(self.memory_reused.orders)
             );
         }
         text
@@ -398,7 +462,7 @@ impl Context<'_> {
     fn search(&self, inputs: &ugv_trace::InputTrace, seed: u64) -> Result<Ended, String> {
         let (verdict, plain) = self.code.replay(inputs)?;
         if let Some(finding) = plain {
-            return self.does_not_depend(&verdict, &finding);
+            return self.does_not_depend(&verdict, &finding, None);
         }
         let orders = self.code.orders(inputs)?;
         let plan = orders.runner.plan();
@@ -420,7 +484,7 @@ impl Context<'_> {
             ..Scope::default()
         };
         let mut searched = search(&orders, &budget, &scope)?;
-        let tries = Tries::new(&searched, Some(seed), plan);
+        let tries = Tries::new(&searched, &scope, plan);
         let Some(found) = searched.found.take() else {
             let verdict = "Nothing was found in the orders that were tried.".to_owned();
             let report = self.outcome(verdict, None, &searched.checked, tries, &orders);
@@ -438,10 +502,17 @@ impl Context<'_> {
     }
 
     fn repeat(&self, inputs: &ugv_trace::InputTrace, saved: &[Decision]) -> Result<Ended, String> {
-        let title = self.head.title();
+        // The rule and the kind, as for making a finding small.
+        let title = self.head.title_with_kind();
+        let same = |f: &Finding| file::finding(&f.what) == self.head.what();
         let (verdict, plain) = self.code.replay(inputs)?;
         if let Some(finding) = plain {
-            return self.does_not_depend(&verdict, &finding);
+            let repeat = RepeatReport {
+                fits: None,
+                misfit: None,
+                shown: Shown::SomethingElse,
+            };
+            return self.does_not_depend(&verdict, &finding, Some(repeat));
         }
         let orders = self.code.orders(inputs)?;
         let plan = orders.runner.plan();
@@ -449,14 +520,24 @@ impl Context<'_> {
         let tried = orders.run(Box::new(named), false)?;
         let made = made.lock().map(|m| m.clone()).unwrap_or_default();
         let misfit = made.iter().position(|made| !made);
-        let fits = match misfit {
-            None => "The saved order still fits".to_owned(),
-            Some(i) => format!(
-                "The saved order no longer fits at step {} of {}, {}",
+        let misfit = misfit.map(|i| {
+            format!(
+                "step {} of {}, {}",
                 i + 1,
                 saved.len(),
                 step(&saved[i], plan)
-            ),
+            )
+        });
+        let fits = match &misfit {
+            None => "The saved order still fits".to_owned(),
+            Some(at) => format!("The saved order no longer fits at {at}"),
+        };
+        let repeat = |shown| {
+            Some(RepeatReport {
+                fits: Some(misfit.is_none()),
+                misfit: misfit.clone(),
+                shown,
+            })
         };
         let mut found = Some(tried).filter(|t| !t.findings.is_empty());
         let again = found.is_some();
@@ -473,6 +554,7 @@ impl Context<'_> {
             };
             let mut scope = Scope {
                 below: Some(most + 1),
+                anywhere: true,
                 ..Scope::default()
             };
             let mut searched = search(&orders, &budget, &scope)?;
@@ -483,7 +565,7 @@ impl Context<'_> {
                 searched = search(&orders, &budget, &scope)?;
             }
             found = searched.found.take();
-            tries = Tries::new(&searched, scope.random, plan);
+            tries = Tries::new(&searched, &scope, plan);
             checked = Some(searched.checked);
         }
         let Some(found) = found else {
@@ -493,10 +575,13 @@ impl Context<'_> {
             };
             let verdict = format!("{fits}; {n}.");
             let checked = checked.unwrap_or(verdict_of_nothing());
-            let report = self.outcome(verdict, None, &checked, tries, &orders);
+            let mut report = self.outcome(verdict, None, &checked, tries, &orders);
+            report.repeat = repeat(Shown::Nothing);
             return self.show(&report, Ended::NotAgain);
         };
-        let what = found.findings[0].what.clone();
+        let shown = found.findings.iter().find(|f| same(f));
+        let is_same = shown.is_some();
+        let what = shown.unwrap_or(&found.findings[0]).what.clone();
         let case = Case {
             inputs: inputs.clone(),
             decisions: decisions(&found.ran.trail, plan),
@@ -504,23 +589,46 @@ impl Context<'_> {
             fewest: false,
         };
         let finding = self.finding(&orders, &case, &what)?;
-        let same = finding.what == self.head.finding;
-        let verdict = match (same, again) {
-            (true, true) => format!("The saved order shows it again: {title}."),
-            (true, false) => format!("{fits}. The same rule broke in another order: {title}."),
-            (false, true) => format!("The saved order shows something else than {title}."),
-            (false, false) => {
-                format!("{fits}. Something else than {title} was found in another order.")
-            }
+        let (shown, verdict) = match (is_same, again) {
+            (true, true) => (
+                Shown::Again,
+                match misfit {
+                    None => format!("The saved order shows it again: {title}."),
+                    Some(_) => format!("{fits}. What is left of it shows it again: {title}."),
+                },
+            ),
+            (true, false) => (
+                Shown::InAnotherOrder,
+                format!("{fits}. The same rule broke in another order: {title}."),
+            ),
+            (false, true) => (
+                Shown::SomethingElse,
+                match misfit {
+                    None => format!("The saved order shows something else than {title}."),
+                    Some(_) => {
+                        format!("{fits}. What is left of it shows something else than {title}.")
+                    }
+                },
+            ),
+            (false, false) => (
+                Shown::SomethingElse,
+                format!("{fits}. Something else than {title} was found in another order."),
+            ),
         };
         let verdict = format!("{verdict}\n{}", headline(&finding));
         self.save(&case, &finding)?;
-        let report = self.outcome(verdict, Some(finding), &found.verdict, tries, &orders);
+        let mut report = self.outcome(verdict, Some(finding), &found.verdict, tries, &orders);
+        report.repeat = repeat(shown);
         self.show(&report, Ended::Found)
     }
 
     /// The rule breaks when the inputs come one after the other, too.
-    fn does_not_depend(&self, verdict: &Verdict, finding: &Finding) -> Result<Ended, String> {
+    fn does_not_depend(
+        &self,
+        verdict: &Verdict,
+        finding: &Finding,
+        repeat: Option<RepeatReport>,
+    ) -> Result<Ended, String> {
         let (what, kind) = file::finding(&finding.what);
         let head = Head {
             finding: what.clone(),
@@ -555,6 +663,7 @@ impl Context<'_> {
             announces_all_locks: false,
             notes: self.notes.clone(),
             verdict: sentence,
+            repeat,
             finding: Some(finding),
             skipped: skipped(verdict),
             tried: Tries::default(),
@@ -650,6 +759,7 @@ impl Context<'_> {
             announces_all_locks: announces,
             notes,
             verdict,
+            repeat: None,
             // A rule that was not checked matters if nothing was found.
             skipped: if finding.is_none() {
                 skipped(checked)

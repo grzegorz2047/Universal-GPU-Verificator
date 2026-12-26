@@ -25,6 +25,7 @@ struct Toy {
     harness: Harness,
     act: Arc<Act>,
     announces: bool,
+    begins_with_a_lock: bool,
 }
 
 impl Subject for Toy {
@@ -40,6 +41,10 @@ impl Subject for Toy {
         self.announces
     }
 
+    fn begins_with_a_lock(&self) -> bool {
+        self.begins_with_a_lock
+    }
+
     fn memory(&self) -> MemoryReport {
         MemoryReport::default()
     }
@@ -52,6 +57,7 @@ struct Program {
     /// Makes the program anew for each run.
     act: Arc<dyn Fn() -> Arc<Act> + Send + Sync>,
     announces: bool,
+    begins_with_a_lock: bool,
     config: RunConfig,
 }
 
@@ -86,6 +92,7 @@ fn program_with(
         inputs: trace(records),
         act: Arc::new(act),
         announces: true,
+        begins_with_a_lock: false,
         config: RunConfig {
             settle_ns: 0,
             ..RunConfig::default()
@@ -96,11 +103,13 @@ fn program_with(
 impl Program {
     fn with<T>(&self, run: impl FnOnce(&Runner<'_>) -> T) -> Result<T, String> {
         let (act, announces) = (self.act.clone(), self.announces);
+        let begins_with_a_lock = self.begins_with_a_lock;
         let factory = move |harness: Harness| -> Box<dyn Subject> {
             Box::new(Toy {
                 harness,
                 act: act(),
                 announces,
+                begins_with_a_lock,
             })
         };
         let plan = Arc::new(Plan::new(&self.inputs));
@@ -299,6 +308,26 @@ fn everything_in_one_command_list_stays_in_order() {
     assert_eq!(pairs(&[none(1), none(2), submission]), [].into());
 }
 
+/// The reset would throw away what was just recorded.
+#[test]
+fn a_list_that_was_thrown_away_is_recorded_anew_only_after_that() {
+    let thrown = Input::Discarded {
+        queue: QueueId(0),
+        list: ListId::new(1),
+    };
+    // Another list is open, so the new one can be on another thread than the old one.
+    let inputs = [view(1, 0, 1), view(2, 0, 2), thrown, view(3, 0, 1)];
+    let found = pairs(&inputs);
+    assert!(!found.contains(&(2, 3)), "{found:?}");
+    assert!(found.contains(&(1, 2)), "{found:?}");
+    // Also if the recording names other threads for them.
+    let records = [(1, view(1, 0, 1)), (1, thrown), (1, view(3, 0, 1))];
+    let mut program = program(&records, point);
+    let threads = [(0, 1), (1, 2), (2, 3)];
+    program.inputs = program.inputs.clone().with_threads(threads.into());
+    assert_eq!(program.overlaps(), [].into());
+}
+
 #[test]
 fn submissions_to_one_queue_stay_in_order_but_their_lists_overlap() {
     let same = [
@@ -452,8 +481,12 @@ fn a_place_where_nobody_else_can_go_on_is_no_choice() {
         harness.points.hit("place");
     };
     // Each call has one place more than its beginning: before it takes the lock. None under it.
-    let all = program(&[(1, created(1)), (1, STEP)], act).all();
+    let mut begins = program(&[(1, created(1)), (1, STEP)], act);
+    begins.begins_with_a_lock = true;
+    let all = begins.all();
     assert_eq!(by_switches(&all), by_hand(2, 2));
+    // What was left out is counted.
+    assert!(all.iter().any(|ran| ran.left_out > 0));
     // If it takes the lock twice, there are two.
     let act = move |harness: &Harness, _: &Input| {
         for _ in 0..2 {
@@ -461,8 +494,83 @@ fn a_place_where_nobody_else_can_go_on_is_no_choice() {
             harness.points.hit("place");
         }
     };
-    let all = program(&[(1, created(1)), (1, STEP)], act).all();
-    assert_eq!(by_switches(&all), by_hand(3, 3));
+    let act: Arc<Act> = Arc::new(act);
+    begins.act = Arc::new(move || act.clone());
+    assert_eq!(by_switches(&begins.all()), by_hand(3, 3));
+}
+
+/// The next call of a thread is something that it can go on with. So another thread that is
+/// chosen before it is a switch. If the thread has no further call, it is none.
+#[test]
+fn between_two_calls_of_one_thread_there_is_a_place_for_a_switch() {
+    let act = |_: &Harness, _: &Input| {};
+    // The application makes the calls a and b, and the other thread one step, s. Without a switch:
+    // a b s and s a b. With one: a s b.
+    let two = [(1, created(1)), (1, created(2)), (1, STEP)];
+    assert_eq!(by_switches(&program(&two, act).all()), [2, 1]);
+    // With a place in the middle of each call, that is four pieces and two: a1 a2 b1 b2 s1 s2.
+    // The four can be cut in 3 ways into two parts and in 3 ways into three.
+    // Without a switch: 2 orders. With one, two parts around s1 s2 or s1 and s2 around all four:
+    // 3 + 1. With two: two parts and s1, s2 in turns, from either side: 3 + 3. With three: three
+    // parts with s1 and s2 between them: 3. In all 6! / (4! 2!) = 15.
+    assert_eq!(by_switches(&program(&two, point).all()), [2, 4, 6, 3]);
+}
+
+/// The step says that it is busy, and an input that sees it goes away without its work. It looks
+/// before it takes any lock.
+#[test]
+fn a_call_can_look_at_something_before_its_first_lock() {
+    let lock = Arc::new(Mutex::new(()));
+    let busy = Arc::new(AtomicUsize::new(0));
+    let went_away = Arc::new(AtomicUsize::new(0));
+    let away = went_away.clone();
+    let act = move |harness: &Harness, input: &Input| {
+        if *input == STEP {
+            let _held = locks::hold("books", &*lock, || lock.lock().unwrap());
+            busy.store(1, Ordering::Relaxed);
+            harness.points.hit("in the middle");
+            busy.store(0, Ordering::Relaxed);
+        } else if busy.load(Ordering::Relaxed) == 1 {
+            away.fetch_add(1, Ordering::Relaxed);
+        } else {
+            drop(locks::hold("books", &*lock, || lock.lock().unwrap()));
+        }
+    };
+    let mut program = program(&[(1, created(1)), (1, STEP)], act);
+    let all = program.all();
+    assert_eq!(went_away.load(Ordering::Relaxed), 1);
+    assert!(all.iter().all(|ran| ran.left_out == 0));
+    // This code must not say that it begins with a lock. Then the order is left out, and that is
+    // counted.
+    program.begins_with_a_lock = true;
+    went_away.store(0, Ordering::Relaxed);
+    let all = program.all();
+    assert_eq!(went_away.load(Ordering::Relaxed), 0);
+    assert!(all.iter().any(|ran| ran.left_out > 0));
+}
+
+#[test]
+fn code_that_does_not_begin_with_the_lock_that_it_says_is_noticed() {
+    let (one, other) = (Arc::new(Mutex::new(())), Arc::new(Mutex::new(())));
+    let act = move || -> Arc<Act> {
+        let (one, other) = (one.clone(), other.clone());
+        let steps = AtomicUsize::new(0);
+        Arc::new(move |_: &Harness, input: &Input| {
+            if *input == STEP {
+                steps.store(1, Ordering::Relaxed);
+            } else if steps.load(Ordering::Relaxed) == 0 {
+                drop(locks::hold("one", &*one, || one.lock().unwrap()));
+            } else {
+                drop(locks::hold("other", &*other, || other.lock().unwrap()));
+            }
+        })
+    };
+    let mut program = program_with(&[(1, created(1)), (1, STEP)], act);
+    program.begins_with_a_lock = true;
+    // The step goes first.
+    let run = |runner: &Runner<'_>| runner.run(Box::new(|_: &Choice| 1), Vec::new(), false);
+    let error = program.with(run).unwrap().unwrap_err();
+    assert!(error.contains("sequence 0 began with `one`"), "{error}");
 }
 
 #[test]
@@ -503,7 +611,8 @@ fn two_that_share_a_lock_overlap_and_a_writer_waits() {
         ran.trail.iter().any(|c| c.spot.place == point)
     };
     assert!(readers.all().iter().any(place));
-    let writer = program(&[(1, created(1)), (1, STEP)], move |h, i| inside(h, i));
+    let mut writer = program(&[(1, created(1)), (1, STEP)], move |h, i| inside(h, i));
+    writer.begins_with_a_lock = true;
     assert!(!writer.all().iter().any(place));
 }
 
@@ -524,7 +633,9 @@ fn an_attempt_never_waits_and_can_fail() {
             harness.points.hit("in the middle");
         }
     };
-    let all = program(&[(1, created(1)), (1, STEP)], act).all();
+    let mut program = program(&[(1, created(1)), (1, STEP)], act);
+    program.begins_with_a_lock = true;
+    let all = program.all();
     assert_eq!(*results.lock().unwrap(), [false, true].into());
     // While the attempt was successful, the other one cannot be chosen.
     let point = Place::Point("has it".into());

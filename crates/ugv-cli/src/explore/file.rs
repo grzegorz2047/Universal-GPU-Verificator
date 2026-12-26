@@ -109,6 +109,16 @@ impl Head {
         Ok(plan)
     }
 
+    /// What [`finding`] says about the same finding.
+    pub fn what(&self) -> (String, String) {
+        (self.finding.clone(), self.kind.clone())
+    }
+
+    /// The same as [`title`](Self::title), with what else makes it the same finding.
+    pub fn title_with_kind(&self) -> String {
+        format!("{} ({})", self.title(), self.kind)
+    }
+
     /// The name of the rule for a sentence, or what else it was.
     pub fn title(&self) -> String {
         match Rule::from_name(&self.finding) {

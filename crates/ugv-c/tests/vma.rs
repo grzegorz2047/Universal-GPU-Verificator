@@ -7,7 +7,7 @@ mod common;
 
 use common::{Compiler, Language, Program, compilers, root, scratch, text};
 use serde_json::Value;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 /// The directory with the foreign headers.
@@ -91,6 +91,9 @@ fn a_cache_on_a_foreign_allocator() {
         let result = report["result"].take();
         assert_eq!(output.status.code(), Some(1), "one mistake is rare");
         check(&result);
+        if first.is_none() {
+            nothing_is_found(&program);
+        }
         // The same decisions, whatever the compiler makes of the code.
         assert_eq!(first.get_or_insert_with(|| result.clone()), &result);
     }
@@ -98,6 +101,27 @@ fn a_cache_on_a_foreign_allocator() {
     if let Some(result) = first {
         let path = scratch("results").join("vma.json");
         std::fs::write(path, format!("{result:#}\n")).unwrap();
+    }
+}
+
+/// The same cache in many orders of its threads.
+fn nothing_is_found(program: &Path) {
+    for (seed, config) in [("1", "min-memory"), ("2", "min-time")] {
+        for workload in ["streaming", "shared-queues"] {
+            let mut explore = Command::new(program);
+            explore.args(["explore", "--json", "-", "--config", config]);
+            explore.args(["--workload", workload, "--seed", seed]);
+            let output = explore.args(["--runs", "500", "--seconds", "600"]).output();
+            let output = output.unwrap();
+            assert_eq!(output.status.code(), Some(0), "{}", text(&output));
+            let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+            let tried = &report["result"]["tried"];
+            assert_eq!(tried["orders"], 500, "{tried:#}");
+            // Rules 1 and 2 had something to check.
+            let reused = tried["memory_reused"]["orders"].as_u64().unwrap();
+            assert!(reused > 400, "{tried:#}");
+            assert_eq!(report["result"]["announces_all_locks"], true);
+        }
     }
 }
 

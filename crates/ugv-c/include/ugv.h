@@ -328,7 +328,9 @@ typedef struct ugv_target {
     /* Not 0 if your code calls ugv_log_input for every input and ugv_log_maintenance for every
      * step, under its lock. The replay of a live run is then exact. */
     uint32_t records_inputs;
-    /* Not 0 if your code announces all its locks, see ugv_lock_wanted. */
+    /* Not 0 if your code announces all its locks, see ugv_lock_wanted. 2 says in addition that
+     * each call takes a lock before it does or looks at anything else, for the same input always
+     * the same one. `explore` then leaves out orders in which a call could only wait for it. */
     uint32_t announces_all_locks;
 } ugv_target;
 
