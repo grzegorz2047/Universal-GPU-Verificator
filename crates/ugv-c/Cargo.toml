@@ -1,0 +1,28 @@
+[package]
+name = "ugv-c"
+description = "Tests C and C++ code against the fake GPU of ugv"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lib]
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[dependencies]
+ugv-cli.workspace = true
+ugv-core.workspace = true
+ugv-judge.workspace = true
+ugv-trace.workspace = true
+serde_json = "1"
+
+# As in the workspace, but this crate is where `unsafe` is allowed.
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+missing_docs = "warn"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+disallowed_methods = "warn"
+undocumented_unsafe_blocks = "deny"
