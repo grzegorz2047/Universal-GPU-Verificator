@@ -166,8 +166,8 @@
 //! * **Shutdown** ([`Stage::Finish`](ugv_core::Stage::Finish)) may free everything,
 //!   because the application is gone.
 //! * **When the code knows.** A pin counts from the moment when the call that
-//!   announces it returns. A maintenance step that is forced in before that may
-//!   still free the resource. If the pin arrives in the middle of a maintenance
+//!   announces it returns, whatever other calls are open. A maintenance step that
+//!   comes in before that may still free the resource. If the pin arrives in the middle of a maintenance
 //!   step, the rest of the step has to respect it, even if the resource was dead.
 //!   So code that chooses under a lock what to free, and lets go of the lock, has to
 //!   look again, or report the slot free before it lets go.
@@ -196,6 +196,24 @@
 //!   application does. In all other cases, the rule is broken. The violation has the
 //!   time at which the slot was freed. If the recording is cut off or lost records, a
 //!   slot that is still missing at the end is an open case.
+//!
+//! # Calls that overlap
+//!
+//! Several calls into the code can be open at the same time, on different threads, and
+//! return in any order. Each event says to which call it belongs
+//! ([`Event::call`](ugv_core::Event::call)).
+//!
+//! * The code has heard of an input when the call that brings it returns. Until then, code
+//!   that acts as if it did not know the input is right.
+//! * While the application submits a list, only a submission in the same call is this one.
+//!   If the code submits on a thread of its own, nobody knows the call, and it can be the
+//!   one of each open call.
+//! * The books are compared, and the time for rule 3 goes on, only when no call is open. If
+//!   that never happens, rule 4 is [`Status::Skipped`].
+//! * What the code reports has to come in the order in which it happened. So if a lock
+//!   protects a decision, the code has to report it before it gives the lock back. Otherwise
+//!   another thread can report first that it has taken a slot which was not reported free
+//!   yet, and correct code is blamed.
 //!
 //! # What the judge does not see
 //!

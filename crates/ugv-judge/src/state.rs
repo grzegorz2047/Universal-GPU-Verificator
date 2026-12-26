@@ -8,8 +8,8 @@ use crate::{IgnoredName, JudgeConfig, Rule, Status, Verdict, Violation};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use ugv_core::{
-    Access, AccessKind, BackendError, BackendOp, Call, Earlier, Event, Misnamed, Nanos, Observed,
-    PlacementId, Stage, StaleCause,
+    Access, AccessKind, BackendError, BackendOp, Call, CallId, Earlier, Event, Misnamed, Nanos,
+    Observed, PlacementId, Stage, StaleCause,
 };
 use ugv_trace::{Content, HeapId, Outcome, QueueId, ResourceId, Snapshot};
 
@@ -252,8 +252,11 @@ pub(crate) struct State {
     in_calls: Nanos,
     called_at: Nanos,
     returned_at: Nanos,
-    /// Number of open calls.
-    depth: u32,
+    /// The calls that did not return yet, in the order in which they began. They can end in
+    /// any order.
+    open: Vec<CallId>,
+    /// The call that the current event belongs to, if it is known.
+    call: Option<CallId>,
     latest: Trail,
     queues: BTreeMap<QueueId, Queue>,
     /// All work that the code can know to be finished.
@@ -326,7 +329,8 @@ impl State {
         self.at = event.at_ns;
         self.seq = event.seq;
         self.index = event.index;
-        if self.depth == 0 {
+        self.call = event.call.filter(|call| self.open.contains(call));
+        if self.open.is_empty() {
             self.now = self.now.max(self.at.saturating_sub(self.in_calls));
             self.look_at_deadlines();
         }
@@ -337,18 +341,21 @@ impl State {
                     // Nothing that is recorded will be submitted any more.
                     self.uses = Uses::default();
                 }
-                if self.depth == 0 {
+                if self.open.is_empty() {
                     self.settle();
                     self.called_at = self.at;
                 }
-                self.depth += 1;
+                self.open.extend(event.call);
             }
-            Observed::End(stage) if self.depth > 0 => {
-                self.pins_heard();
-                self.uses_heard();
+            Observed::End(stage) => {
+                let Some(call) = self.call else {
+                    return;
+                };
+                self.pins_heard(call);
+                self.uses_heard(call);
                 self.finishing &= *stage != Stage::Finish;
-                self.depth -= 1;
-                if self.depth == 0 {
+                self.open.retain(|open| *open != call);
+                if self.open.is_empty() {
                     self.in_calls += self.at.saturating_sub(self.called_at);
                     self.returned_at = self.at;
                     self.settle();
@@ -361,7 +368,7 @@ impl State {
                 self.input(input, event);
                 self.hear_of_use(input);
             }
-            Observed::End(_) | Observed::Outcome(Outcome::StepDone { .. }) => {}
+            Observed::Outcome(Outcome::StepDone { .. }) => {}
             Observed::Op(op) => {
                 let note = trail::shorten(event);
                 self.latest.push(&note);
@@ -391,6 +398,9 @@ impl State {
                     "nothing to compare, and the recording is cut off or lost records, so what is \
                      left at its end says nothing"
                 }
+                Rule::BooksBalance if !self.open.is_empty() => {
+                    "a call was open whenever there was something to compare"
+                }
                 Rule::BooksBalance => "the code reports neither heaps nor slots nor memory figures",
                 Rule::BoundedWork => "needs runs with many waiting resources",
                 Rule::Custom(_) => "not a built-in rule",
@@ -408,6 +418,12 @@ impl State {
             lost_slots_named: self.lost_slots_named,
             first_lost_slots_named: self.first_lost_slots_named.clone(),
         }
+    }
+
+    /// The call in which the code hears of the current input: its own, or else the last one
+    /// that began. None if no call is open.
+    fn asking(&self) -> Option<CallId> {
+        self.call.or(self.open.last().copied())
     }
 
     fn has(&self, content: Content) -> bool {
@@ -530,7 +546,7 @@ impl State {
                 ref accesses,
                 ref after,
             } => {
-                self.uses.submitted(queue, self.index);
+                self.uses.submitted(queue, self.index, self.call);
                 self.queues.entry(queue).or_default().submitted = point;
                 for access in accesses {
                     self.used(queue, point, *access, after, note);
@@ -664,7 +680,7 @@ impl State {
                 call, error, why, ..
             } => {
                 let refused = call == Call::Submit && error == BackendError::Invalid;
-                self.uses.call_failed(self.index, refused);
+                self.uses.call_failed(self.index, refused, self.call);
                 if matches!(error, BackendError::Invalid | BackendError::NotSignaled) {
                     self.broken(Rule::BooksBalance, About::Everything, &[], None, || {
                         let colon = if why.is_empty() { "" } else { ": " };
@@ -1135,7 +1151,9 @@ impl State {
             } => self.slot_freed(resource, heap, offset, bytes, note),
             Outcome::ResourceEnded { resource } => self.ended(resource, note),
             Outcome::ResourceRevived { resource } => self.revived(resource, note),
-            Outcome::Snapshot(ref figures) if self.depth == 0 && self.has(Content::Snapshots) => {
+            Outcome::Snapshot(ref figures)
+                if self.open.is_empty() && self.has(Content::Snapshots) =>
+            {
                 self.settle();
                 self.compare_figures(figures);
             }

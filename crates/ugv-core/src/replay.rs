@@ -721,6 +721,15 @@ impl Hasher for Fnv {
 
 impl Observer for Digest {
     fn observe(&self, event: &Event) {
-        event.hash(&mut *self.0.lock().unwrap_or_else(PoisonError::into_inner));
+        // Not the number of the call, which is only a name.
+        let Event {
+            index,
+            at_ns,
+            seq,
+            call: _,
+            what,
+        } = event;
+        let mut sum = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        (index, at_ns, seq, what).hash(&mut *sum);
     }
 }

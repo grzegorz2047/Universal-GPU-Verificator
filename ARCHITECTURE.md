@@ -133,7 +133,9 @@ memory through its trait `MemoryDevice`; implementing that with `create_heap` an
 
 Call `OutcomeSink::report` where a decision takes effect: slot allocated and freed, heap
 created and destroyed, resource ended and revived, slot used by a command list, zeroing
-issued, step done. The judge compares these reports with what the GPU saw. Kinds of report
+issued, step done. If a lock protects the decision, report it before you give the lock back:
+the judge takes the order of the reports for the order of what happened. It compares
+these reports with what the GPU saw. Kinds of report
 that never come are not compared, and rules that need them are skipped, so you can start
 with none. "Slot used by a command list" is only needed to judge recordings, since a replay
 sees the use itself. `calibrate` fails if such a report names no slot of the resource.

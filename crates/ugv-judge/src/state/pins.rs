@@ -7,7 +7,7 @@ use super::{About, Owner, Placed, Slot, State, ms};
 use crate::verdict::Findings;
 use crate::{Rule, Violation, trail};
 use std::collections::{BTreeMap, BTreeSet};
-use ugv_core::{Event, Nanos, Unclear};
+use ugv_core::{CallId, Event, Nanos, Unclear};
 use ugv_trace::{Content, HeapId, Input, ListId, QueueId, ResourceId};
 
 /// The pins of one resource.
@@ -50,9 +50,8 @@ pub(super) struct Loss {
 pub(super) struct Pins {
     pinned: BTreeMap<ResourceId, Pin>,
     gone: BTreeMap<ResourceId, Gone>,
-    /// Pins that the code hears of in the calls that are open now, with the depth
-    /// of the call.
-    announced: Vec<(u32, ResourceId)>,
+    /// Pins that the code hears of in the calls that are open now.
+    announced: Vec<(CallId, ResourceId)>,
     /// Losses in a recording that could still be part of a move or of the shutdown,
     /// with the index of the event, and with what else is not certain.
     unsure: BTreeMap<ResourceId, (u64, Violation, Option<String>)>,
@@ -234,18 +233,20 @@ impl State {
         Some(newest.dead.as_ref().map(|death| death.unclear))
     }
 
-    /// The code hears of the pins of a resource in the call that is open now.
+    /// The code hears of the pins of a resource in the call that the event belongs to.
     fn announce(&mut self, id: ResourceId) {
-        self.pins.announced.push((self.depth, id));
-        if self.depth == 0 {
-            self.pins_heard();
+        match self.asking() {
+            Some(call) => self.pins.announced.push((call, id)),
+            None => self.bind(id),
         }
     }
 
-    /// The innermost call returns. The code has heard of the pins that came with it.
-    pub(super) fn pins_heard(&mut self) {
-        let depth = self.depth;
-        while let Some((_, id)) = self.pins.announced.pop_if(|(d, _)| *d >= depth) {
+    /// A call returns. The code has heard of the pins that came with it, whatever other
+    /// calls are still open.
+    pub(super) fn pins_heard(&mut self, call: CallId) {
+        let announced = &mut self.pins.announced;
+        let heard: Vec<_> = announced.extract_if(.., |(own, _)| *own == call).collect();
+        for (_, id) in heard {
             self.bind(id);
         }
     }
