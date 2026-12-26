@@ -39,6 +39,9 @@ pub(crate) struct Head {
     pub rules: RuleSettings,
     pub switches: u32,
     pub moved_fences: u32,
+    /// Making it small did not come to its end, so perhaps not all of it is needed.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cut_short: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -102,6 +105,7 @@ impl Head {
             rules,
             switches: 0,
             moved_fences: 0,
+            cut_short: false,
         }
     }
 

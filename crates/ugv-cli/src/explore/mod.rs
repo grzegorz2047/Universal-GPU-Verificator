@@ -37,12 +37,14 @@ const SECONDS: u64 = 60;
 const AFTER_A_FIX: u64 = 40_000;
 
 /// What this command cannot find, in addition to the limits of all reports.
-const BLIND: [&str; 4] = [
+const BLIND: [&str; 5] = [
     "memory that two threads touch without a lock between two places for a switch: use \
      ThreadSanitizer for that",
     "effects of weak memory orders",
     "threads that the code starts itself: if one of them calls the backend, the clock, a named \
      point or the sink for reports, the run ends with a message; otherwise nobody notices it",
+    "what depends on when a thread ends: no order is tried in which another thread goes on between \
+     the last call of a thread and its destructors, or inside of them",
     "orders that were not tried",
 ];
 
@@ -144,8 +146,11 @@ struct FindingReport {
     held_into_the_next_frame: Option<u32>,
     /// All orders of the small workload with less than that were tried.
     fewest: bool,
-    /// Making it small took too long, so more could perhaps be left out.
+    /// Making it small did not come to its end, so more could perhaps be left out.
     cut_short: bool,
+    /// What went wrong after it was found, while it was made small or run again.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
     inputs: usize,
     /// The order was run again so many times, and this often the same happened.
     repeats: u32,
@@ -155,6 +160,9 @@ struct FindingReport {
     steps: Vec<StepReport>,
     #[serde(skip)]
     table: String,
+    /// It does not show without any of the inputs, as far as was tried.
+    #[serde(skip)]
+    needs_all: bool,
 }
 
 #[derive(Serialize)]
@@ -198,10 +206,12 @@ struct Tries {
     memory_reused: Reused,
 }
 
-/// Orders in which nobody is held up but the threads that the saved order holds up, during the same
-/// inputs. Orders that hold up another thread, or during another input, are left out.
+/// Orders in which nobody is held up but the threads for which the saved order decides something,
+/// during the same inputs. Orders that hold up another thread, or during another input, are left out.
 #[derive(Serialize)]
 struct SameThreads {
+    /// Where that is. The saved order need not hold up a thread at each of them: it can also decide
+    /// who goes on when one has to wait.
     held_up: Vec<HeldUp>,
     levels: Vec<PartReport>,
 }
@@ -219,7 +229,7 @@ struct PartReport {
     moved_fences: u32,
     held_into_the_next_frame: u32,
     orders: u64,
-    /// All that hold up the same threads during the same inputs. It is not all with that cost.
+    /// All that hold up only these threads during these inputs. It is not all with that cost.
     all_of_these: bool,
 }
 
@@ -383,9 +393,9 @@ impl Tries {
         if let Some(same) = &self.same_threads {
             let _ = writeln!(
                 text,
-                "  As these are too many, then only orders that hold up the same threads during the \
-                 same inputs as the saved one. Left out: all that hold up another thread, or during \
-                 another input."
+                "  As these are too many, then only orders that hold up threads where the saved one \
+                 decides something, during the same inputs. Left out: all that hold up another \
+                 thread, or during another input."
             );
             for l in &same.levels {
                 let with = with(l.switches, l.moved_fences, l.held_into_the_next_frame);
@@ -590,27 +600,35 @@ impl Context<'_> {
         let found_at = self.clock.now();
         self.found.set(Some(found_at));
         let what = found.findings[0].what.clone();
-        let decided = decisions(&found.ran.trail, plan);
-        let inputs = plan.with_threads();
         // Whatever happens from here on, this is there.
         let large = Case {
-            inputs: inputs.clone(),
-            decisions: decided.clone(),
+            inputs: plan.with_threads(),
+            decisions: decisions(&found.ran.trail, plan),
             cost: found.cost(),
             fewest: false,
             cut_short: true,
         };
         self.save(&large, &what)?;
+        let as_found = self.as_found(&found, &large, &what);
         let time = limit.map(|seconds| {
             let nanos = seconds.max(1) as f64 * 1e9;
             move || (self.clock.now() - found_at) as f64 / nanos
         });
         let limit = Limit::new(time.as_ref().map(|t| t as &dyn Fn() -> f64));
-        let case = shrink(self.code, &inputs, decided, &what, &limit)?;
-        let orders = self.code.orders(&case.inputs)?;
-        let finding = self.finding(&orders, &case, &what)?;
+        let (case, error) = shrink(self.code, large, &what, &limit);
+        let small = self.code.orders(&case.inputs);
+        let small = small.and_then(|orders| self.finding(&orders, &case, &what));
+        let finding = match small {
+            Ok(finding) => {
+                self.save(&case, &what)?;
+                FindingReport { error, ..finding }
+            }
+            Err(last) => FindingReport {
+                error: error.or(Some(last)),
+                ..as_found
+            },
+        };
         let verdict = headline(&finding);
-        self.save(&case, &what)?;
         let report = self.outcome(verdict, Some(finding), &found.verdict, tries, &orders);
         self.show(&report, Ended::Found)
     }
@@ -708,10 +726,16 @@ impl Context<'_> {
             decisions: decisions(&found.ran.trail, plan),
             cost: found.cost(),
             fewest: false,
-            cut_short: false,
+            cut_short: self.head.cut_short,
         };
         self.found.set(Some(self.clock.now()));
-        let finding = self.finding(&orders, &case, &what)?;
+        let finding = self.finding(&orders, &case, &what);
+        let mut finding = finding.unwrap_or_else(|error| FindingReport {
+            error: Some(error),
+            ..self.as_found(&found, &case, &what)
+        });
+        // It was made small in this order, and in no other one.
+        finding.needs_all &= again && is_same && misfit.is_none();
         let (shown, verdict) = match (is_same, again) {
             (true, true) => (
                 Shown::Again,
@@ -771,12 +795,14 @@ impl Context<'_> {
             held_into_the_next_frame: None,
             fewest: false,
             cut_short: false,
+            error: None,
             inputs: 0,
             repeats: 0,
             repeated: 0,
             unordered_reports: Vec::new(),
             steps: Vec::new(),
             table: String::new(),
+            needs_all: false,
         };
         let mut report = Outcome {
             target: self.request.target.name().to_owned(),
@@ -796,6 +822,30 @@ impl Context<'_> {
         report.limits.extend(BLIND);
         report.limits.extend(LIMITS);
         self.show(&report, Ended::Found)
+    }
+
+    /// All that is known about a finding without running its order again.
+    fn as_found(&self, found: &Tried, case: &Case, what: &What) -> FindingReport {
+        let (name, kind) = file::finding(what);
+        let message = found.finding(Some(what)).map(|f| f.message.clone());
+        FindingReport {
+            what: name,
+            kind,
+            message: message.unwrap_or_default(),
+            switches: Some(case.cost.switches),
+            moved_fences: Some(case.cost.fences),
+            held_into_the_next_frame: Some(case.cost.held),
+            fewest: case.fewest,
+            cut_short: case.cut_short,
+            error: None,
+            inputs: case.inputs.records().len(),
+            repeats: 0,
+            repeated: 0,
+            unordered_reports: found.ran.unlocked.keys().copied().collect(),
+            steps: Vec::new(),
+            table: String::new(),
+            needs_all: !case.cut_short,
+        }
     }
 
     /// Runs the order again, so that it can be shown and said how often it repeats.
@@ -833,23 +883,12 @@ impl Context<'_> {
             thread: r.column,
             what: r.text,
         });
-        let (name, kind) = file::finding(what);
-        let message = shown.finding(Some(what)).map(|f| f.message.clone());
         Ok(FindingReport {
-            what: name,
-            kind,
-            message: message.unwrap_or_default(),
-            switches: Some(case.cost.switches),
-            moved_fences: Some(case.cost.fences),
-            held_into_the_next_frame: Some(case.cost.held),
-            fewest: case.fewest,
-            cut_short: case.cut_short,
-            inputs: case.inputs.records().len(),
             repeats: REPEATS,
             repeated,
-            unordered_reports: shown.ran.unlocked.keys().copied().collect(),
             steps: steps.collect(),
             table,
+            ..self.as_found(&shown, case, what)
         })
     }
 
@@ -863,6 +902,7 @@ impl Context<'_> {
             kind,
             switches: case.cost.switches,
             moved_fences: case.cost.fences,
+            cut_short: case.cut_short,
             ..self.head.clone()
         };
         file::save(path, &head, case)
@@ -1014,7 +1054,7 @@ fn headline(finding: &FindingReport) -> String {
         ""
     };
     let large = if finding.cut_short {
-        " It took too long to make this smaller, so less may be enough."
+        " It is not as small as it could be made, so less may be enough."
     } else {
         ""
     };
@@ -1052,13 +1092,17 @@ fn text(r: &Outcome) -> String {
             let _ = writeln!(
                 text,
                 "\nThe order was run {} more times, and the same happened in {} of them.\n\n\
-                 What happened, one step in each line, with the {} that it needs. HELD UP: the \
-                 thread could go on, but another one was chosen.\n\n{}",
+                 What happened, one step in each line, with the {}{}. HELD UP: the thread could go \
+                 on, but another one was chosen.\n\n{}",
                 f.repeats,
                 f.repeated,
                 count(f.inputs as u64, "input", "inputs"),
+                if f.needs_all { " that it needs" } else { "" },
                 f.table.trim_end()
             );
+        }
+        if let Some(error) = &f.error {
+            let _ = writeln!(text, "\nWhat went wrong after it was found: {error}");
         }
     }
     for s in &r.skipped {

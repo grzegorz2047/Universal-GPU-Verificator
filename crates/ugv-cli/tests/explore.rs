@@ -80,6 +80,22 @@ fn a_mistake_that_no_replay_shows_is_found_shown_and_repeated() {
     let (status, said) = ugv(&["explore", "--repeat", saved]);
     assert_eq!(status, 1, "{said}");
     assert!(said.contains("The saved order shows it again"), "{said}");
+    // Nothing says that all inputs are needed if making it small did not come to its end.
+    let needs = "inputs that it needs";
+    assert!(said.contains(needs), "{said}");
+    let text = std::fs::read_to_string(saved).unwrap();
+    let marked = text.replacen(
+        "\"moved_fences\":0",
+        "\"moved_fences\":0,\"cut_short\":true",
+        1,
+    );
+    assert_ne!(marked, text);
+    let cut = file("cut-short.order");
+    std::fs::write(&cut, marked).unwrap();
+    let (status, said) = ugv(&["explore", "--repeat", cut.to_str().unwrap()]);
+    assert_eq!(status, 1, "{said}");
+    assert!(!said.contains(needs), "{said}");
+    assert!(said.contains("so less may be enough"), "{said}");
     let (status, said) = ugv(&["explore", "--repeat", saved, "--bug", "none"]);
     assert_eq!(status, 3, "{said}");
     assert!(said.contains("none of the "), "{said}");

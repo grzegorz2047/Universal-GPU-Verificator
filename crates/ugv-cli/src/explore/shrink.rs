@@ -297,40 +297,43 @@ fn sum(cost: Cost) -> u32 {
     cost.switches + cost.fences
 }
 
-/// Makes a finding small. `inputs` name their threads.
+/// Makes a finding small. The inputs of the case name their threads. If something goes wrong, it is as
+/// small as it was until then, and the error comes with it.
 pub(crate) fn shrink(
     code: &Code<'_>,
-    inputs: &InputTrace,
-    decided: Vec<Decision>,
+    mut case: Case,
     what: &What,
     limit: &Limit<'_>,
-) -> Result<Case, String> {
-    let shown = shows(code, inputs, &decided, what)?;
+) -> (Case, Option<String>) {
+    let error = smaller(code, &mut case, what, limit).err();
+    case.cut_short |= error.is_some();
+    (case, error)
+}
+
+fn smaller(code: &Code<'_>, case: &mut Case, what: &What, limit: &Limit<'_>) -> Result<(), String> {
+    let shown = shows(code, &case.inputs, &case.decisions, what)?;
     let (tried, decided) = shown.ok_or_else(not_repeatable)?;
-    let mut case = Case {
-        inputs: inputs.clone(),
-        decisions: decided,
-        cost: tried.cost(),
-        fewest: false,
-        cut_short: false,
-    };
-    fewer_decisions(code, &mut case, what, limit)?;
+    case.decisions = decided;
+    case.cost = tried.cost();
+    case.cut_short = false;
+    fewer_decisions(code, case, what, limit)?;
     loop {
-        fewer_inputs(code, &mut case, what, limit)?;
-        fewer_decisions(code, &mut case, what, limit)?;
+        fewer_inputs(code, case, what, limit)?;
+        fewer_decisions(code, case, what, limit)?;
         case.fewest = sum(case.cost) == 0;
         if limit.is_over() {
             case.cut_short = true;
-            return Ok(case);
+            return Ok(());
         }
         if case.fewest {
-            return Ok(case);
+            return Ok(());
         }
         // In a small workload, all orders with fewer switches can be tried. Those with everything
         // unusual in one frame come first: they are fewer. But only all of them show that there is
         // nothing with less.
         let orders = code.orders(&case.inputs)?;
         let mut better = None;
+        let mut gave_up = false;
         for anywhere in [false, true] {
             let scope = Scope {
                 below: Some(sum(case.cost)),
@@ -338,21 +341,24 @@ pub(crate) fn shrink(
                 anywhere,
                 ..Scope::default()
             };
+            let runs = limit.runs.get();
             let budget = Budget {
-                runs: FEWER.min(limit.runs.get()),
+                runs: FEWER.min(runs),
                 time: limit.time,
             };
             let searched = search(&orders, &budget, &scope)?;
             limit.use_up(searched.counts.orders);
             case.fewest = anywhere && searched.levels.iter().all(|l| l.complete);
+            // More orders than are tried here in any case are no reason.
+            gave_up = searched.time_was_short || runs < FEWER;
             better = searched.found;
             if better.is_some() {
                 break;
             }
         }
         let Some(better) = better else {
-            case.cut_short = !case.fewest && limit.is_over();
-            return Ok(case);
+            case.cut_short = !case.fewest && gave_up;
+            return Ok(());
         };
         case.decisions = decisions(&better.ran.trail, orders.runner.plan());
         case.cost = better.cost();

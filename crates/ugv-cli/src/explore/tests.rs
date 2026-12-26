@@ -1,15 +1,16 @@
 //! The search with small programs whose orders can be counted by hand.
 
 use super::file::{self, Head};
-use super::search::{Budget, Scope, Searched, search};
+use super::search::{Budget, Scope, Searched, search, windows};
 use super::shrink::{Case, Limit, shrink};
-use super::trial::{Chosen, Code, Decision, Log, What, decisions};
+use super::trial::{Chosen, Code, Decision, Log, Tried, What, decisions};
 use super::{Asked, Ended, Request, keep_quiet, run};
 use crate::{ReferenceTarget, RuleSettings, Target};
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, PoisonError};
-use ugv_core::explore::{Choice, Cost, Pick, Place, RunConfig, frames};
+use std::sync::{Arc, Mutex, PoisonError};
+use ugv_core::explore::{Choice, Cost, Pick, Place, Plan, RunConfig, frames};
 use ugv_core::{
     Access, AccessKind, Factory, Harness, MemoryReport, Placement, PlacementId, Profile, Subject,
     Work,
@@ -17,7 +18,7 @@ use ugv_core::{
 use ugv_judge::Rule;
 use ugv_trace::synth::Scenario;
 use ugv_trace::{
-    HeapId, Input, InputTrace, Kind, ListId, Memory, Outcome, PoolId, QueueId, Recorded,
+    HeapId, Input, InputTrace, Kind, ListId, Memory, Outcome, PoolId, QueueId, Recorded, Recording,
     ResourceDesc, ResourceId, Settings, SubmissionId, UseKind,
 };
 
@@ -54,6 +55,17 @@ fn created(id: u64) -> Input {
 fn search_in(code: &Code<'_>, inputs: &InputTrace, runs: u64, scope: &Scope) -> Searched {
     let orders = code.orders(inputs).unwrap();
     search(&orders, &Budget { runs, time: None }, scope).unwrap()
+}
+
+/// A finding before it is made small.
+fn large(tried: &Tried, plan: &Plan) -> Case {
+    Case {
+        inputs: plan.with_threads(),
+        decisions: decisions(&tried.ran.trail, plan),
+        cost: tried.cost(),
+        fewest: false,
+        cut_short: true,
+    }
 }
 
 /// The application and a maintenance step each report something so many times, and can be held
@@ -185,6 +197,36 @@ fn only_the_first_search_keeps_to_one_frame() {
         ..Scope::default()
     };
     assert_eq!(level(anywhere), 4);
+    // Then what is unusual in one order can be in several frames, and each of them is named.
+    let orders = code.orders(&inputs).unwrap();
+    let last = |choice: &Choice| choice.options.len() - 1;
+    let tried = orders.run(Box::new(last), Log::Nothing).unwrap();
+    let frames: BTreeSet<usize> = windows(&tried).collect();
+    assert_eq!(frames, [0, 1].into());
+}
+
+/// After a fix, an order can come up a second time by chance. It counts only once.
+#[test]
+fn random_orders_that_were_known_are_not_counted_again() {
+    let rules = RuleSettings::default();
+    let target = Steps(3, 3);
+    let run = RunConfig {
+        settle_ns: 0,
+        ..RunConfig::default()
+    };
+    let code = Code::new(&target, "only", None, &rules, run).unwrap();
+    let inputs = trace(&[created(1), Input::Maintenance]);
+    let scope = Scope {
+        below: Some(1),
+        random: Some(1),
+        known: Some(BTreeSet::new()),
+        ..Scope::default()
+    };
+    let some = search_in(&code, &inputs, 400, &scope);
+    // There are 20 in all, and 2 of them have no switch.
+    assert_eq!(levels(&some), [(0, 2, true)]);
+    assert_eq!(some.random + 2, some.counts.orders);
+    assert!(0 < some.random && some.random <= 18, "{}", some.random);
 }
 
 /// The time that the program needed to start says nothing about how long an order takes.
@@ -271,9 +313,13 @@ impl Target for InBoth {
 
 /// With what a workload needs for `ugv replay`.
 fn in_both() -> InputTrace {
+    two_and_a_use_of(1)
+}
+
+fn two_and_a_use_of(id: u64) -> InputTrace {
     let list = ListId::new(1);
     let used = Input::FirstUse {
-        id: ResourceId(1),
+        id: ResourceId(id),
         queue: QUEUE,
         kind: UseKind::View,
         list,
@@ -303,15 +349,7 @@ fn not_with_less_is_only_said_after_a_look_at_several_frames() {
     let tried = orders.run(Box::new(chooser), Log::Nothing).unwrap();
     assert_eq!(tried.cost().switches, 1);
     let what = tried.findings[0].what.clone();
-    let decided = decisions(&tried.ran.trail, plan);
-    let case = shrink(
-        &code,
-        &plan.with_threads(),
-        decided,
-        &what,
-        &Limit::new(None),
-    )
-    .unwrap();
+    let case = shrink(&code, large(&tried, plan), &what, &Limit::new(None)).0;
     assert_eq!((case.cost, case.fewest), (Cost::default(), true));
 }
 
@@ -624,15 +662,7 @@ fn a_finding_stays_the_same_one_when_it_is_made_small() {
         };
         let found = search(&orders, &budget, &scope).unwrap().found.unwrap();
         let plan = orders.runner.plan();
-        let decided = decisions(&found.ran.trail, plan);
-        let case = shrink(
-            &code,
-            &plan.with_threads(),
-            decided,
-            &what,
-            &Limit::new(None),
-        )
-        .unwrap();
+        let case = shrink(&code, large(&found, plan), &what, &Limit::new(None)).0;
         let one = Cost {
             switches: 1,
             ..Cost::default()
@@ -767,11 +797,10 @@ fn making_a_finding_small_has_a_limit() {
     };
     let tried = orders.run(Box::new(chooser), Log::Nothing).unwrap();
     let what = tried.findings[0].what.clone();
-    let decided = decisions(&tried.ran.trail, plan);
     // The time is over at once.
     let time = || 1.0;
     let limit = Limit::new(Some(&time));
-    let case = shrink(&code, &plan.with_threads(), decided, &what, &limit).unwrap();
+    let case = shrink(&code, large(&tried, plan), &what, &limit).0;
     assert!(case.cut_short && !case.fewest);
     assert_eq!(case.cost.switches, 1);
     assert_eq!(case.inputs.records().len(), inputs.records().len());
@@ -813,4 +842,181 @@ fn a_search_that_stops_early_names_the_frames_that_it_tried() {
     assert_eq!(tries.windows, Some((0..64).collect()));
     let text = tries.text();
     assert!(text.contains(", 63, 64 of 100."), "{text}");
+}
+
+/// It panics if a step comes while the second resource is made. Two more things make it do what cannot be
+/// tried, so that the run ends with an error.
+struct Breaks {
+    /// If the second resource is made, but not the first one.
+    without_the_first: bool,
+    /// If it was built more often than this.
+    after: u64,
+    built: Arc<AtomicU64>,
+}
+
+impl Breaks {
+    fn new(without_the_first: bool, after: u64) -> Self {
+        Self {
+            without_the_first,
+            after,
+            built: Arc::default(),
+        }
+    }
+}
+
+struct BreaksCode {
+    harness: Harness,
+    without_the_first: bool,
+    broken: bool,
+    /// The resources that were made, and whether one is being made.
+    seen: Mutex<(BTreeSet<ResourceId>, bool)>,
+}
+
+impl Subject for BreaksCode {
+    fn input(&self, input: &Input) {
+        let seen = || self.seen.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Input::ResourceCreated { id, .. } = input {
+            let first = seen().0.contains(&ResourceId(1));
+            seen().0.insert(*id);
+            if self.broken || self.without_the_first && *id == ResourceId(2) && !first {
+                let harness = self.harness.clone();
+                let other = std::thread::spawn(move || harness.backend.completed(QUEUE));
+                let _ = other.join();
+            }
+            seen().1 = *id == ResourceId(2);
+            self.harness.points.hit("inside");
+            seen().1 = false;
+        }
+    }
+
+    fn maintain(&self) {
+        let seen = self.seen.lock().unwrap_or_else(PoisonError::into_inner);
+        assert!(!seen.1, "the step came too early");
+    }
+
+    fn memory(&self) -> MemoryReport {
+        MemoryReport::default()
+    }
+
+    fn finish(&self) {}
+}
+
+impl Target for Breaks {
+    fn name(&self) -> &str {
+        "breaks"
+    }
+
+    fn configs(&self) -> Vec<String> {
+        vec!["only".to_owned()]
+    }
+
+    fn factory(&self, _: &str, _: Option<&str>) -> Result<Box<Factory<'static>>, String> {
+        let (without_the_first, after) = (self.without_the_first, self.after);
+        let built = self.built.clone();
+        Ok(Box::new(move |harness| {
+            Box::new(BreaksCode {
+                harness,
+                without_the_first,
+                broken: built.fetch_add(1, Ordering::SeqCst) >= after,
+                seen: Mutex::default(),
+            })
+        }))
+    }
+}
+
+/// What `ugv explore` does with this program, and the `result` of its report.
+fn explored(target: &Breaks, name: &str, what: Asked, save: Option<PathBuf>) -> (Ended, String) {
+    let json = std::env::temp_dir().join(format!("ugv-{}-{name}.json", std::process::id()));
+    let request = Request {
+        target,
+        what,
+        points: true,
+        runs: Some(200),
+        seconds: None,
+        rules: None,
+        save,
+        json: Some(json.clone()),
+    };
+    let ended = run(&request).unwrap();
+    let report = std::fs::read_to_string(&json).unwrap();
+    let _ = std::fs::remove_file(json);
+    (ended, report)
+}
+
+/// A mistake that was found is reported, whatever happens after that.
+#[test]
+fn an_error_after_a_finding_does_not_hide_it() {
+    let saved = std::env::temp_dir().join(format!("ugv-{}-breaks.order", std::process::id()));
+    let error = "on a thread that it has started itself";
+    // Making it small leaves out the first resource.
+    let search = Asked::Search {
+        recording: Box::new(Recording::of_inputs(two_and_a_use_of(2))),
+        config: "only".to_owned(),
+        bug: None,
+        faults: Profile::None,
+        fault_seed: 1,
+        order_seed: 1,
+    };
+    let target = Breaks::new(true, u64::MAX);
+    let (ended, report) = explored(&target, "breaks", search, Some(saved.clone()));
+    assert_eq!(ended, Ended::Found);
+    for part in [
+        "the step came too early",
+        error,
+        "\"cut_short\": true",
+        "HELD UP",
+    ] {
+        assert!(report.contains(part), "`{part}` is missing: {report}");
+    }
+    let text = std::fs::read_to_string(&saved).unwrap();
+    assert!(text.contains("\"cut_short\":true"), "{text}");
+    // The saved order runs for the third time when it is shown, and then nothing works any more.
+    let repeat = Asked::Repeat {
+        file: saved.clone(),
+        config: None,
+        bug: None,
+    };
+    let (ended, report) = explored(&Breaks::new(false, 3), "breaks-again", repeat, None);
+    let _ = std::fs::remove_file(saved);
+    assert_eq!(ended, Ended::Found);
+    for part in ["the step came too early", error, "\"steps\": []"] {
+        assert!(report.contains(part), "`{part}` is missing: {report}");
+    }
+}
+
+/// Whenever the time runs out, the report says either that there is nothing with less, or that it
+/// was not made as small as possible.
+#[test]
+fn a_search_for_less_that_gives_up_is_no_end() {
+    keep_quiet();
+    let rules = RuleSettings::default();
+    let target = Breaks::new(false, u64::MAX);
+    let code = Code::new(&target, "only", None, &rules, RunConfig::default()).unwrap();
+    let orders = code.orders(&in_both()).unwrap();
+    let plan = orders.runner.plan();
+    let chooser = |choice: &Choice| {
+        let inside = choice.spot.place == Place::Point("inside".into());
+        usize::from(inside && choice.window == 1)
+    };
+    let tried = orders.run(Box::new(chooser), Log::Nothing).unwrap();
+    let what = tried.findings[0].what.clone();
+    let mut gave_up = 0;
+    for most in 0.. {
+        // After so many looks at the clock, almost all of the time is over, but never all.
+        let asked = AtomicU64::new(0);
+        let time = || match asked.fetch_add(1, Ordering::Relaxed) {
+            n if n < most => 0.0,
+            _ => 0.999,
+        };
+        let limit = Limit::new(Some(&time));
+        let (case, error) = shrink(&code, large(&tried, plan), &what, &limit);
+        assert_eq!(error, None);
+        assert_eq!(case.cost.switches, 1);
+        assert_ne!(case.fewest, case.cut_short, "after {most}");
+        gave_up += u64::from(case.cut_short);
+        if asked.into_inner() <= most {
+            break;
+        }
+    }
+    assert!(gave_up > 0);
 }

@@ -100,7 +100,7 @@ impl Counts {
 /// What came out.
 pub(crate) struct Searched {
     pub levels: Vec<Level>,
-    /// Random orders.
+    /// Random orders. Those that were known are not counted.
     pub random: u64,
     /// In all orders together, how often a call could not begin because the code says that it
     /// would only wait for a lock.
@@ -113,6 +113,8 @@ pub(crate) struct Searched {
     pub windows: Option<Vec<usize>>,
     /// With those of the scope, checksums of the orders that are counted.
     pub known: Option<BTreeSet<u64>>,
+    /// More orders would have been tried if there had been more time.
+    pub time_was_short: bool,
     /// Which rules were checked in at least one order.
     pub checked: Verdict,
     pub found: Option<Tried>,
@@ -123,6 +125,7 @@ impl Searched {
     /// those of the first one.
     pub fn and_then(&mut self, more: Searched) {
         self.random += more.random;
+        self.time_was_short |= more.time_was_short;
         self.left_out += more.left_out;
         self.counts.add(more.counts);
         self.reused.add(more.reused);
@@ -283,10 +286,10 @@ fn sum(cost: Cost) -> u32 {
     cost.switches + cost.fences
 }
 
-/// The frame in which something unusual is decided first.
-fn window(tried: &Tried) -> Option<usize> {
-    let first = tried.ran.trail.iter().find(|c| c.taken != 0);
-    first.map(|c| c.window)
+/// The frames in which something unusual is decided.
+pub(crate) fn windows(tried: &Tried) -> impl Iterator<Item = usize> {
+    let unusual = tried.ran.trail.iter().filter(|c| c.taken != 0);
+    unusual.map(|c| c.window)
 }
 
 struct Search<'a, 'b> {
@@ -303,14 +306,15 @@ struct Search<'a, 'b> {
 }
 
 impl Search<'_, '_> {
-    fn count(&mut self, tried: &Tried) {
+    /// Returns false if the order was known.
+    fn count(&mut self, tried: &Tried) -> bool {
         let plan = self.orders.runner.plan();
         self.runs += 1;
         if let Some(known) = &mut self.out.known {
             let mut hasher = DefaultHasher::new();
             taken(tried).hash(&mut hasher);
             if !known.insert(hasher.finish()) {
-                return;
+                return false;
             }
         }
         self.out.left_out += tried.ran.left_out;
@@ -324,6 +328,7 @@ impl Search<'_, '_> {
             self.out.reused.count(tried, plan);
         }
         merge(&mut self.out.checked, &tried.verdict);
+        true
     }
 
     /// Notes the orders that differ from this one first at a place after `from`.
@@ -333,7 +338,7 @@ impl Search<'_, '_> {
     fn branch(&mut self, tried: &Tried, from: usize) {
         let trail = &tried.ran.trail;
         let before = taken(tried);
-        let window = window(tried).filter(|_| !self.scope.anywhere);
+        let window = windows(tried).next().filter(|_| !self.scope.anywhere);
         let cost = tried.cost();
         let mut places = 0;
         for (i, choice) in trail.iter().enumerate() {
@@ -373,11 +378,14 @@ impl Search<'_, '_> {
         }
     }
 
+    /// How many orders still fit into this part of the budget, whatever the time is.
+    fn rest_of_runs(&self, part: f64) -> u64 {
+        ((self.budget.runs as f64 * part) as u64).saturating_sub(self.runs)
+    }
+
     /// How many orders still fit into this part of the budget.
     fn rest(&self, part: f64) -> u64 {
-        let done = self.runs;
-        let runs = (self.budget.runs as f64 * part) as u64;
-        let runs = runs.saturating_sub(done);
+        let runs = self.rest_of_runs(part);
         let Some(time) = self.budget.time else {
             return runs;
         };
@@ -387,17 +395,29 @@ impl Search<'_, '_> {
         }
         // The first order ended when the measurement began.
         let (began, more) = self.measured;
-        let measured = (done - 1 + more) as f64;
+        let measured = (self.runs - 1 + more) as f64;
         runs.min((measured * (part - over) / (over - began).max(1e-9)) as u64)
     }
 
-    /// The same for the levels.
-    fn rest_for_levels(&self) -> u64 {
-        self.rest(if self.scope.random.is_some() {
+    /// The levels get this part of the budget.
+    fn part_for_levels(&self) -> f64 {
+        if self.scope.random.is_some() {
             0.5
         } else {
             1.0
-        })
+        }
+    }
+
+    fn rest_for_levels(&self) -> u64 {
+        self.rest(self.part_for_levels())
+    }
+
+    /// Whether so many orders of a level still fit.
+    fn have_room(&mut self, orders: usize) -> bool {
+        let fit = orders as u64 <= self.rest_for_levels();
+        let runs = self.rest_of_runs(self.part_for_levels());
+        self.out.time_was_short |= !fit && orders as u64 <= runs;
+        fit
     }
 
     /// If the workload is long, not all of its frames can be tried. Then these are.
@@ -437,7 +457,7 @@ impl Search<'_, '_> {
         let mut windows = BTreeSet::new();
         while let Some(nodes) = self.levels.get_mut(&cost).filter(|nodes| !nodes.is_empty()) {
             let batch: Vec<Node> = nodes.drain(..nodes.len().min(BATCH)).collect();
-            if self.rest_for_levels() < batch.len() as u64 {
+            if !self.have_room(batch.len()) {
                 complete = false;
                 break;
             }
@@ -452,7 +472,11 @@ impl Search<'_, '_> {
                 self.orders.run(Box::new(chooser), Log::Nothing)
             });
             for (node, tried) in batch.iter().zip(results) {
-                let tried = tried?;
+                // What goes wrong after a finding is no reason to lose it.
+                let tried = match tried {
+                    Err(_) if found => continue,
+                    tried => tried?,
+                };
                 let until = node.until as usize;
                 let trail = &tried.ran.trail;
                 let same = trail.len() > until
@@ -460,11 +484,14 @@ impl Search<'_, '_> {
                     && trail[until].taken == usize::from(node.option)
                     && trail[..=until].iter().fold(0, add_place) == node.places
                     && tried.cost() == cost;
+                if !same && found {
+                    continue;
+                }
                 if !same {
                     return Err(not_repeatable());
                 }
                 orders += 1;
-                windows.extend(window(&tried));
+                windows.extend(self::windows(&tried));
                 self.count(&tried);
                 if found {
                     continue;
@@ -501,22 +528,22 @@ impl Search<'_, '_> {
 
     fn random(&mut self, seed: u64) -> Result<(), String> {
         let threads = self.orders.runner.plan().threads().count();
+        let mut first = 0;
         loop {
             let batch = self.rest(1.0).min(BATCH as u64);
             if batch == 0 {
                 return Ok(());
             }
-            let first = self.out.random;
             let results = crate::run::parallel(batch as usize, |i| {
                 let nth = first + i as u64;
                 let seed = seed.wrapping_mul(0x1_0000_0001).wrapping_add(nth);
                 let chooser = Priorities::new(seed, threads);
                 self.orders.run(Box::new(chooser), Log::Nothing)
             });
+            first += batch;
             for tried in results {
                 let tried = tried?;
-                self.out.random += 1;
-                self.count(&tried);
+                self.out.random += u64::from(self.count(&tried));
                 if tried.finding(self.scope.what.as_ref()).is_some() && !self.scope.all {
                     self.out.found = Some(tried);
                     return Ok(());
@@ -554,6 +581,7 @@ pub(crate) fn search(
             reused: Counts::default(),
             windows: None,
             known: scope.known.clone(),
+            time_was_short: false,
             checked: Verdict::default(),
             found: None,
         },
@@ -596,7 +624,8 @@ pub(crate) fn search(
             // A call that is held up into the next frame comes from one that is not.
             let next = same.min_by_key(|(c, nodes)| (c.held, nodes.len()));
             let Some((&cost, nodes)) = next else { break };
-            if nodes.len() as u64 > search.rest_for_levels() || nodes.len() > MOST {
+            let orders = nodes.len();
+            if !search.have_room(orders) || orders > MOST {
                 full = true;
                 search.levels.remove(&cost);
                 let orders = Search::recorded(cost);
