@@ -187,6 +187,30 @@ fn only_the_first_search_keeps_to_one_frame() {
     assert_eq!(level(anywhere), 4);
 }
 
+/// The time that the program needed to start says nothing about how long an order takes.
+#[test]
+fn a_slow_start_does_not_leave_out_frames() {
+    let rules = RuleSettings::default();
+    let target = Steps(2, 2);
+    let code = Code::new(&target, "only", None, &rules, RunConfig::default()).unwrap();
+    let orders = code.orders(&trace(&two_frames())).unwrap();
+    // Most of the time is over before anything has run.
+    let asked = AtomicU64::new(0);
+    let time = || 0.9 + 1e-7 * asked.fetch_add(1, Ordering::Relaxed) as f64;
+    let budget = Budget {
+        runs: u64::MAX,
+        time: Some(&time),
+    };
+    let scope = Scope {
+        below: Some(2),
+        random: None,
+        ..Scope::default()
+    };
+    let searched = search(&orders, &budget, &scope).unwrap();
+    assert_eq!(searched.windows, None);
+    assert!(searched.levels.iter().all(|l| l.complete));
+}
+
 /// In the second frame, it panics if the step comes in the middle of the call. It also does
 /// without a switch, if the step is first in both frames.
 struct InBoth;

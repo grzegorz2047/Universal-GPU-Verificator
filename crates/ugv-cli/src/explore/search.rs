@@ -241,6 +241,9 @@ struct Search<'a, 'b> {
     budget: &'a Budget<'a>,
     scope: &'a Scope,
     levels: BTreeMap<Cost, VecDeque<Node>>,
+    /// When the measurement of the speed began, and how many runs that are not counted belong to
+    /// it.
+    measured: (f64, u64),
     out: Searched,
 }
 
@@ -324,11 +327,14 @@ impl Search<'_, '_> {
         let Some(time) = self.budget.time else {
             return runs;
         };
-        let over = time().max(1e-6);
+        let over = time();
         if over >= part {
             return 0;
         }
-        runs.min((done as f64 * (part - over) / over) as u64)
+        // The first order ended when the measurement began.
+        let (began, more) = self.measured;
+        let measured = (done - 1 + more) as f64;
+        runs.min((measured * (part - over) / (over - began).max(1e-9)) as u64)
     }
 
     /// The same for the levels.
@@ -481,6 +487,7 @@ pub(crate) fn search(
         budget,
         scope,
         levels: BTreeMap::new(),
+        measured: (0.0, 0),
         out: Searched {
             levels: Vec::new(),
             random: 0,
@@ -498,6 +505,18 @@ pub(crate) fn search(
     if first.finding(scope.what.as_ref()).is_some() && !scope.all {
         search.out.found = Some(first);
         return Ok(search.out);
+    }
+    if let Some(time) = budget.time {
+        // How long an order takes decides which frames get a turn. What came before this, for
+        // example the start of the program, would be a bad measure for it.
+        let began = time();
+        let some = std::thread::available_parallelism().map_or(1, usize::from);
+        let again =
+            crate::run::parallel(some, |_| orders.run(Box::new(|_: &Choice| 0), Log::Nothing));
+        for tried in again {
+            tried?;
+        }
+        search.measured = (began, some as u64);
     }
     search.out.windows = search.choose_windows(&first);
     search.branch(&first, 0);

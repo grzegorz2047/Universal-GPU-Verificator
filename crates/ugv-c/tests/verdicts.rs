@@ -239,15 +239,7 @@ fn explore_finds_the_same_in_c_as_in_rust() {
     };
     let jobs = [("streaming", "none"), ("shared-queues", "everything")];
     let results = each(&jobs, |(workload, faults)| {
-        let args = [
-            "explore",
-            "--runs",
-            "1500",
-            "--seconds",
-            "600",
-            "--workload",
-        ];
-        let mut args = args.to_vec();
+        let mut args = ["explore", "--runs", "1500", "--workload"].to_vec();
         args.extend([workload, "--faults", faults]);
         both(c, &format!("explore-{workload}"), &args)
     });
