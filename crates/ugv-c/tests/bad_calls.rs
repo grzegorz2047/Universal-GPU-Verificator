@@ -3,10 +3,12 @@
 mod common;
 
 use common::{Compiler, Language, compilers, scratch, test_program, text};
+use serde_json::Value;
 use std::ffi::OsStr;
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// `bad_calls.c`, if possible with AddressSanitizer, and a file that switches rule 5 off.
 fn program() -> Option<&'static (PathBuf, PathBuf)> {
@@ -139,7 +141,10 @@ fn an_error_of_the_code_under_test_ends_the_run() {
         ),
         ("ugv_fail in create", "no queue is good enough"),
         ("ugv_fail in input", "the books are wrong"),
-        ("ugv_fail with a text that is not UTF-8", "`ugv_fail`"),
+        (
+            "ugv_fail with a text that is not UTF-8",
+            "text with \u{FFFD} in it",
+        ),
     ] {
         fails(mistake, "none", message);
     }
@@ -157,6 +162,87 @@ fn a_failure_on_another_thread_is_seen_below_the_call_that_started_it() {
         "thread-switch",
         message,
     );
+}
+
+/// Calibrates with a mistake in the subject of the live run only. Returns the exit status, the
+/// checks of the JSON file, and all that was written.
+fn calibrate(mistake: &str) -> Option<(i32, Vec<Value>, String)> {
+    // Two tests can run at the same time.
+    static RUNS: AtomicUsize = AtomicUsize::new(0);
+    let run_number = RUNS.fetch_add(1, Ordering::Relaxed);
+    let json = scratch("bad-calls-live").join(format!("{run_number}.json"));
+    let _ = std::fs::remove_file(&json);
+    let args = ["calibrate", "--bug-seeds=0", "--clean-seeds=1"];
+    let mut args: Vec<&OsStr> = args.map(OsStr::new).to_vec();
+    args.extend([OsStr::new("--live-seconds=1"), "--json".as_ref()]);
+    args.push(json.as_ref());
+    let (code, text) = run(mistake, &args)?;
+    let report = std::fs::read(&json).unwrap_or_else(|e| panic!("{mistake}: {e}: {text}"));
+    let report: Value = serde_json::from_slice(&report).unwrap();
+    let checks = report["result"]["checks"].as_array().unwrap().clone();
+    Some((code, checks, text))
+}
+
+#[test]
+fn a_failure_in_the_live_run_is_a_failed_check_and_the_others_go_on() {
+    let Some((code, fine, text)) = calibrate("none") else {
+        return;
+    };
+    assert_eq!(code, 0, "{text}");
+    assert_eq!(fine[0]["name"], "replay matches a live run");
+    let direct = "no false alarms in the recording of the live run";
+    assert_eq!(fine[1]["name"], direct);
+    assert!(fine.len() > 4, "{fine:#?}");
+    let own = "the books are wrong";
+    let returned = |name| format!("`{name}` of the code under test returned 2");
+    let cases = [
+        ("live: ugv_fail in input", own.to_owned()),
+        (
+            "live: ugv_fail in maintain, input returns first",
+            own.to_owned(),
+        ),
+        (
+            "live: ugv_fail in maintain, maintain returns first",
+            own.to_owned(),
+        ),
+        ("live: ugv_fail in create", own.to_owned()),
+        ("live: create returns an error", returned("create")),
+        ("live: input returns an error", returned("input")),
+        ("live: maintain returns an error", returned("maintain")),
+        ("live: destroy returns an error", returned("destroy")),
+    ];
+    for (mistake, reason) in cases {
+        let (code, checks, text) = calibrate(mistake).unwrap();
+        assert_eq!(code, 1, "{mistake}: {text}");
+        let failed = &checks[0];
+        assert_eq!(failed["name"], fine[0]["name"]);
+        assert_eq!(failed["status"], "FAILED", "{mistake}: {text}");
+        let detail = failed["detail"].as_str().unwrap();
+        assert!(detail.contains(&reason), "{mistake}: {detail}");
+        // The report for people says it, too.
+        let line = text.lines().find(|l| l.starts_with("FAILED"));
+        assert!(line.is_some_and(|l| l.contains(&reason)), "{text}");
+        assert!(!text.contains("another thread of this run"), "{text}");
+        assert_eq!(checks[1]["name"], direct);
+        assert_eq!(checks[1]["status"], "SKIPPED", "{mistake}: {text}");
+        // Nothing else has changed.
+        assert_eq!(checks[2..], fine[2..], "{mistake}: {text}");
+    }
+}
+
+/// `input` holds a lock at `ugv_point` that `maintain` needs. Both threads find out that the run
+/// is over, and the reason is the same, whichever of them returns first.
+#[test]
+fn a_lock_at_a_point_is_named_after_the_limit_whichever_thread_returns_first() {
+    std::thread::scope(|scope| {
+        for mistake in [
+            "a lock at ugv_point, input returns first",
+            "a lock at ugv_point, maintain returns first",
+        ] {
+            let message = "at the point `input` did not return within 20 s";
+            scope.spawn(move || fails(mistake, "thread-switch", message));
+        }
+    });
 }
 
 #[test]
@@ -184,6 +270,28 @@ fn unknown_handles_are_refused_and_the_run_goes_on() {
     );
     // The code has broken the contract, so rule 4 says so.
     assert!(text.contains("the call Unplace was refused, invalid call: unknown placement"));
+
+    // The digest covers all that happened, so a report about an unknown queue or pool leaves no
+    // trace.
+    let digest = |mistake: &str, file: &str| {
+        let json = scratch("bad-calls").join(file);
+        let rules = &program().unwrap().1;
+        let args: [&OsStr; 6] = [
+            "replay".as_ref(),
+            "--size=quick".as_ref(),
+            "--rules".as_ref(),
+            rules.as_ref(),
+            "--json".as_ref(),
+            json.as_ref(),
+        ];
+        let (_, text) = run(mistake, &args).unwrap();
+        let report = std::fs::read(&json).unwrap_or_else(|e| panic!("{e}: {text}"));
+        let report: Value = serde_json::from_slice(&report).unwrap();
+        let digest = report["result"]["run"]["digest"].as_str();
+        digest.unwrap_or_else(|| panic!("{report:#}")).to_owned()
+    };
+    let without = digest("unknown handles, no reports", "no-reports.json");
+    assert_eq!(digest("unknown handles", "reports.json"), without);
 }
 
 #[test]
