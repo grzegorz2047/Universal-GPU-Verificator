@@ -106,8 +106,11 @@ pub struct Recording {
     pub outcomes: OutcomeTrace,
     /// Records of types that this version does not know.
     pub others: Vec<Recorded<OtherRecord>>,
-    /// False if the end is missing, which only the text form allows.
+    /// False if the end is missing, mostly because the program crashed.
     pub complete: bool,
+    /// In a binary recording without its end, so many sequence numbers before the last record
+    /// are missing. With an end, it says itself how many records were dropped.
+    pub missing: u64,
 }
 
 impl Recording {
@@ -157,6 +160,7 @@ impl Recording {
             outcomes: OutcomeTrace::new(outcomes, dropped),
             others,
             complete,
+            missing: 0,
         })
     }
 
@@ -168,6 +172,7 @@ impl Recording {
             outcomes,
             others: Vec::new(),
             complete: true,
+            missing: 0,
         }
     }
 
@@ -223,6 +228,13 @@ impl Recording {
         let mut notes = self.settings().notes();
         if !self.complete {
             notes.push("the recording has no end record and may be cut off".to_owned());
+        }
+        if self.missing > 0 {
+            notes.push(format!(
+                "{} records before the last one are missing: the recorder dropped them or did not \
+                 come to write them, or the program left out their numbers",
+                self.missing
+            ));
         }
         if self.settings().contains.is_none() {
             notes.push(

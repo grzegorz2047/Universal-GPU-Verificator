@@ -235,7 +235,7 @@ fn every_flipped_byte_of_a_binary_file_is_noticed() {
         // The unused end of the footer is the only place that may differ.
         let unused = good.len() - 32;
         assert!(
-            read(bad).is_err() || at >= unused,
+            read(bad).map_or(true, |r| !r.complete) || at >= unused,
             "byte {at} was not checked"
         );
     }
@@ -244,9 +244,39 @@ fn every_flipped_byte_of_a_binary_file_is_noticed() {
 #[test]
 fn every_shortened_binary_file_is_noticed() {
     let good = binary(&sample());
+    let records = sample().records();
+    let start = good.len() - 64 * (records.len() + 1);
     for length in 0..good.len() {
-        assert!(read(&good[..length]).is_err(), "length {length}");
+        // Without an end, it can be used up to its last whole record, like the text form.
+        let cut = read(&good[..length]);
+        if length < start {
+            assert!(cut.is_err(), "length {length}");
+        } else {
+            let cut = cut.unwrap();
+            assert!(!cut.complete, "length {length}");
+            assert_eq!(cut.records(), records[..(length - start) / 64]);
+        }
     }
+}
+
+#[test]
+fn a_binary_file_that_is_cut_off_says_what_is_missing() {
+    let good = binary(&sample());
+    let cut = read(&good[..good.len() - 64]).unwrap();
+    // The sample has only even sequence numbers.
+    assert_eq!(cut.missing, sample().records().len() as u64 - 1);
+    let notes = cut.notes().join("\n");
+    assert!(notes.contains("no end record"), "{notes}");
+    assert!(notes.contains("36 records before the last one"), "{notes}");
+    assert!(!sample().notes().join("\n").contains("missing"));
+    // It does not become whole on the way through the other form.
+    let again = read(text(&cut)).unwrap();
+    assert!(!again.complete);
+    assert_eq!(binary(&again), good[..good.len() - 64]);
+    // A damaged footer is not taken for a record.
+    let mut damaged = good.clone();
+    damaged[good.len() - 64] = b'X';
+    assert!(read(damaged).unwrap_err().contains("the footer"));
 }
 
 #[test]
@@ -261,8 +291,8 @@ fn errors_say_what_is_wrong() {
     assert_eq!(message(&bytes), newer);
     assert_eq!(message(b"{\"ugv\":2}"), newer);
     assert_eq!(
-        message(&good[..good.len() - 64]),
-        "recording is cut off: the footer is missing"
+        message(&good[..100]),
+        "recording is cut off within its settings"
     );
     let line = |second: &str| message(format!("{{\"ugv\":1}}\n{second}\n").as_bytes());
     assert_eq!(

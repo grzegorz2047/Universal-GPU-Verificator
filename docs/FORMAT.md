@@ -470,8 +470,12 @@ bytes, all records, and bytes 8–23 of the footer. Start with
 `0xcbf29ce484222325`; for each byte, XOR it into the low bits, then multiply by
 `0x100000001b3`, dropping the overflow.
 
-A file without a footer, with a wrong checksum or with an impossible value is
-rejected with a message.
+A file with a wrong checksum or with an impossible value is rejected with a message.
+
+If the footer is missing, for example because the program crashed, the recording can still be
+used up to its last whole record, and reports say that it may be cut off. They also say how
+many sequence numbers before the last record are missing. The checksum is missing, too, so
+damage can remain unnoticed.
 
 ## What may change
 
