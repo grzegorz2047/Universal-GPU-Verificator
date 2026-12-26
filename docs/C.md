@@ -148,8 +148,11 @@ cc -I crates/ugv-c/include my.c target/release/libugv_c.a -lm -lpthread -ldl -o 
 On Windows, in a developer command prompt:
 
 ```bash
-cl /MD /I crates\ugv-c\include my.c target\release\ugv_c.lib kernel32.lib ntdll.lib userenv.lib ws2_32.lib dbghelp.lib
+cl /MD /I crates\ugv-c\include my.c target\release\ugv_c.lib kernel32.lib ntdll.lib userenv.lib ws2_32.lib dbghelp.lib synchronization.lib
 ```
+
+(If the linker misses something, a later version of Rust needs more. This names it all:
+`cargo rustc --release -p ugv-c --crate-type staticlib -- --print native-static-libs`.)
 
 Or use the shared library, `libugv_c.so` or `ugv_c.dll` with `ugv_c.dll.lib`. Now
 `my-ugv replay` and `my-ugv calibrate` test your code.

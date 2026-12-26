@@ -167,8 +167,8 @@ impl Compiler {
             command.arg(format!("/Fe:{}", result.display()));
             if program.with_ugv {
                 command.arg("/link").arg(library());
-                let system = ["kernel32", "ntdll", "userenv", "ws2_32", "dbghelp"];
-                command.args(system.map(|l| format!("{l}.lib")));
+                let system = "kernel32 ntdll userenv ws2_32 dbghelp synchronization";
+                command.args(system.split(' ').map(|l| format!("{l}.lib")));
             }
         } else {
             command.arg("-o").arg(&result);
