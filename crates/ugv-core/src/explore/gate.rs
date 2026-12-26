@@ -119,6 +119,8 @@ struct Thread {
     owes: BTreeMap<usize, BTreeSet<usize>>,
     /// The lock that it is about to take or to try.
     next_lock: Option<usize>,
+    /// When it had its last turn.
+    went: u64,
     /// All its calls are over, and it runs destructors. Windows holds a lock of its own meanwhile,
     /// which other threads need to begin and to end. So nobody else is chosen, unless it has to
     /// wait.
@@ -237,6 +239,7 @@ impl Gate {
             missed: BTreeSet::new(),
             owes: BTreeMap::new(),
             next_lock: None,
+            went: 0,
             ends: false,
             last: Place::Begins,
         };
@@ -395,9 +398,14 @@ impl Gate {
         others.iter().any(wants)
     }
 
+    /// It should let others go first: it would only fail again, or take back what they wait for.
+    fn is_last(s: &State, thread: usize) -> bool {
+        Self::is_in_vain(s, thread) || Self::is_too_soon(s, thread)
+    }
+
     /// It is ending and can go on, so there is nothing to choose.
     fn just_ends(&self, s: &State, thread: usize) -> bool {
-        s.threads[thread].ends && self.can(s, thread) && !Self::is_in_vain(s, thread)
+        s.threads[thread].ends && self.can(s, thread) && !Self::is_last(s, thread)
     }
 
     fn is_due(&self, s: &State, task: usize) -> bool {
@@ -595,14 +603,11 @@ impl Gate {
             };
             let left_out = s.threads.iter().enumerate().any(left_out);
             s.left_out += u64::from(left_out);
-            // Whoever could only fail again goes last, and most of all if it has just failed.
-            let is_last = |t: &usize| Self::is_in_vain(&s, *t) || Self::is_too_soon(&s, *t);
-            on.sort_by_key(is_last);
+            // These take turns. One of them can be the only one that gets the others any further, so
+            // it must not wait for ever.
+            let is_last = |t: &usize| Self::is_last(&s, *t);
+            on.sort_by_key(|t| is_last(t).then(|| s.threads[*t].went));
             let last: Vec<usize> = on.iter().copied().filter(is_last).collect();
-            if let Some(me) = current.filter(|t| last.contains(t)) {
-                on.retain(|t| *t != me);
-                on.push(me);
-            }
             let could = current.filter(|t| on.contains(t) && !last.contains(t));
             if let Some(me) = could {
                 on.retain(|t| *t != me);
@@ -634,6 +639,7 @@ impl Gate {
                 Pick::Go(thread) => {
                     s.turn = Some(thread);
                     s.pulse += 1;
+                    s.threads[thread].went = s.pulse;
                     self.turns[thread].notify_all();
                     return s;
                 }

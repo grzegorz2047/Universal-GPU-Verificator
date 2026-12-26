@@ -5,7 +5,7 @@
 
 use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, PoisonError, mpsc};
+use std::sync::{Arc, Mutex, PoisonError, RwLock, mpsc};
 use std::time::Duration;
 use ugv_core::explore::{
     Choice, Cost, Did, End, Pick, Place, Plan, Ran, RunConfig, Runner, cost, frames,
@@ -1360,6 +1360,113 @@ fn an_attempt_that_fails_does_not_change_who_goes_first() {
         program(&[&[(1, created(1)), (1, STEP)], &views[..]].concat(), act).up_to(2)
     });
     assert!(all.iter().all(|ran| ran.end == End::Finished));
+}
+
+/// One gives a lock back that others share and that somebody else tries to take alone. That one cannot
+/// have it yet, and whoever shares it waits for what the first one has. So the first one has to go on.
+#[test]
+fn whoever_gives_a_shared_lock_back_is_not_kept_waiting_for_ever() {
+    let all = in_time(|| {
+        let (l, m) = (Arc::new(RwLock::new(())), Arc::new(Mutex::new(())));
+        let act = move |_: &Harness, input: &Input| {
+            let share = || locks::share("l", &*l, || l.read().unwrap());
+            match input {
+                Input::Maintenance => {
+                    let _m = locks::hold("m", &*m, || m.lock().unwrap());
+                    drop(share());
+                    drop(share());
+                }
+                Input::ResourceCreated { .. } => {
+                    while locks::try_hold("l", &*l, || l.try_write().ok()).is_none() {}
+                }
+                _ => {
+                    let _l = share();
+                    while locks::try_hold("m", &*m, || m.try_lock().ok()).is_none() {}
+                }
+            }
+        };
+        let records = [(1, view(2, 0, 1)), (1, created(1)), (1, STEP)];
+        program(&records, act).up_to(2)
+    });
+    assert!(all.iter().all(|ran| ran.end == End::Finished));
+    assert!(all.iter().filter(|ran| misses(ran) > 1).count() > 1);
+}
+
+/// Several share a lock and give way to one that wants to have it alone. It can only go on when none
+/// of them has the lock, so they must not take turns.
+#[test]
+fn some_that_share_a_lock_let_the_one_go_first_that_wants_it_alone() {
+    let all = in_time(|| {
+        let (l, m) = (Arc::new(RwLock::new(())), Arc::new(Mutex::new(())));
+        let act = move |_: &Harness, input: &Input| {
+            if *input == STEP {
+                let _m = locks::hold("m", &*m, || m.lock().unwrap());
+                let _l = locks::hold("l", &*l, || l.write().unwrap());
+                return;
+            }
+            loop {
+                let _l = locks::share("l", &*l, || l.read().unwrap());
+                if locks::try_hold("m", &*m, || m.try_lock().ok()).is_some() {
+                    return;
+                }
+            }
+        };
+        let others = (1..3).map(|n| (1, view(n + 1, n as u32 - 1, n)));
+        let records: Vec<_> = [(1, created(1)), (1, STEP)]
+            .into_iter()
+            .chain(others)
+            .collect();
+        program(&records, act).up_to(1)
+    });
+    assert!(all.iter().all(|ran| ran.end == End::Finished));
+    assert!(all.iter().filter(|ran| misses(ran) > 1).count() > 1);
+}
+
+/// How often an attempt to take a lock failed.
+fn misses(ran: &Ran) -> usize {
+    let failed = |s: &&ugv_core::explore::Step| matches!(s.what, Did::Tried(_, false));
+    ran.steps.iter().filter(failed).count()
+}
+
+thread_local! {
+    static BACK_AND_FORTH: std::cell::RefCell<Option<BackAndForth>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Needs two locks while its thread ends, and gives the first one back if it does not get the second.
+struct BackAndForth(Arc<[Mutex<()>; 2]>);
+
+impl Drop for BackAndForth {
+    fn drop(&mut self) {
+        let [a, b] = &*self.0;
+        loop {
+            let _a = locks::hold("a", a, || a.lock().unwrap());
+            if locks::try_hold("b", b, || b.try_lock().ok()).is_some() {
+                return;
+            }
+        }
+    }
+}
+
+/// Nobody else is chosen while a thread ends, but here, it can only end if another one goes on.
+#[test]
+fn a_thread_that_ends_lets_the_one_go_first_that_waits_for_its_lock() {
+    let all = in_time(|| {
+        let both = Arc::new([(); 2].map(Mutex::new));
+        let act = move |_: &Harness, input: &Input| {
+            if *input == STEP {
+                let [a, b] = &*both;
+                let _b = locks::hold("b", b, || b.lock().unwrap());
+                let _a = locks::hold("a", a, || a.lock().unwrap());
+            } else {
+                let own = BackAndForth(both.clone());
+                BACK_AND_FORTH.with(|all| *all.borrow_mut() = Some(own));
+            }
+        };
+        program(&[(1, created(1)), (1, STEP)], act).up_to(2)
+    });
+    assert!(all.iter().all(|ran| ran.end == End::Finished));
+    assert!(all.iter().any(|ran| misses(ran) > 0));
 }
 
 /// The books are looked at after the last call of a frame, and that can be on a thread that the
