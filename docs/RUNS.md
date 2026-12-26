@@ -284,6 +284,9 @@ much more is in use after each step.
   a large scene is expected where they had it. If this run has grown faster or slower than they
   did, **half** of that difference goes on: some of it is chance. After the end of the last
   earlier run, their usual rate and the whole difference go on.
+* **Where earlier runs were used up** counts, too. The most likely end is between that place (the
+  middle one, if there are several) and the end that this run points to by itself. After a quarter
+  of the way there, the run itself counts for a quarter, after half of the way for a half.
 * **The interval** has two sources: how much the steps scatter, what was taken at once included,
   and how far off the rate can be because of that. If steps next to each other tend to be off in
   the same direction, two, four or five together show more scatter, and the largest counts. The
@@ -296,6 +299,9 @@ much more is in use after each step.
   parts still change.
 * **It cannot be said** if fewer than 10 steps are known, if nothing grows, or if the end would be
   more than ten times as far away as what is known.
+
+What is **without a name** is worked out only in lines that have a value for every part, if there
+are such lines. A part that is written less often makes it known less often, too.
 
 A run that was closed early is never taken for an end. It shows what comes as far as it goes, and
 that is all. Earlier runs whose `settings` differ are named and not used, unless `--mix-settings`

@@ -176,8 +176,6 @@ pub struct PartReport {
     pub rate: Option<f64>,
     /// What was taken or given back at once.
     pub steps: Vec<StepReport>,
-    /// Whether the growth is more than how much the figure moves up and down.
-    pub certain: bool,
 }
 
 /// The highest value of a figure.
@@ -276,6 +274,27 @@ impl Path {
             last = Some((*at, now));
         }
         None
+    }
+}
+
+impl Path {
+    /// Brings the most likely end nearer to `middle`, where earlier runs ended. The run itself
+    /// counts as much as the part of the way to there that is known.
+    fn towards(&mut self, middle: f64, from: f64) {
+        let (now, last) = (self.at[0], self.at[self.at.len() - 1]);
+        let middle = middle.clamp(now, last);
+        let known = (now - from) / (middle - from);
+        let own = self.end(0.0, &|_| 0.0).unwrap_or(last);
+        let end = known * own + (1.0 - known) * middle;
+        let Some(place) = (1..self.at.len()).find(|i| self.at[*i] >= end) else {
+            return;
+        };
+        let between = (end - self.at[place - 1]) / (self.at[place] - self.at[place - 1]);
+        let there = self.over[place - 1] + between * (self.over[place] - self.over[place - 1]);
+        // What is over or missing there comes little by little.
+        for (at, over) in self.at.iter().zip(&mut self.over) {
+            *over -= there * ((at - now) / (end - now)).min(1.0);
+        }
     }
 }
 
@@ -405,6 +424,12 @@ fn path(
         path.wide
             .push(DEVIATIONS * (variance * (steps + far * far / count)).sqrt());
     }
+    let mut ends: Vec<f64> = earlier.iter().filter_map(|run| run.used_up).collect();
+    if shown && !ends.is_empty() {
+        ends.sort_by(f64::total_cmp);
+        let middle = f64::midpoint(ends[(ends.len() - 1) / 2], ends[ends.len() / 2]);
+        path.towards(middle, grid.from);
+    }
     Ok(path)
 }
 
@@ -412,7 +437,7 @@ fn path(
 fn part(curve: &Curve, grid: &Grid, saving: &[(f64, f64)]) -> PartReport {
     let steps = without(grid.steps(curve), grid, saving);
     let far = at_once(&steps);
-    let usual = usual(&steps);
+    let usual = usual(&steps).filter(|_| grid.wide > 0.0);
     let known = || curve.points.iter().filter(|point| !point.y.is_nan());
     // Not every figure is measured at the very first and last point.
     let beginning = known().next().filter(|point| point.x <= grid.edge(1));
@@ -426,11 +451,6 @@ fn part(curve: &Curve, grid: &Grid, saving: &[(f64, f64)]) -> PartReport {
             at: point.x,
         }),
     });
-    let grown = steps
-        .iter()
-        .zip(&far)
-        .filter(|(step, far)| !**far && step.is_some())
-        .count();
     let mut taken: Vec<StepReport> = Vec::new();
     for (i, step) in steps.iter().enumerate().filter(|(i, _)| far[*i]) {
         let size = step.unwrap_or(0.0) - usual.unwrap_or(0.0);
@@ -443,13 +463,6 @@ fn part(curve: &Curve, grid: &Grid, saving: &[(f64, f64)]) -> PartReport {
         let at = largest.map_or(grid.edge(i + 1), |pair| pair[1].x);
         taken.push(StepReport { at, size });
     }
-    let error = usual.map(|usual| {
-        let off = steps.iter().zip(&far).filter(|(_, far)| !**far);
-        let off = off
-            .filter_map(|(step, _)| *step)
-            .map(|step| (step - usual) * (step - usual));
-        (off.sum::<f64>()).sqrt() / grown as f64
-    });
     PartReport {
         name: None,
         part_of: None,
@@ -463,9 +476,6 @@ fn part(curve: &Curve, grid: &Grid, saving: &[(f64, f64)]) -> PartReport {
             .map(|(end, usual)| end.y - usual * counted(grid, saving)),
         rate: usual.map(|usual| usual / grid.wide),
         steps: taken,
-        certain: usual
-            .zip(error)
-            .is_some_and(|(usual, error)| usual.abs() > 2.0 * error),
     }
 }
 
@@ -786,9 +796,7 @@ pub fn forecast(runs: &[Run], options: &ForecastOptions) -> Result<Forecast, Str
         .iter()
         .map(|(part, _)| part)
         .filter(|part| part.part_of.is_none());
-    let growing: Vec<&PartReport> = top
-        .filter(|part| part.certain && part.rate > Some(all * SMALL))
-        .collect();
+    let growing: Vec<&PartReport> = top.filter(|part| part.rate > Some(all * SMALL)).collect();
     let mut what_if = Vec::new();
     for change in &options.what_if {
         what_if.push(with(std::slice::from_ref(change))?);

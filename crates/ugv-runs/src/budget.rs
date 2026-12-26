@@ -35,6 +35,7 @@ const EXCESS: f64 = 0.005;
 pub(crate) struct Seen<'a> {
     pub run: &'a Run,
     pub progress: Progress,
+    in_use: Series,
     /// What is in use, against the progress.
     pub used: Curve,
     /// The parts of the budget itself, then what they leave over.
@@ -67,14 +68,54 @@ fn worked_out(series: &Series, value: impl Fn(&Sample, f64) -> Option<f64>) -> S
     }
 }
 
-/// What the parts leave over of their whole.
-fn rest(whole: &Series, parts: &[Curve]) -> Series {
-    worked_out(whole, |sample, v| {
+/// What the parts leave over of their whole, against the time. Only lines with all of them count,
+/// if there are any: between two values of a part, it could have been anything.
+fn rest(run: &Run, whole: &Series, parts: &[&Series]) -> Option<Curve> {
+    let at = |part: &Series, line: usize| {
+        let place = part
+            .samples
+            .binary_search_by_key(&line, |sample| sample.line);
+        part.samples[place.ok()?].value
+    };
+    let mut rest = worked_out(whole, |sample, v| {
+        let mut parts = parts.iter().map(|part| at(part, sample.line));
+        parts.try_fold(v, |rest, part| Some(rest - part?))
+    });
+    rest.samples.retain(|sample| sample.value.is_some());
+    if rest.samples.is_empty() {
+        return None;
+    }
+    // Some parts may be written so rarely that their usual distance is what counts.
+    let curve = Curve::of_time(&rest, None);
+    let longer = run.known_for.filter(|known_for| *known_for > curve.usual);
+    Some(if longer.is_some() {
+        Curve::of_time(&rest, longer)
+    } else {
+        curve
+    })
+}
+
+/// The same with values between two samples, if no lines have all of them.
+fn rest_between(run: &Run, whole: &Series, parts: &[&Series]) -> Curve {
+    let parts: Vec<Curve> = parts
+        .iter()
+        .map(|part| Curve::of_time(part, run.known_for))
+        .collect();
+    let rest = worked_out(whole, |sample, v| {
         let mut parts = parts
             .iter()
             .map(|part| part.progress(sample.t, sample.line));
         parts.try_fold(v, |rest, part| Some(rest - part?))
-    })
+    });
+    Curve::of_time(&rest, run.known_for)
+}
+
+/// The figures that are parts of this one, or of the budget itself.
+fn parts_of<'a>(run: &'a Run, of: &str) -> Vec<&'a Series> {
+    let parts = run.figures.values();
+    parts
+        .filter(|series| series.about.part_of.as_deref() == Some(of))
+        .collect()
 }
 
 /// Whether two figures change and always have the same values.
@@ -172,7 +213,6 @@ impl<'a> Seen<'a> {
         };
 
         let mut parts = Vec::new();
-        let mut named = Vec::new();
         for (name, series) in &run.figures {
             let Some(of) = &series.about.part_of else {
                 continue;
@@ -184,18 +224,17 @@ impl<'a> Seen<'a> {
                 of: of.clone(),
                 curve: curve.along(&progress.curve),
             });
-            if of.is_none() {
-                named.push(curve);
-            }
         }
-        let rest = rest(&used, &named);
+        let named = parts_of(run, BUDGET);
+        let rest = rest(run, &used, &named).unwrap_or_else(|| rest_between(run, &used, &named));
         parts.push(Part {
             name: None,
             of: None,
-            curve: of_time(&rest).along(&progress.curve),
+            curve: rest.along(&progress.curve),
         });
         let along = |series: &Series| of_time(series).along(&progress.curve);
-        let (used, over) = (along(&used), along(&over));
+        let in_use = used;
+        let (used, over) = (along(&in_use), along(&over));
         let reached = over
             .points
             .iter()
@@ -203,6 +242,7 @@ impl<'a> Seen<'a> {
             .map(|point| point.x);
         let mut seen = Self {
             run,
+            in_use,
             used,
             parts,
             over,
@@ -240,38 +280,44 @@ impl<'a> Seen<'a> {
     /// the same.
     pub fn wrong(&self, whole: f64, grid: &Grid) -> Vec<Wrong> {
         let mut wrong = Vec::new();
-        let known_for = self.run.known_for;
-        let named = |part: &Part| part.name.clone();
         let of = self.parts.iter().filter_map(|part| part.of.clone());
-        let wholes: BTreeSet<String> = of.collect();
-        let rests = wholes.iter().map(|name| {
-            let parts = self
-                .parts
-                .iter()
-                .filter(|part| part.of.as_ref() == Some(name));
-            let parts = parts
-                .filter_map(named)
-                .filter_map(|name| self.run.figures.get(&name));
-            let parts: Vec<Curve> = parts.map(|s| Curve::of_time(s, known_for)).collect();
-            let rest = Curve::of_time(&rest(&self.run.figures[name], &parts), known_for);
-            (Some(name.clone()), rest.along(&self.progress.curve))
-        });
-        let own = self.parts.iter().filter(|part| part.name.is_none());
-        let own = own.map(|part| (None, part.curve.clone()));
-        for (of, rest) in own.chain(rests) {
-            let averages = rest.averages_of(grid.from, grid.edge(grid.count), grid.count);
-            let excess = |i: &usize| averages[*i].is_some_and(|rest| rest < -EXCESS * whole);
-            let Some(first) = (0..grid.count).find(excess) else {
-                continue;
+        let mut wholes: Vec<String> = of.collect::<BTreeSet<_>>().into_iter().collect();
+        wholes.insert(0, BUDGET.to_owned());
+        for of in wholes {
+            let whole_figure = self.run.figures.get(&of).unwrap_or(&self.in_use);
+            let parts = parts_of(self.run, &of);
+            // Values of the same moment can be compared one by one, others only on average.
+            let exact = rest(self.run, whole_figure, &parts);
+            let limit = -EXCESS * whole;
+            let along = |rest: Curve| rest.along(&self.progress.curve);
+            let (rest, first) = if let Some(exact) = exact {
+                let rest = along(exact);
+                let first = rest
+                    .points
+                    .iter()
+                    .find(|point| point.y < limit)
+                    .map(|point| point.x);
+                (rest, first)
+            } else {
+                let rest = along(rest_between(self.run, whole_figure, &parts));
+                let averages = rest.averages_of(grid.from, grid.edge(grid.count), grid.count);
+                let first = averages
+                    .iter()
+                    .position(|rest| rest.is_some_and(|rest| rest < limit));
+                (rest, first.map(|i| grid.edge(i)))
             };
-            let inside = rest.inside(grid.edge(first), grid.edge(grid.count));
-            let at = inside.iter().find(|point| point.y < 0.0);
-            let lowest = inside.iter().filter(|point| !point.y.is_nan());
-            wrong.push(Wrong::Larger {
-                of,
-                at: at.map_or(grid.edge(first), |point| point.x),
-                by: -lowest.map(|point| point.y).fold(0.0, f64::min),
-            });
+            if let Some(at) = first {
+                let known = rest
+                    .points
+                    .iter()
+                    .map(|point| point.y)
+                    .filter(|y| !y.is_nan());
+                wrong.push(Wrong::Larger {
+                    of: Some(of).filter(|of| of != BUDGET),
+                    at,
+                    by: -known.fold(0.0, f64::min),
+                });
+            }
         }
         let parts: Vec<(&String, &Series)> = self
             .run
