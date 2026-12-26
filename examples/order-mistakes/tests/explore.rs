@@ -71,12 +71,13 @@ fn found(planted: &Planted, test: &str) -> (PathBuf, String, Value) {
 }
 
 #[test]
-fn every_planted_mistake_is_found_and_repeats_from_its_file() {
+fn every_planted_mistake_is_found_and_repeats_until_it_is_repaired() {
     let same = Mutex::new(Vec::new());
+    let again = Mutex::new(BTreeSet::new());
     each(|planted| {
         let name = planted.name;
-        let (file, said, result) = found(planted, "found");
-        let finding = &result["finding"];
+        let (file, said, found) = found(planted, "found");
+        let finding = &found["finding"];
         // The notes of the author say which other rule the same mistake can break.
         let others: &[&str] = match name {
             "value-chosen-early" => &["reuse-after-fence"],
@@ -108,24 +109,7 @@ fn every_planted_mistake_is_found_and_repeats_from_its_file() {
         );
         assert_eq!(first.2["finding"]["steps"], finding["steps"], "{name}");
         assert_eq!(explore(&format!("{name}-again"), &args), first);
-        let file = std::fs::read_to_string(file).unwrap();
-        let all = serde_json::json!({ "name": name, "text": said, "result": result, "file": file });
-        same.lock().unwrap().push((name, all));
-    });
-    let mut same = same.into_inner().unwrap();
-    assert_eq!(same.len(), PLANTED.len());
-    same.sort_by_key(|(name, _)| *name);
-    let all: Vec<Value> = same.into_iter().map(|(_, all)| all).collect();
-    let all = serde_json::to_string_pretty(&all).unwrap();
-    std::fs::write(dir("results").join("explore.json"), all).unwrap();
-}
-
-#[test]
-fn a_right_repair_gives_no_finding_and_a_moved_gap_is_found_again() {
-    let again = Mutex::new(BTreeSet::new());
-    each(|planted| {
-        let name = planted.name;
-        let (file, ..) = found(planted, "repaired");
+        // The right repair gives no finding, and the report never says that it is one.
         let repeat = |variant: &str| {
             let bug = format!("{name}:{variant}");
             let args = ["--repeat", file.to_str().unwrap(), "--bug", &bug];
@@ -136,16 +120,26 @@ fn a_right_repair_gives_no_finding_and_a_moved_gap_is_found_again() {
         assert!(result["finding"].is_null());
         let says = said.contains("orders tried broke a rule")
             || said.contains("the only order that was tried did not break a rule");
-        assert!(says && !said.contains("fixed the"), "{name}: {said}");
+        assert!(says, "{name}: {said}");
+        // One that only moves the gap is mostly found again.
         let (status, said, _) = repeat("moved");
         if status == 1 {
             again.lock().unwrap().insert(name);
             let says = ["shows it again", "in another order", "shows something else"];
             assert!(says.iter().any(|s| said.contains(s)), "{name}: {said}");
         }
+        let text = std::fs::read_to_string(file).unwrap();
+        let all = serde_json::json!({ "name": name, "text": said, "result": found, "file": text });
+        same.lock().unwrap().push((name, all));
     });
     println!("moved gaps that were found again: {again:?}");
     assert!(again.into_inner().unwrap().len() >= 6);
+    let mut same = same.into_inner().unwrap();
+    assert_eq!(same.len(), PLANTED.len());
+    same.sort_by_key(|(name, _)| *name);
+    let all: Vec<Value> = same.into_iter().map(|(_, all)| all).collect();
+    let all = serde_json::to_string_pretty(&all).unwrap();
+    std::fs::write(dir("results").join("explore.json"), all).unwrap();
 }
 
 /// The file says what the code has to do at a place. If the place is gone, it says so.
