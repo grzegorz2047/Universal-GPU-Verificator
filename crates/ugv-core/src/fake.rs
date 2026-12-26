@@ -261,6 +261,14 @@ impl FakeBackend {
         still.filter(|_| q.value() < value).map(|s| s.at)
     }
 
+    /// All signals have come, whether anybody has looked or not.
+    pub(crate) fn is_idle(&self) -> bool {
+        let state = self.lock();
+        let now = self.clock.now();
+        let mut signals = state.queues.iter().flat_map(|q| &q.signals);
+        signals.all(|signal| signal.at <= now)
+    }
+
     /// Lets the next `count` signals on `queue` pass now, and before them whatever their work
     /// had to wait for on other queues.
     pub(crate) fn pass(&self, queue: QueueId, count: usize) {

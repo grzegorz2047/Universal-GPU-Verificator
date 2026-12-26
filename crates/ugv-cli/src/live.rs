@@ -205,12 +205,34 @@ impl LiveRun {
         checker: &Checker<'_>,
         script: &InputTrace,
     ) -> Result<Self, Box<dyn std::error::Error>> {
+        Self::with(checker, script, LiveConfig::default())
+    }
+
+    /// The same, but maintenance goes on until all queues are empty, and so much longer. After the
+    /// limit of rule 3, correct code has freed everything.
+    pub fn until_settled(
+        checker: &Checker<'_>,
+        script: &InputTrace,
+        settle_ns: Nanos,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
+        let config = LiveConfig {
+            settle_ns: Some(settle_ns),
+            ..LiveConfig::default()
+        };
+        Self::with(checker, script, config)
+    }
+
+    fn with(
+        checker: &Checker<'_>,
+        script: &InputTrace,
+        config: LiveConfig,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
         let recorder = Arc::new(Recorder::new(
             Vec::new(),
             &live::settings(script),
             DEFAULT_MEMORY_BYTES,
         )?);
-        let run = || run_and_record(script, LiveConfig::default(), checker.factory(), &recorder);
+        let run = || run_and_record(script, config, checker.factory(), &recorder);
         let summary = catch_unwind(AssertUnwindSafe(run)).map_err(|panic| {
             format!("the code under test panicked: {}", panic_message(&*panic))
         })??;

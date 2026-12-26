@@ -72,6 +72,9 @@ pub struct LiveConfig {
     pub step_ns: Nanos,
     /// Time between memory snapshots.
     pub snapshot_ns: Nanos,
+    /// Maintenance goes on until all queues are empty, and so much longer. If it is not given, it
+    /// ends with the last input. Then a slot can be left that had to be freed in time.
+    pub settle_ns: Option<Nanos>,
 }
 
 impl Default for LiveConfig {
@@ -79,6 +82,7 @@ impl Default for LiveConfig {
         Self {
             step_ns: 10_000_000,
             snapshot_ns: 2_000_000_000,
+            settle_ns: None,
         }
     }
 }
@@ -402,6 +406,9 @@ pub fn run_and_record<W: Write + Send + 'static>(
             // It cannot fail: `guard` keeps every panic.
             let _ = worker.join();
         }
+        if let Some(settle_ns) = config.settle_ns {
+            live.settle(settle_ns);
+        }
         live.stop.store(true, Ordering::SeqCst);
     });
     if let Some(panic) = live.failure().take() {
@@ -531,6 +538,21 @@ impl<W: Write + Send + 'static> Live<'_, W> {
             }
             // A step that took too long is not made up for.
             step = (step + 1).max(self.clock.now() / config.step_ns);
+        }
+    }
+
+    /// Waits until the GPU has nothing to do any more, and so much longer.
+    fn settle(&self, settle_ns: Nanos) {
+        let mut over = None;
+        while !self.stop.load(Ordering::SeqCst) {
+            let now = self.clock.now();
+            if over.is_none() && self.backend.is_idle() {
+                over = Some(now.saturating_add(settle_ns));
+            }
+            if over.is_some_and(|over| over <= now) {
+                return;
+            }
+            thread::sleep(Duration::from_millis(1));
         }
     }
 
