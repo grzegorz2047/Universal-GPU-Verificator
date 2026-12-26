@@ -10,10 +10,10 @@ use std::time::Duration;
 use ugv_core::explore::{
     Choice, Cost, Did, End, Pick, Place, Plan, Ran, RunConfig, Runner, cost, frames,
 };
-use ugv_core::{Harness, MemoryReport, Nanos, Observed, Subject, Work, locks};
+use ugv_core::{Harness, MemoryReport, Nanos, Observed, PlacementId, Subject, Work, locks};
 use ugv_trace::{
-    Input, InputTrace, Kind, ListId, Memory, PoolId, QueueId, Recorded, ResourceDesc, ResourceId,
-    Settings, SubmissionId, UseKind,
+    Input, InputTrace, Kind, ListId, Memory, Outcome, PoolId, QueueId, Recorded, ResourceDesc,
+    ResourceId, Settings, SubmissionId, UseKind,
 };
 
 const MS: Nanos = 1_000_000;
@@ -704,6 +704,29 @@ fn a_prepared_workload_has_one_time_for_each_frame() {
 }
 
 // ---- If something is wrong ----
+
+#[test]
+fn reports_that_no_lock_keeps_in_order_are_counted() {
+    let lock = Arc::new(Mutex::new(()));
+    let run = |under_a_lock: bool| {
+        let lock = lock.clone();
+        let act = move |harness: &Harness, input: &Input| {
+            let held = under_a_lock.then(|| locks::hold("l", &*lock, || lock.lock().unwrap()));
+            harness.points.hit("a place");
+            if let Input::ResourceCreated { id, .. } = input {
+                let resource = *id;
+                harness.outcomes.report(Outcome::ResourceEnded { resource });
+                let _ = harness.backend.unplace(PlacementId(1));
+            }
+            drop(held);
+        };
+        let all = program(&[(1, created(1)), (1, STEP)], act).all();
+        let names = all.iter().flat_map(|ran| ran.unlocked.keys());
+        names.copied().collect::<BTreeSet<_>>()
+    };
+    assert_eq!(run(false), ["resource-ended", "unplace"].into());
+    assert_eq!(run(true), [].into());
+}
 
 #[test]
 fn threads_that_wait_for_each_other_are_a_finding() {

@@ -8,6 +8,7 @@
 //! cargo run --release -p order-mistakes -- table thread-switch --seconds 10
 //! cargo run --release -p order-mistakes -- table real-time
 //! cargo run --release -p order-mistakes -- table repairs --seconds 10
+//! cargo run --release -p order-mistakes -- table no-alarms --seeds 8 --orders 2500
 //! ```
 
 mod table;
@@ -26,7 +27,7 @@ impl Target for Planted {
     }
 
     fn configs(&self) -> Vec<String> {
-        let all = ["first-fit,grace-ms=1", "fullest-heap", "worst-fit"];
+        let all = ["first-fit,grace-ms=1", "fullest-heap", "first-fit"];
         all.map(str::to_owned).into()
     }
 

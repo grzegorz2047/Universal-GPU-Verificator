@@ -6,10 +6,12 @@
 //! a switch is counted where a thread could have gone on, and choosing the next thread after one
 //! has ended or waits costs nothing, but all choices are tried.
 //!
-//! What is left of the budget goes to random orders, by *probabilistic concurrency testing*
-//! (Burckhardt, Kothari, Musuvathi and Nagarakatte, "A Randomized Scheduler with Probabilistic
-//! Guarantees of Finding Bugs", 2010): each thread gets a random priority, the one with the
-//! highest goes on, and at a few random places the one that goes on falls to the lowest.
+//! The levels get up to half of the budget. If they need more, the rest goes to random orders,
+//! by *probabilistic concurrency testing* (Burckhardt, Kothari, Musuvathi and Nagarakatte, "A
+//! Randomized Scheduler with Probabilistic Guarantees of Finding Bugs", 2010): each thread gets a
+//! random priority, the one with the highest goes on, and at a few random places the one that
+//! goes on falls to the lowest. The paper has as many of these places as the mistake needs. Here,
+//! their number grows with the workload, as each frame is another chance for a mistake.
 
 use super::trial::{Orders, Tried, What};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -126,37 +128,33 @@ impl Random {
     }
 }
 
-/// Random priorities with a few places where they change.
+/// Random priorities that change at some places.
 struct Priorities {
     random: Random,
     /// By thread. The highest one goes on.
-    priority: Vec<usize>,
-    /// At these places the thread that goes on falls below all others.
-    changes: Vec<usize>,
+    priority: Vec<i64>,
+    /// At one of so many places, the thread that goes on falls below all others.
+    changes: usize,
     /// One of so many questions to the GPU finds more than usual. 0 if none does.
     fences: usize,
-    at: usize,
-    lowest: usize,
+    lowest: i64,
 }
 
 impl Priorities {
-    fn new(seed: u64, threads: usize, places: usize) -> Self {
+    fn new(seed: u64, threads: usize) -> Self {
         let mut random = Random(seed);
-        let lowest = 3;
-        let mut priority: Vec<usize> = (0..threads).map(|t| lowest + 1 + t).collect();
+        let mut priority: Vec<i64> = (1..=threads as i64).collect();
         for i in (1..threads).rev() {
             priority.swap(i, random.below(i + 1));
         }
-        let changes = 1 + random.below(lowest);
-        let changes = (0..changes).map(|_| random.below(places)).collect();
+        let changes = [16, 64, 256][random.below(3)];
         let fences = [0, 4, 16][random.below(3)];
         Self {
             random,
             priority,
             changes,
             fences,
-            at: 0,
-            lowest,
+            lowest: 0,
         }
     }
 }
@@ -169,7 +167,7 @@ impl Chooser for Priorities {
             }
             return 0;
         }
-        let best = |priority: &[usize]| {
+        let best = |priority: &[i64]| {
             let threads = choice.options.iter().enumerate();
             let threads = threads.filter_map(|(i, o)| match o {
                 Pick::Go(thread) => Some((priority[*thread], i, *thread)),
@@ -177,14 +175,16 @@ impl Chooser for Priorities {
             });
             threads.max()
         };
-        let at = self.at;
-        self.at += 1;
-        if self.changes.contains(&at)
+        if self.random.below(self.changes) == 0
             && let Some((_, _, thread)) = best(&self.priority)
-            && self.lowest > 0
         {
             self.priority[thread] = self.lowest;
             self.lowest -= 1;
+            // Now and then nobody goes on, and the next frame begins.
+            let time = choice.options.iter().position(|o| *o == Pick::Time);
+            if let Some(time) = time.filter(|_| self.random.below(2) == 0) {
+                return time;
+            }
         }
         best(&self.priority).map_or(0, |(_, i, _)| i)
     }
@@ -275,18 +275,28 @@ impl Search<'_, '_> {
         }
     }
 
-    /// How many orders still fit into the budget.
-    fn rest(&self) -> u64 {
+    /// How many orders still fit into this part of the budget.
+    fn rest(&self, part: f64) -> u64 {
         let done = self.out.counts.orders;
-        let runs = self.budget.runs.saturating_sub(done);
+        let runs = (self.budget.runs as f64 * part) as u64;
+        let runs = runs.saturating_sub(done);
         let Some(time) = self.budget.time else {
             return runs;
         };
         let over = time().max(1e-6);
-        if over >= 1.0 {
+        if over >= part {
             return 0;
         }
-        runs.min((done as f64 * (1.0 - over) / over) as u64)
+        runs.min((done as f64 * (part - over) / over) as u64)
+    }
+
+    /// The same for the levels.
+    fn rest_for_levels(&self) -> u64 {
+        self.rest(if self.scope.random.is_some() {
+            0.5
+        } else {
+            1.0
+        })
     }
 
     /// If the workload is long, not all of its frames can be tried. Then these are.
@@ -295,8 +305,7 @@ impl Search<'_, '_> {
         for choice in &first.ran.trail {
             *orders.entry(choice.window).or_default() += choice.options.len() as u64 - 1;
         }
-        // Half of the budget is for the random orders.
-        let most = self.rest() / 2;
+        let most = self.rest_for_levels();
         if orders.len() < 2 || orders.values().sum::<u64>() <= most {
             return None;
         }
@@ -321,7 +330,7 @@ impl Search<'_, '_> {
         let mut found = false;
         while let Some(nodes) = self.levels.get_mut(&cost).filter(|nodes| !nodes.is_empty()) {
             let batch: Vec<Node> = nodes.drain(..nodes.len().min(BATCH)).collect();
-            if self.rest() < batch.len() as u64 {
+            if self.rest_for_levels() < batch.len() as u64 {
                 complete = false;
                 break;
             }
@@ -380,10 +389,10 @@ impl Search<'_, '_> {
         Ok(!found)
     }
 
-    fn random(&mut self, seed: u64, places: usize) -> Result<(), String> {
+    fn random(&mut self, seed: u64) -> Result<(), String> {
         let threads = self.orders.runner.plan().threads().count();
         loop {
-            let batch = self.rest().min(BATCH as u64);
+            let batch = self.rest(1.0).min(BATCH as u64);
             if batch == 0 {
                 return Ok(());
             }
@@ -391,7 +400,7 @@ impl Search<'_, '_> {
             let results = crate::run::parallel(batch as usize, |i| {
                 let nth = first + i as u64;
                 let seed = seed.wrapping_mul(0x1_0000_0001).wrapping_add(nth);
-                let chooser = Priorities::new(seed, threads, places);
+                let chooser = Priorities::new(seed, threads);
                 self.orders.run(Box::new(chooser), false)
             });
             for tried in results {
@@ -436,7 +445,6 @@ pub(crate) fn search(
     };
     // The order as recorded is the first one with nothing unusual.
     let first = orders.run(Box::new(|_: &Choice| 0), false)?;
-    let places = first.ran.trail.len();
     search.count(&first);
     if first.finding(scope.what.as_ref()).is_some() && !scope.all {
         search.out.found = Some(first);
@@ -457,7 +465,7 @@ pub(crate) fn search(
             // A call that is held up into the next frame comes from one that is not.
             let next = same.min_by_key(|(c, nodes)| (c.held, nodes.len()));
             let Some((&cost, nodes)) = next else { break };
-            if nodes.len() as u64 > search.rest() || nodes.len() > MOST {
+            if nodes.len() as u64 > search.rest_for_levels() || nodes.len() > MOST {
                 full = true;
                 search.levels.remove(&cost);
                 search.out.levels.push(Level {
@@ -479,7 +487,7 @@ pub(crate) fn search(
     }
     search.levels.clear();
     if let Some(seed) = scope.random {
-        search.random(seed, places)?;
+        search.random(seed)?;
     }
     Ok(search.out)
 }

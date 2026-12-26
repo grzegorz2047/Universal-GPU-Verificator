@@ -118,6 +118,11 @@ fn without(inputs: &InputTrace, parts: &Parts, out: &BTreeSet<Unit>) -> Option<I
     }
     let kept = records.iter().zip(stays).filter(|(_, stays)| *stays);
     let kept: Vec<_> = kept.map(|(r, _)| *r).collect();
+    // `ugv replay` refuses a workload without one of each.
+    let has = |names: &[&str]| kept.iter().any(|r| names.contains(&r.what.name()));
+    if !has(&["resource-created"]) || !has(&["first-use", "whole-upload"]) || !has(&["submitted"]) {
+        return None;
+    }
     let trace = InputTrace::new(inputs.settings().clone(), kept, inputs.dropped());
     Some(trace.with_threads(inputs.threads().clone()))
 }
@@ -275,6 +280,10 @@ pub(crate) fn shrink(
     loop {
         fewer_inputs(code, &mut case, what)?;
         fewer_decisions(code, &mut case, what)?;
+        if sum(case.cost) == 0 {
+            case.fewest = true;
+            return Ok(case);
+        }
         // In a small workload, all orders with fewer switches can be tried.
         let orders = code.orders(&case.inputs)?;
         let budget = Budget {

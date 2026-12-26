@@ -3,14 +3,15 @@
 use super::search::{Budget, Scope, Searched, search};
 use super::shrink::shrink;
 use super::trial::{Code, What, decisions};
-use crate::{RuleSettings, Target};
+use crate::{ReferenceTarget, RuleSettings, Target};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Mutex, PoisonError};
-use ugv_core::explore::{Cost, RunConfig, frames};
+use ugv_core::explore::{Choice, Cost, Pick, RunConfig, frames};
 use ugv_core::{
     Access, AccessKind, Factory, Harness, MemoryReport, Placement, PlacementId, Subject, Work,
 };
 use ugv_judge::Rule;
+use ugv_trace::synth::Scenario;
 use ugv_trace::{
     HeapId, Input, InputTrace, Kind, ListId, Memory, Outcome, PoolId, QueueId, Recorded,
     ResourceDesc, ResourceId, Settings, SubmissionId, UseKind,
@@ -145,7 +146,8 @@ fn each_level_has_as_many_orders_as_counted_by_hand() {
     assert_eq!((some.random, some.counts.orders), (30, 50));
     assert_eq!(some.counts.digests.len(), 20);
     let some = search_in(&code, &inputs, 9, &scope);
-    assert_eq!((some.random, some.counts.orders), (3, 9));
+    // The second level would need more than half of it.
+    assert_eq!((some.random, some.counts.orders), (7, 9));
 }
 
 /// Prepares what a list uses, submits it, and forgets nothing, but a maintenance step that comes
@@ -351,5 +353,34 @@ fn a_finding_stays_the_same_one_when_it_is_made_small() {
         };
         assert_eq!(id.0 % 2, resources % 2, "{kind}");
         assert!(code.replay(&case.inputs).unwrap().1.is_none());
+    }
+}
+
+/// A step that is still busy while the next frame records is a real case. The judge does not
+/// count the time of an open call against the code, so correct code is not blamed.
+#[test]
+fn correct_code_is_not_blamed_for_calls_that_are_held_up() {
+    let rules = RuleSettings::default();
+    for (seed, scenario) in (1..=6).zip(Scenario::ALL.into_iter().cycle()) {
+        let run = RunConfig::default();
+        let config = "first-fit,grace-ms=1";
+        let code = Code::new(&ReferenceTarget, config, None, &rules, run).unwrap();
+        let orders = code.orders(&frames(&scenario.short(seed))).unwrap();
+        let (mut held, mut overlapped) = (0, 0);
+        for nth in 0..60 {
+            let mut at = 0;
+            // Each time that somebody can be held up into the next frame, it happens. Before
+            // that, somebody else goes on at every nth place.
+            let chooser = move |choice: &Choice| {
+                at += 1;
+                let time = choice.options.iter().position(|o| *o == Pick::Time);
+                time.unwrap_or(usize::from(at % (nth + 2) == 0))
+            };
+            let tried = orders.run(Box::new(chooser), false).unwrap();
+            assert!(tried.findings.is_empty(), "{:?}", tried.findings);
+            held += tried.cost().held;
+            overlapped += tried.ran.overlaps.len();
+        }
+        assert!(held > 100 && overlapped > 100, "{held} {overlapped}");
     }
 }

@@ -6,7 +6,7 @@ use crate::Planted;
 use order_mistakes::{Finding, PLANTED};
 use serde_json::Value;
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, PoisonError};
@@ -24,6 +24,8 @@ const STUCK: u64 = 40;
 struct Options {
     seconds: u64,
     seeds: u64,
+    /// For each search, if it is not the time that ends it.
+    orders: u64,
     without_points: bool,
     only: Option<String>,
     out: Option<PathBuf>,
@@ -45,6 +47,7 @@ fn options(args: &[String]) -> Result<Options, String> {
     let mut options = Options {
         seconds: 10,
         seeds: 50,
+        orders: 2500,
         without_points: false,
         only: None,
         out: None,
@@ -56,6 +59,7 @@ fn options(args: &[String]) -> Result<Options, String> {
         match arg.as_str() {
             "--seconds" => options.seconds = number(value()?)?,
             "--seeds" => options.seeds = number(value()?)?,
+            "--orders" => options.orders = number(value()?)?,
             "--without-points" => options.without_points = true,
             "--only" => options.only = Some(value()?.clone()),
             "--save" => options.out = Some(value()?.into()),
@@ -72,6 +76,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
     match method.as_str() {
         "explore" => explored(&self::options(options)?),
         "repairs" => repairs(&self::options(options)?),
+        "no-alarms" => no_alarms(&self::options(options)?),
         "thread-switch" | "real-time" => others(method, &self::options(options)?),
         "one" => one(options),
         other => Err(format!("{other} is unknown")),
@@ -80,8 +85,13 @@ pub fn run(args: &[String]) -> Result<(), String> {
 
 /// Starts this program again. None if it had to be stopped.
 fn again(args: &[String], limit: u64) -> Result<Option<(i32, String)>, String> {
+    let program = std::env::current_exe().map_err(|e| e.to_string())?;
+    started(&program, args, limit)
+}
+
+/// Starts a program and waits for its end.
+fn started(program: &Path, args: &[String], limit: u64) -> Result<Option<(i32, String)>, String> {
     let error = |e: std::io::Error| e.to_string();
-    let program = std::env::current_exe().map_err(error)?;
     let child = Command::new(program)
         .args(args)
         .stdout(Stdio::piped())
@@ -136,6 +146,141 @@ fn explore(args: &[String], seconds: u64) -> Result<(i32, Option<Hit>, u64), Str
         repeated: number("/result/finding/repeated"),
     });
     Ok((status, hit, orders))
+}
+
+/// Correct programs: the name, the file next to this one, their configurations, and rules that they
+/// need.
+const CORRECT: [(&str, &str, &[&str], Option<&str>); 5] = [
+    (
+        "reference allocator",
+        "ugv",
+        &[
+            "first-fit,grace-ms=1",
+            "fullest-heap,grace-ms=1",
+            "first-fit",
+        ],
+        None,
+    ),
+    (
+        "copy without a mistake",
+        "order-mistakes",
+        &["first-fit,grace-ms=1", "fullest-heap", "first-fit"],
+        None,
+    ),
+    (
+        "attach-gpu-alloc",
+        "attach-gpu-alloc",
+        &["buddy", "free-list"],
+        None,
+    ),
+    (
+        "attach-regions",
+        "attach-regions",
+        &["whole-heap", "quarter-heap"],
+        Some("examples/attach-regions/rules.json"),
+    ),
+    (
+        "attach-vma",
+        "../attach-vma",
+        &["min-memory", "min-time"],
+        None,
+    ),
+];
+
+/// Many orders of correct code. An alarm is either a mistake in it or one in `ugv`.
+fn no_alarms(options: &Options) -> Result<(), String> {
+    println!(
+        "| Program | Searches | Orders | Alarms | Two calls open at once | Different to the code |\n\
+         |---|---|---|---|---|---|"
+    );
+    let here = std::env::current_exe().map_err(|e| e.to_string())?;
+    let here = here.parent().unwrap_or(&here);
+    let mut pairs: BTreeMap<String, BTreeMap<&str, u64>> = BTreeMap::new();
+    let mut alarms = Vec::new();
+    for (name, file, configs, rules) in CORRECT {
+        let file = here.join(format!("{file}{}", std::env::consts::EXE_SUFFIX));
+        if !file.exists() {
+            println!(
+                "| {name} | SKIPPED: {} is not there | | | | |",
+                file.display()
+            );
+            continue;
+        }
+        let [
+            mut searches,
+            mut orders,
+            mut overlapped,
+            mut distinct,
+            mut found,
+        ] = [0; 5];
+        for seed in 1..=options.seeds {
+            for scenario in Scenario::ALL {
+                // Each seed has other faults, and each configuration comes with each of them.
+                let config = configs[(seed as usize / 2) % configs.len()];
+                let faults = ["none", "everything"][seed as usize % 2];
+                let mut args: Vec<String> = [
+                    "explore",
+                    "--json",
+                    "-",
+                    "--config",
+                    config,
+                    "--workload",
+                    scenario.name(),
+                    "--faults",
+                    faults,
+                ]
+                .map(str::to_owned)
+                .into();
+                for (option, value) in [
+                    ("--seed", seed),
+                    ("--fault-seed", seed),
+                    ("--runs", options.orders),
+                    ("--seconds", options.seconds.max(600)),
+                ] {
+                    args.extend([option.to_owned(), value.to_string()]);
+                }
+                if let Some(rules) = rules {
+                    args.extend(["--rules".to_owned(), rules.to_owned()]);
+                }
+                let said = started(&file, &args, 1200)?.ok_or("it got stuck")?.1;
+                let report: Value = serde_json::from_str(&said)
+                    .map_err(|e| format!("{name} {}: {e}", args.join(" ")))?;
+                let tried = &report["result"]["tried"];
+                let number = |key: &str| tried[key].as_u64().unwrap_or(0);
+                searches += 1;
+                orders += number("orders");
+                overlapped += number("overlapped");
+                distinct += number("distinct");
+                if !report["result"]["finding"].is_null() {
+                    found += 1;
+                    alarms.push(format!("{name} {}", args[3..].join(" ")));
+                }
+                for pair in tried["pairs"].as_array().into_iter().flatten() {
+                    let names = pair["pair"].as_array().into_iter().flatten();
+                    let names: Vec<_> = names.filter_map(Value::as_str).collect();
+                    let times = pair["times"].as_u64().unwrap_or(0);
+                    let of = pairs.entry(names.join(" and ")).or_default();
+                    *of.entry(name).or_default() += times;
+                }
+            }
+        }
+        println!("| {name} | {searches} | {orders} | {found} | {overlapped} | {distinct} |");
+    }
+    println!("\nHow often two inputs were open at once:\n");
+    let names = CORRECT.map(|(name, ..)| name);
+    println!(
+        "| Inputs | {} |\n|---|{}",
+        names.join(" | "),
+        "---|".repeat(5)
+    );
+    for (pair, of) in &pairs {
+        let counts = names.map(|name| of.get(name).copied().unwrap_or(0).to_string());
+        println!("| {pair} | {} |", counts.join(" | "));
+    }
+    for alarm in alarms {
+        println!("\nALARM: {alarm}");
+    }
+    Ok(())
 }
 
 fn median(mut all: Vec<f64>) -> f64 {
