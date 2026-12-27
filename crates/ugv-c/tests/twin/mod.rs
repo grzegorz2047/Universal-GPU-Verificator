@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 use std::sync::{Mutex, MutexGuard};
 use ugv_cli::{KnownBug, Target};
+use ugv_core::locks::{self, Held};
 use ugv_core::{
     Access, AccessKind, BackendError, Factory, Harness, MemoryReport, Placement, PlacementId,
     Profile, Subject, Work,
@@ -462,8 +463,8 @@ struct Twin {
 }
 
 impl Twin {
-    fn lock(&self) -> MutexGuard<'_, State> {
-        self.state.lock().unwrap()
+    fn lock(&self) -> Held<MutexGuard<'_, State>> {
+        locks::hold("books", &self.state, || self.state.lock().unwrap())
     }
 }
 
@@ -551,6 +552,10 @@ impl Subject for Twin {
     }
 
     fn records_inputs(&self) -> bool {
+        true
+    }
+
+    fn announces_all_locks(&self) -> bool {
         true
     }
 

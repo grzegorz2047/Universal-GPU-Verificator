@@ -7,7 +7,7 @@ mod common;
 
 use common::{Compiler, Language, Program, compilers, root, scratch, text};
 use serde_json::Value;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 /// The directory with the foreign headers.
@@ -23,11 +23,14 @@ fn vma() -> Option<PathBuf> {
     None
 }
 
-fn build(compiler: Compiler, vma: PathBuf) -> PathBuf {
-    let sources = ["adapter", "cache", "fake_vulkan", "vma"];
-    let sources = sources.map(|name| root().join(format!("examples/attach-vma/src/{name}.cpp")));
-    let mut program = Program::new("attach-vma", Language::Cpp17, &[]);
+/// `cache` is the source of the cache.
+fn build(compiler: Compiler, vma: PathBuf, name: &str, cache: PathBuf) -> PathBuf {
+    let here = root().join("examples/attach-vma/src");
+    let sources = ["adapter", "fake_vulkan", "vma"].map(|name| here.join(format!("{name}.cpp")));
+    let mut program = Program::new(name, Language::Cpp17, &[]);
     program.sources = sources.to_vec();
+    program.sources.push(cache);
+    program.includes.push(here);
     program.includes.push(vma);
     program.with_ugv = true;
     compiler.build(&program)
@@ -66,7 +69,8 @@ fn a_cache_on_a_foreign_allocator() {
     };
     let mut first: Option<Value> = None;
     for compiler in compilers() {
-        let program = build(compiler, vma.clone());
+        let cache = root().join("examples/attach-vma/src/cache.cpp");
+        let program = build(compiler, vma.clone(), "attach-vma", cache);
         let json = program.with_file_name("vma.json");
         let mut calibrate = Command::new(&program);
         calibrate.arg("calibrate");
@@ -87,6 +91,9 @@ fn a_cache_on_a_foreign_allocator() {
         let result = report["result"].take();
         assert_eq!(output.status.code(), Some(1), "one mistake is rare");
         check(&result);
+        if first.is_none() {
+            nothing_is_found(&program);
+        }
         // The same decisions, whatever the compiler makes of the code.
         assert_eq!(first.get_or_insert_with(|| result.clone()), &result);
     }
@@ -94,6 +101,27 @@ fn a_cache_on_a_foreign_allocator() {
     if let Some(result) = first {
         let path = scratch("results").join("vma.json");
         std::fs::write(path, format!("{result:#}\n")).unwrap();
+    }
+}
+
+/// The same cache in many orders of its threads.
+fn nothing_is_found(program: &Path) {
+    for (seed, config) in [("1", "min-memory"), ("2", "min-time")] {
+        for workload in ["streaming", "shared-queues"] {
+            let mut explore = Command::new(program);
+            explore.args(["explore", "--json", "-", "--config", config]);
+            explore.args(["--workload", workload, "--seed", seed]);
+            let output = explore.args(["--runs", "500", "--seconds", "600"]).output();
+            let output = output.unwrap();
+            assert_eq!(output.status.code(), Some(0), "{}", text(&output));
+            let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+            let tried = &report["result"]["tried"];
+            assert_eq!(tried["orders"], 500, "{tried:#}");
+            // Rules 1 and 2 had something to check.
+            let reused = tried["memory_reused"]["orders"].as_u64().unwrap();
+            assert!(reused > 400, "{tried:#}");
+            assert_eq!(report["result"]["announces_all_locks"], true);
+        }
     }
 }
 
@@ -143,4 +171,64 @@ fn check(result: &Value) {
     }
     assert_eq!(rare, RARE);
     assert_eq!(found, in_the_readme, "the table in the README");
+}
+
+/// Handing work to a queue can be slow in a real driver. So somebody gives the lock back
+/// meanwhile, in a copy of the cache. But the value of the fence is already noted. A maintenance
+/// step that comes in between signals it, as it makes good for signals that are missing. Then
+/// the fence says that work is done which the queue has not even got.
+const PLANTED: [(&str, &str); 2] = [
+    (
+        "void TextureCache::submit(List list) {\n    std::lock_guard<Mutex> lock(mutex_);",
+        "void TextureCache::submit(List list) {\n    std::unique_lock<Mutex> lock(mutex_);",
+    ),
+    (
+        "    sent = sent && persist([&] { return gpu_.submit(queue, work); });\n",
+        "    lock.unlock();\n    \
+         sent = sent && persist([&] { return gpu_.submit(queue, work); });\n    \
+         lock.lock();\n",
+    ),
+];
+
+#[test]
+fn explore_finds_a_mistake_that_depends_on_the_order() {
+    let Some(vma) = vma() else {
+        return;
+    };
+    let cache = root().join("examples/attach-vma/src/cache.cpp");
+    let mut source = std::fs::read_to_string(&cache)
+        .unwrap()
+        .replace("\r\n", "\n");
+    for (right, wrong) in PLANTED {
+        assert_eq!(source.matches(right).count(), 1, "{right}");
+        source = source.replace(right, wrong);
+    }
+    let copy = scratch("planted").join("cache.cpp");
+    std::fs::write(&copy, source).unwrap();
+    // One compiler will do: the sources differ from the others in these lines only.
+    let Some(compiler) = compilers().first().copied() else {
+        return;
+    };
+    let program = build(compiler, vma, "planted", copy);
+    let run = |args: &[&str]| {
+        let output = Command::new(&program).args(args).output().unwrap();
+        (output.status.code(), text(&output))
+    };
+    for seed in ["1", "2", "3"] {
+        let (status, said) = run(&["replay", "--size", "short", "--seed", seed]);
+        assert_eq!(status, Some(0), "a replay cannot find it: {said}");
+    }
+    let saved = scratch("planted").join("saved.order");
+    let saved = saved.to_str().unwrap();
+    let limits = ["--runs", "20000", "--seconds", "600", "--save", saved];
+    let mut args = vec!["explore", "--workload", "streaming"];
+    args.extend(limits);
+    let (status, said) = run(&args);
+    println!("{said}");
+    assert_eq!(status, Some(1), "{said}");
+    // The other queue starts too early. If the image had died, it would be freed too early.
+    assert!(said.contains("Broken: rule 2, clean-before-read"), "{said}");
+    assert!(said.contains("HELD UP before it calls"), "{said}");
+    let (status, said) = run(&["explore", "--repeat", saved]);
+    assert_eq!(status, Some(1), "{said}");
 }

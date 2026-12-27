@@ -186,5 +186,8 @@ What to know:
 * **If a run fails, `destroy` is not called for it.** What it had is leaked, and
   AddressSanitizer will say so. Threads of yours may go on using the harness: every call
   returns `UGV_STOPPED`.
+* **Locks.** For the command `explore`, code can announce its locks with four functions that need
+  no harness. [`locks.h`](../examples/attach-vma/src/locks.h) wraps `std::mutex` and
+  `std::shared_mutex` with them, and [EXPLORE.md](EXPLORE.md) says what it brings.
 * Rules of your own ([`CustomRule`](../ARCHITECTURE.md#rules-of-your-own)) can be written in
   Rust only.

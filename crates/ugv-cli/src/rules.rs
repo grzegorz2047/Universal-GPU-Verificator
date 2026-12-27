@@ -1,6 +1,6 @@
 //! Which rules apply, and with which limits.
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use ugv_judge::{JudgeConfig, Rule, WorkConfig};
@@ -21,14 +21,14 @@ use ugv_judge::{JudgeConfig, Rule, WorkConfig};
 /// The limits of the built-in rules are `within_ms` of `reclaim-in-time`, and
 /// `resources_per_entry` of `bounded-work`: work that grows by less than one entry
 /// for this many waiting resources is accepted.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct RuleSettings {
     #[serde(default)]
     rules: BTreeMap<String, RuleSetting>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 struct RuleSetting {
     #[serde(default = "yes")]
     enabled: bool,
@@ -45,7 +45,12 @@ impl RuleSettings {
     /// unless it has a dot and so belongs to a project.
     pub fn parse(text: &str) -> Result<Self, String> {
         let settings: Self = serde_json::from_str(text).map_err(|e| e.to_string())?;
-        for (name, setting) in &settings.rules {
+        settings.check()?;
+        Ok(settings)
+    }
+
+    pub(crate) fn check(&self) -> Result<(), String> {
+        for (name, setting) in &self.rules {
             let known: &[&str] = match Rule::from_name(name) {
                 Some(Rule::ReclaimInTime) => &["within_ms"],
                 Some(Rule::BoundedWork) => &["resources_per_entry"],
@@ -60,7 +65,12 @@ impl RuleSettings {
                 return Err(format!("`{limit}` is not a limit of the rule `{name}`"));
             }
         }
-        Ok(settings)
+        Ok(())
+    }
+
+    /// Nothing differs from the defaults.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.rules.is_empty()
     }
 
     /// Reads a settings file.

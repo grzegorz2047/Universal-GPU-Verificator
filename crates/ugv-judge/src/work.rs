@@ -229,6 +229,7 @@ pub fn judge_work(samples: &[WorkSample], config: &WorkConfig) -> Verdict {
             .collect();
         violations.push(Violation {
             rule: Rule::BoundedWork,
+            kind: "work grows",
             seq: 0,
             at_ns: 0,
             resource: None,

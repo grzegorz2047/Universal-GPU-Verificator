@@ -182,6 +182,7 @@ impl State {
                 region.blamed = true;
                 self.violations.push(Violation {
                     rule: Rule::Custom(NAME),
+                    kind: "dead and never recycled",
                     seq: event.seq,
                     at_ns: event.at_ns,
                     resource: None,

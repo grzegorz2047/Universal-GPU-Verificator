@@ -1,245 +1,21 @@
 //! Event streams written by hand, for one rule after the other.
 
-use std::cell::Cell;
+mod common;
+
+use common::{
+    HEAP, MS, Q0, Q1, Script, free_one, one_in_use, one_recorded, pinned, released, submit_other,
+    submitted, viewed,
+};
 use std::sync::Arc;
 use ugv_core::{
-    Access, AccessKind, Backend, BackendError, BackendOp, Call, Earlier, Event, FakeBackend,
-    FaultPlan, Journal, Observed, Observer, Placement, PlacementId, QueuePoints, Stage, StaleCause,
-    VirtualClock, Work,
+    Access, AccessKind, Backend, BackendError, BackendOp, Call, Earlier, FakeBackend, FaultPlan,
+    Journal, Observed, Placement, PlacementId, Stage, StaleCause, VirtualClock, Work,
 };
-use ugv_judge::{Judge, JudgeConfig, Rule, Status, Verdict};
+use ugv_judge::{Judge, JudgeConfig, Rule, Status};
 use ugv_trace::{
     Content, HeapId, Input, Kind, ListId, Memory, Offset, Outcome, PoolId, QueueId, ResourceDesc,
-    ResourceId, Settings, Snapshot, SubmissionId, UseKind,
+    ResourceId, Settings,
 };
-
-const MS: u64 = 1_000_000;
-const HEAP: HeapId = HeapId(1);
-const Q0: QueueId = QueueId(0);
-const Q1: QueueId = QueueId(1);
-
-fn points(values: [u64; 2]) -> QueuePoints {
-    values.to_vec()
-}
-
-struct Script {
-    judge: Judge,
-    index: Cell<u64>,
-    at: Cell<u64>,
-}
-
-impl Script {
-    fn with(config: JudgeConfig) -> Self {
-        Self {
-            judge: Judge::new(config),
-            index: Cell::new(0),
-            at: Cell::new(0),
-        }
-    }
-
-    /// Every resource must be reclaimed within 100 ms. Heap 1 of 1 MiB exists.
-    fn new() -> Self {
-        let script = Self::with(JudgeConfig {
-            reclaim_within_ns: 100 * MS,
-            ..JudgeConfig::default()
-        });
-        script.call(|s| {
-            s.op(BackendOp::HeapCreated {
-                pool: PoolId(0),
-                heap: HEAP,
-                bytes: 1 << 20,
-            });
-            s.report(Outcome::HeapCreated {
-                pool: PoolId(0),
-                heap: HEAP,
-                bytes: 1 << 20,
-            });
-        });
-        script
-    }
-
-    fn add(&self, what: Observed) {
-        let index = self.index.replace(self.index.get() + 1);
-        self.judge.observe(&Event {
-            index,
-            at_ns: self.at.get(),
-            seq: index,
-            what,
-        });
-    }
-
-    fn op(&self, op: BackendOp) {
-        self.add(Observed::Op(op));
-    }
-
-    fn report(&self, outcome: Outcome) {
-        self.add(Observed::Outcome(outcome));
-    }
-
-    fn call(&self, run: impl FnOnce(&Self)) {
-        self.stage(Stage::Input, run);
-    }
-
-    /// The application does something, and the code does `run` about it.
-    fn told(&self, input: Input, run: impl FnOnce(&Self)) {
-        self.stage(Stage::Input, |s| {
-            s.add(Observed::Input(input));
-            run(s);
-        });
-    }
-
-    fn pin(&self, id: u64) {
-        self.told(pinned(id), |_| {});
-    }
-
-    fn unpin(&self, id: u64) {
-        let id = ResourceId(id);
-        self.told(Input::Unpinned { id }, |_| {});
-    }
-
-    fn stage(&self, stage: Stage, run: impl FnOnce(&Self)) {
-        self.add(Observed::Begin(stage));
-        run(self);
-        self.add(Observed::End(stage));
-    }
-
-    fn wait(&self, ms: u64) {
-        self.at.set(self.at.get() + ms * MS);
-    }
-
-    /// Idles with maintenance steps.
-    fn idle(&self, ms: u64) {
-        for _ in 0..ms / 10 {
-            self.wait(10);
-            self.stage(Stage::Maintain, |_| {});
-        }
-    }
-
-    fn place(&self, id: u64, offset: u64, bytes: u64) {
-        self.op(BackendOp::Placed {
-            placement: PlacementId(id),
-            heap: HEAP,
-            offset,
-            bytes,
-        });
-    }
-
-    fn unplace(&self, id: u64) {
-        let placement = PlacementId(id);
-        self.op(BackendOp::Unplaced { placement });
-    }
-
-    fn submit(&self, queue: QueueId, point: u64, id: u64, kind: AccessKind, after: [u64; 2]) {
-        let placement = PlacementId(id);
-        self.op(BackendOp::Submitted {
-            queue,
-            point,
-            accesses: vec![Access { placement, kind }],
-            after: points(after),
-        });
-    }
-
-    fn zero(&self, queue: QueueId, point: u64, offset: u64, bytes: u64, after: [u64; 2]) {
-        self.op(BackendOp::ZerosCopied {
-            queue,
-            point,
-            heap: HEAP,
-            offset,
-            bytes,
-            after: points(after),
-        });
-    }
-
-    fn reached(&self, queue: QueueId, point: u64) {
-        let value = point;
-        self.op(BackendOp::FenceReached {
-            queue,
-            value,
-            point,
-            at_ns: self.at.get(),
-        });
-    }
-
-    fn known(&self, queue: QueueId, finished: [u64; 2]) {
-        self.op(BackendOp::FenceObserved {
-            queue,
-            value: 1,
-            finished: points(finished),
-        });
-    }
-
-    fn slot(&self, id: u64, offset: u64, bytes: u64) {
-        self.report(Outcome::SlotAllocated {
-            resource: ResourceId(id),
-            heap: HEAP,
-            offset,
-            bytes,
-        });
-    }
-
-    fn free(&self, id: u64, offset: u64, bytes: u64) {
-        self.report(Outcome::SlotFreed {
-            resource: ResourceId(id),
-            heap: HEAP,
-            offset,
-            bytes,
-        });
-    }
-
-    fn ended(&self, id: u64) {
-        let resource = ResourceId(id);
-        self.report(Outcome::ResourceEnded { resource });
-    }
-
-    fn revived(&self, id: u64) {
-        let resource = ResourceId(id);
-        self.report(Outcome::ResourceRevived { resource });
-    }
-
-    fn figures(&self, heap_bytes: u64, dead_bytes: u64, free_bytes: u64) {
-        self.report(Outcome::Snapshot(Snapshot {
-            streamed_bytes: 0,
-            heap_bytes,
-            dead_bytes,
-            free_bytes,
-        }));
-    }
-
-    fn verdict(&self) -> Verdict {
-        self.judge.verdict()
-    }
-
-    fn times(&self, rule: Rule) -> u64 {
-        match self.verdict().status(rule) {
-            Some(Status::Broken { times }) => *times,
-            _ => 0,
-        }
-    }
-
-    #[track_caller]
-    fn passed(&self, rule: Rule) {
-        let verdict = self.verdict();
-        let status = verdict.status(rule);
-        assert!(
-            matches!(status, Some(Status::Passed { .. })),
-            "{status:?} {:#?}",
-            verdict.violations
-        );
-    }
-
-    #[track_caller]
-    fn clean(&self) {
-        assert_eq!(self.verdict().violations, []);
-    }
-
-    #[track_caller]
-    fn skipped(&self, rule: Rule) -> &'static str {
-        match self.verdict().status(rule) {
-            Some(Status::Skipped { why }) => why,
-            other => panic!("{other:?}"),
-        }
-    }
-}
 
 // Rule 1
 
@@ -1039,14 +815,6 @@ fn a_fence_that_is_told_late_counts_from_its_own_time() {
 
 // Rule 1, pinned resources
 
-fn pinned(id: u64) -> Input {
-    Input::Pinned { id: ResourceId(id) }
-}
-
-fn released(id: u64) -> Input {
-    Input::Released { id: ResourceId(id) }
-}
-
 fn created(id: u64) -> Input {
     let id = ResourceId(id);
     let desc = ResourceDesc {
@@ -1062,24 +830,6 @@ fn created(id: u64) -> Input {
         format: 0,
     };
     Input::ResourceCreated { id, desc }
-}
-
-/// Resource 1 has been used by work that the code knows to be finished.
-fn one_in_use() -> Script {
-    let s = Script::new();
-    s.call(|s| {
-        s.slot(1, 0, 4096);
-        s.place(1, 0, 4096);
-        s.submit(Q0, 1, 1, AccessKind::WriteAll, [0, 0]);
-        s.reached(Q0, 1);
-        s.known(Q0, [1, 0]);
-    });
-    s
-}
-
-fn free_one(s: &Script) {
-    s.free(1, 0, 4096);
-    s.unplace(1);
 }
 
 #[test]
@@ -1467,15 +1217,6 @@ fn a_pinned_resource_in_two_parts_is_lost_once_with_the_last_part() {
     assert_eq!(s.times(Rule::ReuseAfterFence), 1);
 }
 
-fn viewed(id: u64) -> Input {
-    Input::FirstUse {
-        id: ResourceId(id),
-        queue: Q0,
-        kind: UseKind::View,
-        list: None,
-    }
-}
-
 #[test]
 fn a_pin_after_the_release_counts_if_the_resource_is_used_again() {
     let uploaded = Input::WholeUpload {
@@ -1602,28 +1343,6 @@ const THROWN_AWAY: Input = Input::Discarded {
     queue: Q0,
     list: None,
 };
-
-fn submitted(queue: QueueId) -> Input {
-    let submission = SubmissionId(9);
-    Input::Submitted {
-        queue,
-        submission,
-        list: None,
-    }
-}
-
-/// Resource 1 is in use, and more work with it has been recorded for queue 0.
-fn one_recorded() -> Script {
-    let s = one_in_use();
-    s.told(viewed(1), |_| {});
-    s
-}
-
-/// The code submits something else.
-fn submit_other(s: &Script) {
-    s.place(9, 1 << 19, 4096);
-    s.submit(Q0, 2, 9, AccessKind::WriteAll, [0, 0]);
-}
 
 #[test]
 fn freeing_what_recorded_work_uses_is_reported_once_it_is_submitted() {

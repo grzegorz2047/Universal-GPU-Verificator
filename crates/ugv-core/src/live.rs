@@ -8,24 +8,24 @@
 use crate::replay::{Delays, delays, refusals};
 use crate::{
     BackendError, BackendOp, Call, Clock, Event, Factory, FakeBackend, FaultPlan, Harness,
-    InputLog, Journal, Nanos, Observed, Observer, Subject, SyncPoints,
+    InputLog, Journal, Nanos, Observed, Observer, Stage, Subject, SyncPoints,
 };
 use std::any::Any;
 use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
-use std::io::Write;
+use std::io::{self, Write};
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 use ugv_trace::{
-    Content, Input, InputTrace, ListId, Outcome, QueueId, Recorder, ResourceId, Settings, Snapshot,
-    SubmissionId,
+    Content, DEFAULT_MEMORY_BYTES, Input, InputTrace, ListId, Outcome, QueueId, Recorder,
+    ResourceId, Settings, Snapshot, SubmissionId, UseKind,
 };
 
 /// What a live run did, besides the recording.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LiveSummary {
     /// The measured duration.
     pub duration_ns: Nanos,
@@ -35,6 +35,9 @@ pub struct LiveSummary {
     /// The sequence number with which the shutdown began. The application did nothing any
     /// more, and the last maintenance step was over.
     pub shutdown_seq: u64,
+    /// Every fence that was reached. A recording only has those that end a submission of the
+    /// application. The sequence number is the one of the record that came next.
+    pub fences: Vec<Event>,
 }
 
 /// The time since this clock was made.
@@ -69,6 +72,9 @@ pub struct LiveConfig {
     pub step_ns: Nanos,
     /// Time between memory snapshots.
     pub snapshot_ns: Nanos,
+    /// Maintenance goes on until all queues are empty, and so much longer. If it is not given, it
+    /// ends with the last input. Then a slot can be left that had to be freed in time.
+    pub settle_ns: Option<Nanos>,
 }
 
 impl Default for LiveConfig {
@@ -76,6 +82,7 @@ impl Default for LiveConfig {
         Self {
             step_ns: 10_000_000,
             snapshot_ns: 2_000_000_000,
+            settle_ns: None,
         }
     }
 }
@@ -101,6 +108,7 @@ struct Tap<W: Write + Send + 'static> {
     logged: Count,
     /// Held while the code records an input, and while a snapshot is recorded.
     logging: Mutex<()>,
+    fences: Mutex<Vec<Event>>,
 }
 
 #[derive(Default)]
@@ -217,6 +225,12 @@ impl<W: Write + Send + 'static> Observer for Tap<W> {
                 at_ns,
                 ..
             }) => {
+                let mut fences = self.fences.lock().unwrap_or_else(PoisonError::into_inner);
+                fences.push(Event {
+                    seq: self.recorder.next_seq(),
+                    ..event.clone()
+                });
+                drop(fences);
                 let mut list = self.submissions(queue);
                 while list.running.front().is_some_and(|(p, ..)| *p <= point) {
                     let Some((_, submission, since)) = list.running.pop_front() else {
@@ -244,15 +258,34 @@ struct Task {
     position: u64,
 }
 
+/// Whether an input changes the resource that it names, or only reads it.
+fn changes(input: &Input) -> bool {
+    !matches!(
+        input,
+        Input::FirstUse {
+            kind: UseKind::View | UseKind::Copy,
+            ..
+        }
+    )
+}
+
 /// Splits the script: thread 0 for the application, one thread for each further
 /// queue. What happens to one resource keeps its order across threads.
-fn split(script: &InputTrace, queues: u32) -> Vec<Vec<Task>> {
+///
+/// A submission waits for no other thread, unless `submissions_wait`. Then it waits for whoever
+/// used the same resources before, unless both only read them. An application that hands over a
+/// read before the write that it needs makes a mistake of its own, and a judge would blame the
+/// code under test for it.
+fn split(script: &InputTrace, queues: u32, submissions_wait: bool) -> Vec<Vec<Task>> {
     let mut threads: Vec<Vec<Task>> = (0..queues.max(1)).map(|_| Vec::new()).collect();
     // For each resource and thread, the last thing that happens to it there. A use counts
     // as done when the submission that contains it is.
     let mut last: BTreeMap<ResourceId, BTreeMap<usize, u64>> = BTreeMap::new();
+    // The same, without what only reads it.
+    let mut changed = last.clone();
     // What each command list uses, and whether it was submitted.
-    let mut lists: BTreeMap<(QueueId, Option<ListId>), (Vec<ResourceId>, bool)> = BTreeMap::new();
+    type List = (Vec<(ResourceId, bool)>, bool);
+    let mut lists: BTreeMap<(QueueId, Option<ListId>), List> = BTreeMap::new();
     for (position, r) in (0u64..).zip(script.records()) {
         let (queue, ids) = match r.what {
             Input::ResourceCreated { id, .. }
@@ -269,7 +302,7 @@ fn split(script: &InputTrace, queues: u32) -> Vec<Vec<Task>> {
                 if std::mem::take(submitted) {
                     uses.clear();
                 }
-                uses.push(id);
+                uses.push((id, changes(&r.what)));
                 (Some(queue), vec![id])
             }
             Input::Submitted { queue, .. } | Input::Discarded { queue, .. } => {
@@ -287,6 +320,9 @@ fn split(script: &InputTrace, queues: u32) -> Vec<Vec<Task>> {
                 *latest = position.max(*latest);
             }
             last.insert(thread, position);
+            if changes(&r.what) {
+                changed.entry(id).or_default().insert(thread, position);
+            }
         }
         let used = match r.what {
             Input::Submitted { queue, list, .. } => lists.get_mut(&(queue, list)).map(|list| {
@@ -296,8 +332,17 @@ fn split(script: &InputTrace, queues: u32) -> Vec<Vec<Task>> {
             Input::Discarded { queue, list } => lists.remove(&(queue, list)).map(|list| list.0),
             _ => None,
         };
-        for id in used.unwrap_or_default() {
+        for (id, changes) in used.unwrap_or_default() {
+            let before = if changes { &last } else { &changed };
+            let before = before.get(&id).into_iter().flatten();
+            for (&other, &position) in before.filter(|(t, _)| submissions_wait && **t != thread) {
+                let latest = after.entry(other).or_default();
+                *latest = position.max(*latest);
+            }
             last.entry(id).or_default().insert(thread, position);
+            if changes {
+                changed.entry(id).or_default().insert(thread, position);
+            }
         }
         threads[thread].push(Task {
             at_ns: r.at_ns,
@@ -325,6 +370,41 @@ pub fn run_and_record<W: Write + Send + 'static>(
     factory: &Factory<'_>,
     recorder: &Arc<Recorder<W>>,
 ) -> Result<LiveSummary, WrongInputLog> {
+    run(script, config, factory, recorder, Vec::new())
+}
+
+/// Plays `script` in the same way, but `observers` watch the run itself, as in a replay. They see
+/// more than a recording can hold, for example what waits for what. So a submission waits for those
+/// before it that use the same resources, as an application makes sure of that. There is one
+/// snapshot, at the end, when no other call can change what it says.
+///
+/// # Panics
+///
+/// As [`run_and_record`].
+pub fn run_and_watch(
+    script: &InputTrace,
+    config: LiveConfig,
+    factory: &Factory<'_>,
+    observers: Vec<Arc<dyn Observer>>,
+) -> Result<LiveSummary, Box<dyn std::error::Error>> {
+    let recorder = Recorder::new(io::sink(), &settings(script), DEFAULT_MEMORY_BYTES)?;
+    Ok(run(
+        script,
+        config,
+        factory,
+        &Arc::new(recorder),
+        observers,
+    )?)
+}
+
+fn run<W: Write + Send + 'static>(
+    script: &InputTrace,
+    config: LiveConfig,
+    factory: &Factory<'_>,
+    recorder: &Arc<Recorder<W>>,
+    observers: Vec<Arc<dyn Observer>>,
+) -> Result<LiveSummary, WrongInputLog> {
+    let watched = !observers.is_empty();
     let clock = Arc::new(SystemClock::new());
     let queues = script.queues();
     let tap = Arc::new(Tap {
@@ -333,8 +413,11 @@ pub fn run_and_record<W: Write + Send + 'static>(
         last_step: AtomicU64::new(0),
         logged: Count::default(),
         logging: Mutex::default(),
+        fences: Mutex::default(),
     });
-    let journal = Arc::new(Journal::new(clock.clone(), vec![tap.clone()]));
+    let mut all: Vec<Arc<dyn Observer>> = vec![tap.clone()];
+    all.extend(observers);
+    let journal = Arc::new(Journal::new(clock.clone(), all));
     let backend = Arc::new(FakeBackend::new(
         clock.clone(),
         journal.clone(),
@@ -354,17 +437,19 @@ pub fn run_and_record<W: Write + Send + 'static>(
         inputs: InputLog::new({
             let (tap, clock, backend) = (tap.clone(), clock.clone(), backend.clone());
             Arc::new(move |input| {
-                let logging = tap.logging();
+                let _logging = tap.logging();
                 tap.logged.add(input);
-                tap.record(clock.now(), input);
-                drop(logging);
-                if *input == Input::Maintenance {
-                    backend.fix_fences(true);
-                }
+                let step = *input == Input::Maintenance;
+                let now = if step {
+                    backend.fix_fences()
+                } else {
+                    clock.now()
+                };
+                tap.record(now, input);
             })
         }),
     });
-    let threads = split(script, queues);
+    let threads = split(script, queues, watched);
     let live = Live {
         clock: &clock,
         backend: &backend,
@@ -377,6 +462,7 @@ pub fn run_and_record<W: Write + Send + 'static>(
         stop: AtomicBool::new(false),
         failure: Mutex::default(),
         handed: Count::default(),
+        watched,
     };
     thread::scope(|scope| {
         let live = &live;
@@ -384,12 +470,18 @@ pub fn run_and_record<W: Write + Send + 'static>(
         let workers: Vec<_> = workers
             .map(|(index, tasks)| scope.spawn(move || live.guard(|| live.play(index, tasks))))
             .collect();
-        scope.spawn(|| live.guard(|| live.maintain(&config)));
+        let maintenance = scope.spawn(|| live.guard(|| live.maintain(&config)));
         for worker in workers {
             // It cannot fail: `guard` keeps every panic.
             let _ = worker.join();
         }
+        if let Some(settle_ns) = config.settle_ns {
+            live.settle(settle_ns);
+        }
         live.stop.store(true, Ordering::SeqCst);
+        // The end of the scope does not wait for the destructors of what belongs to a thread, and
+        // they can still give something back.
+        let _ = maintenance.join();
     });
     if let Some(panic) = live.failure().take() {
         resume_unwind(panic);
@@ -398,7 +490,10 @@ pub fn run_and_record<W: Write + Send + 'static>(
     let shutdown_seq = recorder.next_seq();
     let (announced, logged) = (subject.records_inputs(), tap.logged.get());
     let handed = live.handed.get();
-    subject.finish();
+    if watched {
+        live.snapshot();
+    }
+    live.staged(Stage::Finish, || subject.finish());
     // Code that does not wait for everything must not leave the replay to guess how long the
     // rest took.
     backend.run_until(Nanos::MAX);
@@ -407,6 +502,7 @@ pub fn run_and_record<W: Write + Send + 'static>(
             duration_ns: end,
             records_inputs: announced,
             shutdown_seq,
+            fences: std::mem::take(&mut *tap.fences.lock().unwrap_or_else(PoisonError::into_inner)),
         })
     } else {
         Err(WrongInputLog {
@@ -432,6 +528,8 @@ struct Live<'a, W: Write + Send + 'static> {
     failure: Mutex<Option<Box<dyn Any + Send>>>,
     /// What the code under test was called with.
     handed: Count,
+    /// Somebody wants to know when each call begins and returns.
+    watched: bool,
 }
 
 /// How often waiting threads look again.
@@ -450,6 +548,17 @@ impl<W: Write + Send + 'static> Live<'_, W> {
         if let Err(panic) = catch_unwind(AssertUnwindSafe(run)) {
             self.failure().get_or_insert(panic);
             self.stop.store(true, Ordering::SeqCst);
+        }
+    }
+
+    /// Calls the code under test.
+    fn staged(&self, stage: Stage, call: impl FnOnce()) {
+        if self.watched {
+            self.journal.add(Observed::Begin(stage));
+        }
+        call();
+        if self.watched {
+            self.journal.add(Observed::End(stage));
         }
     }
 
@@ -494,7 +603,12 @@ impl<W: Write + Send + 'static> Live<'_, W> {
         if !self.subject.records_inputs() {
             self.tap.record(self.clock.now(), input);
         }
-        self.subject.input(input);
+        self.staged(Stage::Input, || {
+            if self.watched {
+                self.journal.add(Observed::Input(*input));
+            }
+            self.subject.input(input);
+        });
     }
 
     fn maintain(&self, config: &LiveConfig) {
@@ -504,19 +618,35 @@ impl<W: Write + Send + 'static> Live<'_, W> {
             self.clock.sleep_until(step * config.step_ns);
             self.handed.add(&Input::Maintenance);
             if !self.subject.records_inputs() {
-                self.tap.record(self.clock.now(), &Input::Maintenance);
-                self.backend.fix_fences(true);
+                self.tap
+                    .record(self.backend.fix_fences(), &Input::Maintenance);
             }
-            self.subject.maintain();
-            self.backend.fix_fences(false);
+            self.staged(Stage::Maintain, || self.subject.maintain());
+            self.backend.free_fences();
             // A replay decides by the recorded beginning of the step, too. The end
             // can be past the mark in a step that began before it.
-            if self.tap.last_step.load(Ordering::SeqCst) >= snapshots * config.snapshot_ns {
+            let due = snapshots * config.snapshot_ns;
+            if !self.watched && self.tap.last_step.load(Ordering::SeqCst) >= due {
                 snapshots += 1;
                 self.snapshot();
             }
             // A step that took too long is not made up for.
             step = (step + 1).max(self.clock.now() / config.step_ns);
+        }
+    }
+
+    /// Waits until the GPU has nothing to do any more, and so much longer.
+    fn settle(&self, settle_ns: Nanos) {
+        let mut over = None;
+        while !self.stop.load(Ordering::SeqCst) {
+            let now = self.clock.now();
+            if over.is_none() && self.backend.is_idle() {
+                over = Some(now.saturating_add(settle_ns));
+            }
+            if over.is_some_and(|over| over <= now) {
+                return;
+            }
+            thread::sleep(Duration::from_millis(1));
         }
     }
 
@@ -554,7 +684,7 @@ mod tests {
     fn what_happens_to_a_resource_keeps_its_order() {
         for (seed, scenario) in (0..6).flat_map(|s| Scenario::ALL.map(|w| (s, w))) {
             let script = scenario.quick(seed);
-            let threads = split(&script, script.queues());
+            let threads = split(&script, script.queues(), false);
             let mut tasks: Vec<(usize, &Task)> = Vec::new();
             for (thread, own) in threads.iter().enumerate() {
                 tasks.extend(own.iter().map(|task| (thread, task)));
