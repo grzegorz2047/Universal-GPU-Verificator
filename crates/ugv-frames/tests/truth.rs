@@ -487,14 +487,14 @@ fn record_next(told: Told, seeds: std::ops::Range<u64>) -> BTreeMap<End, usize> 
 }
 
 /// Chosen by the caller, as in `SEEDS=0..3`, to look for better tolerances. The scenes that count
-/// begin at 7000, as earlier ones have shown mistakes that were corrected.
+/// begin at 8000, as earlier ones have shown mistakes that were corrected.
 fn seeds(count: u64) -> std::ops::Range<u64> {
     let given = std::env::var("SEEDS").ok();
     let given = given.map(|text| {
         let (from, to) = text.split_once("..").expect("SEEDS=0..3");
         from.parse().unwrap()..to.parse().unwrap()
     });
-    given.unwrap_or(7000..7000 + count)
+    given.unwrap_or(8000..8000 + count)
 }
 
 /// How many of a hundred have to be right at least: a little less than what was measured. The

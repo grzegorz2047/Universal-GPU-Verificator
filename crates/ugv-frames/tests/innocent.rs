@@ -722,6 +722,21 @@ fn a_sun_does_not_hide_that_all_is_too_bright() {
 }
 
 #[test]
+fn a_sun_does_not_hide_that_a_bright_place_is_black() {
+    // One of the brightest cells but the sun is 0 in B, which has another size. `tone` makes that
+    // larger.
+    let one = |size: u64, cell: f64, exposure: f64| {
+        let mut file = no_hashes(sun(6000.0, 1.0, exposure)).change("light", |light| {
+            light["writes"][0]["content"]["grid"][0][255] = cell.into();
+        });
+        line(&mut file, "texture", "light")["size"] = json!([size, size]);
+        file
+    };
+    let (good, bad) = (one(64, 0.996875, 0.6), one(48, 0.0, 6.0));
+    assert_eq!(named(&report(&good, &bad)), NOBODY);
+}
+
+#[test]
 fn a_sun_in_a_tiny_picture_covers_more_cells() {
     // The same sun in the corner, which covers 4 of 256 cells in one size and 12 in the other, as a
     // pixel is larger than a cell there. Its edge is darker.

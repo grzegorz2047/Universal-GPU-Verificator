@@ -447,11 +447,11 @@ fn less_knowledge(first: u64, cases: u64, walks: u64, reports: usize) {
 
 #[test]
 fn who_knows_less_never_names_another_pass() {
-    less_knowledge(30_000, 30, 1, 10);
+    less_knowledge(90_000, 30, 1, 10);
 }
 
 #[test]
 #[ignore = "takes minutes"]
 fn full_less_knowledge() {
-    less_knowledge(30_000, 300, 3, 12);
+    less_knowledge(90_000, 300, 3, 12);
 }

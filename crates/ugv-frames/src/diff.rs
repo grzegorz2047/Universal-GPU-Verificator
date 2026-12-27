@@ -445,10 +445,20 @@ pub(crate) fn compare(a: Located<'_>, b: Located<'_>, tolerance: &Tolerance) -> 
                 let (off, allow) = if more { inner } else { all };
                 add("grid", Some(c), None, Some(off), off, allow);
                 let mut worst = (known[0], 0.0, tiny);
+                // What is left of a difference if both are cut to where the others end.
+                let cut = |v: f64, (low, high): (f64, f64)| v.max(low).min(high);
+                let cut = |p: f64, q: f64| (cut(p, most[0]) - cut(q, most[1])).abs();
                 for cell in &known {
                     let ((i, p, q), off) = *cell;
                     let allow = if outer(p, q) || body > limit {
-                        at_most(off, allowed(tolerance.cell, spread, level))
+                        let allow = at_most(off, allowed(tolerance.cell, spread, level));
+                        // Nobody knows whether that is the edge of the sun, so it is no difference,
+                        // but it clears nothing either.
+                        if cut(p, q).min(off) > allowed(tolerance.cell, body, dim) {
+                            allow.min(off)
+                        } else {
+                            allow
+                        }
                     } else {
                         allowed(tolerance.cell, body, dim)
                     };

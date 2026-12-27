@@ -310,6 +310,8 @@ guesses for any other program. Change them with `--tolerance cell=0.4`, as often
 between the lowest and the highest value. The sun must not make it so large that it hides all else. So
 the cells are also compared without the 8 lowest and the 8 highest ones, and with the spread of the
 others, or with 1.25 times that. `level` then is a part of the largest value of these cells.
+If one of the outermost cells differs by more than that, it can be the edge of the sun: that alone is no
+difference, but it clears nothing either.
 
 | Name | Default | What may differ by how much |
 |---|---|---|
