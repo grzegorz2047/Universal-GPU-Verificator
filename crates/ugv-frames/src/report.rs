@@ -12,7 +12,7 @@ pub struct Options {
     pub same_scene: bool,
 }
 
-/// The result of [`compare`].
+/// The result of [`crate::compare`].
 #[derive(Clone, Debug)]
 pub struct Comparison {
     /// All that the text says, as data.

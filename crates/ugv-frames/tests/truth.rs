@@ -297,7 +297,11 @@ fn another_scene(told: Told, seeds: std::ops::Range<u64>) {
             count(&reports, i, |frame| !frame.worse.is_empty()),
             count(&reports, i, |frame| !frame.ranges.is_empty()),
         );
-        assert_eq!(begins, 0, "{kind:?}");
+        // Some passes look the same in every scene. If hardly anything else is recorded, they seem to
+        // show that it is the same scene. docs/FRAMES.md says so.
+        let few = matches!(kind, Kind::Gaps | Kind::LastFour);
+        let most = if few { seeds.len() / 10 } else { 0 };
+        assert!(begins <= most, "{kind:?}");
     }
 }
 
@@ -501,13 +505,22 @@ fn seeds(count: u64) -> std::ops::Range<u64> {
 /// kinds have the order of `KINDS`. Without these, a comparison that names nothing would pass.
 type Limits = [(Told, [f64; 9]); 2];
 
-const NAMED: Limits = [(Told::All, [0.; 9]), (Told::Nothing, [0.; 9])];
+const NAMED: Limits = [
+    (Told::All, [89., 34., 36., 87., 0., 0., 88., 89., 83.]),
+    (Told::Nothing, [70., 31., 36., 68., 0., 0., 69., 70., 68.]),
+];
 /// With few contents, hardly any pass is named, but it is in a range.
-const IN_RANGE: Limits = [(Told::All, [0.; 9]), (Told::Nothing, [0.; 9])];
+const IN_RANGE: Limits = [
+    (Told::All, [0., 53., 0., 0., 91., 34., 0., 0., 0.]),
+    (Told::Nothing, [0., 53., 0., 0., 34., 34., 0., 0., 0.]),
+];
 /// Pairs with two faults, of which both have to be named.
-const BOTH_NAMED: Limits = [(Told::All, [0.; 9]), (Told::Nothing, [0.; 9])];
+const BOTH_NAMED: Limits = [
+    (Told::All, [95., 39., 53., 95., 0., 0., 95., 95., 91.]),
+    (Told::Nothing, [86., 39., 53., 86., 0., 0., 86., 86., 84.]),
+];
 /// Faults that show something at first, after all that the report asks for.
-const NAMED_AT_LAST: [(Told, f64); 2] = [(Told::All, 0.0), (Told::Nothing, 0.0)];
+const NAMED_AT_LAST: [(Told, f64); 2] = [(Told::All, 92.0), (Told::Nothing, 86.0)];
 
 fn at_least(what: &str, limits: &Limits, (told, kind): Row, share: f64) {
     let (_, limits) = limits.iter().find(|(other, _)| *other == told).unwrap();
@@ -579,7 +592,7 @@ fn unforeseen(scenes: u64, every: usize) {
 
 #[test]
 fn the_right_pass_is_named_and_never_a_wrong_one() {
-    tables(1, 1);
+    tables(1, 3);
 }
 
 /// These once named a wrong pass: a tile in a group of passes that nothing tells apart, and small
@@ -610,7 +623,7 @@ fn what_once_named_a_wrong_pass_does_not_do_it_again() {
 
 #[test]
 fn unforeseen_faults_do_not_name_a_wrong_pass() {
-    unforeseen(1, 4);
+    unforeseen(1, 8);
 }
 
 #[test]
