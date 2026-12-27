@@ -1,7 +1,7 @@
 //! Writes down what the renderer did, more or less completely.
 
 use super::pixels::{Image, hash};
-use super::{HDR, KEPT, Run};
+use super::{COUNTS, HDR, KEPT, Run};
 use serde_json::{Map, Value, json};
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -152,10 +152,14 @@ impl Recorder {
         let handle = |texture: usize| format!("{:x}", hash(self.order, texture as u64, 11) >> 44);
         let mut lines = vec![json!({"ugv_frames": 1, "repeats": self.repeats})];
         for (i, texture) in run.textures.iter().enumerate() {
+            let format = match i {
+                COUNTS => "r32_uint".to_owned(),
+                _ => format!("{:?}", texture.image.format).to_lowercase(),
+            };
             let mut line = json!({
                 "texture": handle(i),
                 "size": texture.size,
-                "format": format!("{:?}", texture.image.format).to_lowercase(),
+                "format": format,
                 "memory": "heap",
                 "offset": texture.offset,
                 "bytes": texture.bytes,
@@ -245,7 +249,9 @@ impl Recorder {
         let area = part.map(|part| texture.parts[part].0);
         let mut words = part.map(|part| texture.parts[part].1.clone());
         let way = hash(self.spelling, which, 9) % 4;
-        if self.spelling == 0 || way == 0 {
+        // All mips are not the same as the first one.
+        let mips = texture.parts.iter().any(|part| part.1.get("mip").is_some());
+        if self.spelling == 0 || way == 0 || part.is_none() && mips {
             return words;
         }
         let [mut w, mut h] = texture.size;
@@ -295,7 +301,11 @@ impl Recorder {
             if !complete && luck < 3 {
                 continue;
             }
-            let mut entry = json!({"slot": read.slot.to_string(), "texture": handle(read.listed)});
+            let slot = match (pass.name, read.slot) {
+                ("map", 1) => "indirect".to_owned(),
+                (_, slot) => slot.to_string(),
+            };
+            let mut entry = json!({"slot": slot, "texture": handle(read.listed)});
             if !complete && luck < 6 {
                 entry["possible"] = true.into();
             }

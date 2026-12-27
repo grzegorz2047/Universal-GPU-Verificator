@@ -14,7 +14,7 @@ use renderer::{Fault, Listed, PASSES, Setup, render};
 use ugv_frames::Format;
 
 /// The words for the faults.
-const FAULTS: [(&str, Fault); 13] = [
+const FAULTS: [(&str, Fault); 14] = [
     ("nan", Fault::Nan),
     ("zero", Fault::Zero),
     ("double", Fault::Double),
@@ -22,6 +22,7 @@ const FAULTS: [(&str, Fault); 13] = [
     ("dots", Fault::Dots),
     ("old-square", Fault::OldSquare),
     ("upside-down", Fault::UpsideDown),
+    ("small-part", Fault::SmallPart),
     ("wrong-tile", Fault::WrongTile(Listed::AsHappened)),
     ("wrong-tile-hidden", Fault::WrongTile(Listed::AsIntended)),
     ("wrong-read", Fault::WrongRead(Listed::AsHappened)),
@@ -53,7 +54,10 @@ fn draw() -> Result<(), String> {
     let (mut setup, mut recorder) = (Setup::new(1), Recorder::default());
     while let Some(word) = args.next() {
         match word.as_str() {
-            "other-time" => (setup.time, setup.noise, setup.shift) = (3.2, 7, 0.5),
+            "other-time" => {
+                (setup.time, setup.noise, setup.shift) = (3.2, 7, 0.5);
+                setup.used = 0.75;
+            }
             "other-machine" => {
                 (setup.size, setup.hdr, recorder.machine) = ([106, 64], Format::R11g11b10f, "m2");
             }

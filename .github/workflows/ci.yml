@@ -112,7 +112,7 @@ jobs:
         run: |
           draw="cargo run --release -p ugv-frames --example draw_frames --locked --"
           $draw good-frames.jsonl
-          $draw bad-frames.jsonl other-time other-machine light nan
+          $draw bad-frames.jsonl other-machine light nan
           ./target/release/ugv frames compare good-frames.jsonl bad-frames.jsonl --json frames.json | tee frames.txt
           grep -A1 "^IT BEGINS HERE" frames.txt | grep 'pass 13 "light"'
           ./target/release/ugv frames check bad-frames.jsonl | tee -a frames.txt

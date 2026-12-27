@@ -74,6 +74,7 @@ pub fn pair(kind: Kind, seed: u64) -> ([Setup; 2], [Recorder; 2]) {
         setups[1].time += 0.1 + 0.4 * luck;
         setups[1].noise = seed + 2;
         setups[1].shift = 0.5;
+        setups[1].used = 0.75;
     }
     if is(Kind::OtherMachine) {
         setups[1].size = [106, 64];

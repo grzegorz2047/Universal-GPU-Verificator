@@ -49,7 +49,7 @@ All keys but the handle are optional:
 | Key | Meaning |
 |---|---|
 | `name` | only shown |
-| `size` | width and height of the largest mip |
+| `size` | width and height of the largest mip. Leave it out for a buffer: what has no size counts as one |
 | `format` | free text |
 | `memory`, `offset`, `bytes` | where the texture lies: the name of a piece of memory, and the place in it. If another texture was written there between a write and a read, the report says so |
 
@@ -64,12 +64,15 @@ judged in the first frame.
 ### A pass
 
 A pass is a run of draws or dispatches with the same outputs. The lines are in the order in which
-the passes were submitted.
+the passes ran. If work ran on several queues at the same time, write it in an order in which each pass
+comes after those that it waited for, and in the same order in both files.
+
+About 5000 passes are a sensible size for a file. 20,000 can take 16 seconds.
 
 | Key | Meaning |
 |---|---|
 | `pass` | `draw`, `dispatch`, `clear`, `copy`, `resolve` or `other`. The only key that is needed |
-| `frame` | the number of the frame; without it, the one of the pass before, and 0 at first |
+| `frame` | the number of the frame; without it, the one of the pass before. See [below](#frames) |
 | `name` | optional |
 | `program` | a hash of what the application delivered, which is the same on both sides |
 | `built` | a hash of what really runs. It may differ and blames nobody. It is shown, and used if both files [promise equal bytes](#files-that-promise-equal-bytes) |
@@ -104,12 +107,32 @@ out means all of them, so `{"mip":0}` of a texture without mips and the full `re
 `part`. A read depends on every write that overlaps its part, in this frame and in earlier ones,
 except where newer writes that replace everything cover an older one completely.
 
+### Frames
+
+The frames of the two files belong together by their number, so number them in the same way: from the
+same moment of the program, for example. A file with only one frame goes with the only one of the other
+file, whatever their numbers are. Without a number, nobody knows whether it is the turn of the same tile
+or layer in both.
+
+If only some frames are recorded, such as 100 and 102, keep these numbers. What frame 102 reads from
+an earlier one can come from frame 101, so that read counts as not described, and the report says "frame
+101 is missing". A fault that began there can then not be found: record it, or give the content with
+`outside`.
+
 ### Contents
 
 Every key is optional. A program that can measure only one output in ten writes only those. But an
 input **clears a pass only if enough is known about it**: equal hashes, or on both sides the same set
 of figures with at least `nan`, `infinite` and `grid`. If all pixels have one colour, `common` alone is
-enough. Anything less can show a difference, but not that there is none. The values are those that a
+enough. Anything less can show a difference, but not that there is none.
+
+**Some inputs are cleared only by an equal hash**, because a single other value can change all that
+follows and hardly shows in a mean: buffers, integer formats (with `uint`, `sint` or `int` in the name),
+and slots whose name has `indirect`, `argument`, `vertex`, `vertices` or `index`. The same is true if a
+pass reads only a part of what was measured, such as one tile of an atlas. Then give the `content` of
+the read itself, or measure the parts on their own.
+
+The values are those that a
 shader reads: 0 to 1 for `rgba8`, for example. Lists have one entry for each channel, always in the
 order red, green, blue, alpha.
 
@@ -118,7 +141,7 @@ order red, green, blue, alpha.
 | `pixels` | how many pixels were measured. Needed for the three counts |
 | `nan`, `infinite`, `negative` | how many values of the channel are NaN, infinite, or finite and less than 0 |
 | `lowest`, `highest`, `mean` | of the finite values; `null` if there is none |
-| `common` | `value`: the pixel, with all channels, that occurs most often; the first one from the top left if there are several. `null` stands for a value that is not finite. `share`: how many of the pixels are equal to it, from 0 to 1 |
+| `common` | `value`: the pixel, with all channels, that occurs most often; the first one from the top left if there are several. `null` stands for a value that is not finite. `share`: how many of the pixels are equal to it, from 0 to 1. 1 means all of them, so round down unless that is true |
 | `grid` | for each channel 256 means of finite values, row by row from the top left. Cell `i` of 16 covers the columns from `floor(i*width/16)` up to, but not including, `floor((i+1)*width/16)`, and at least one. The rows are divided in the same way. `null` if there is no finite value |
 | `neighbours` | the mean of the differences, without sign, between each pixel and the one to its right, and between each pixel and the one below. Pairs with a value that is not finite do not count. `null` if there is no pair |
 | `hash` | a hash of the bytes, without padding at the end of the rows. Any text; it has to be the same function in both files |
@@ -184,6 +207,7 @@ IT GETS MUCH WORSE HERE (suspicions, the strongest first; no verdict)
       out output 0, exposure: differs, never within it
           NaN, share, red: 0 in A, 1 in B; never within it
       not certain: 0 (colour) differs, too
+      not certain: an output with one value can jump if an input differs a little, such as a threshold or a focus
       what it could be: the file shows no reason. What is left is what it does not say: the state (blending, tests, samplers, viewport), or what really runs
   3. pass 4 "blur", matched by program
       values that are not finite: 324 times as many of the output as of the inputs
@@ -224,10 +248,14 @@ one single colour, and reads of something that was never written. These are hint
 several are alike, those that certainly read from or write for the same matched passes, or that
 write to the same part of a texture (mip, layer or rectangle), belong together. If that does not tell
 them apart, they are one group and get one verdict. The report says how each match was made. Without
-a name and a program, a match is certain only if its neighbours confirm it.
+a name and a program, a match is certain only if its neighbours confirm it. If the constants and hashes
+of several alike passes fit better crosswise, the match is not certain either: perhaps their reader binds
+them in another order.
 
-Two rectangles are the same place if no edge differs by more than 1/64 of the texture, or by more than
-one pixel of the smaller side. If that cannot be decided, or if the two frames have different numbers,
+If both textures have the same size, only equal rectangles are the same place. If not, no edge may differ
+by more than 1/64 of the texture, or by more than one pixel of the smaller side. Two rectangles that
+begin at the same corner and end elsewhere are what a dynamic resolution leaves: the report shows both
+as a note, and names nobody because of them. If that cannot be decided, or if the two frames have different numbers,
 so that it may be the turn of another tile, that is a doubt.
 
 **What a pass depends on.** Each read is followed back to the writes that it can see. A pass and
@@ -240,11 +268,22 @@ everything that feeds it through the last frame are one unit, a loop.
 * the lists of reads are complete on both sides, every input is described and
   [enough is known about it](#contents), and none of them differs by more than 0.7 of the tolerance,
 * the match is certain, and both write to the same place,
-* no pass before it is under suspicion.
+* no pass before it is under suspicion,
+* **no byte differs before it.** If the bytes on the way to the pass differ since an earlier pass, or since
+  something from outside, that had only equal inputs, "no difference seen" is not enough, and the doubt
+  names that place. Between two sizes or formats, bytes always differ, so this cannot be used there,
+* not all that read its output leave the same bytes as in A. Then nothing was harmed, as with a tile that
+  went to another place that its reader knows,
+* an output with one value or a few pixels had inputs with equal bytes. A threshold or a focus can jump if
+  an input differs a little.
 
 If an input is the same, but A and B read it from different passes, or a slot is empty, or the
 memory was overwritten in between, that is no difference of the input. It is the reason that the
-report gives. A pass that only one side has can only be named if what it reads is known and good.
+report gives. A pass that only one side has can only be named if what it reads is known and good, and together with the
+pass that reads it: one of the two is wrong.
+
+"No difference seen, 0.3 x, but other bytes" means that the figures are within the tolerance and the
+hashes are not equal. "Not checked" counts such outputs and shows the first one.
 
 **It differs already outside** lists contents that no pass wrote and that differ, with their figures and
 the passes that read them. They explain what those passes do, and so none of them is named.
@@ -268,7 +307,9 @@ depth of the last frame, has to be known and the same.
 Two correct frames differ, too. The numbers were chosen on pairs of the test renderer, and are
 guesses for any other program. Change them with `--tolerance cell=0.4`, as often as you like.
 "Spread" is the distance between the lowest and the highest cell of the grid or, without a grid,
-between the lowest and the highest value.
+between the lowest and the highest value. The sun must not make it so large that it hides all else. So
+the cells are also compared without the 8 lowest and the 8 highest ones, and with the spread of the
+others, or with 1.25 times that. `level` then is a part of the largest value of these cells.
 
 | Name | Default | What may differ by how much |
 |---|---|---|
@@ -283,7 +324,10 @@ between the lowest and the highest value.
 
 NaN and infinite values are never within the tolerance if the other side has none. If a few very bright
 pixels make the spread much larger than the mean, a mean that is twice as large, or half, is not
-within the tolerance either. That is not used if there are negative values.
+within the tolerance either. That is not used if more than 1 % of the values are negative. A ratio that
+cannot be computed, because the values are too large, counts as infinite. If the sizes differ and the
+spread is more than 10 times the mean, how bright the brightest pixels are is not compared, because that
+depends on the size.
 
 ### Files that promise equal bytes
 
@@ -292,7 +336,8 @@ that no figure shows is a trace. But the bytes also change with the time or the 
 and a file may not list those. So this is used only if **both** files say `"repeats":true` in their
 first line: whatever changes the bytes between two runs, apart from a fault, is listed as a constant
 or as something from outside. If then the same is `built` everywhere, with the same constants, sizes
-and formats, every other byte counts as a difference.
+and formats, every other byte counts as a difference. One pass that only one file has, or a group of
+passes with other constants, is enough to give that up for the frame.
 
 Do not write it if you are not sure. Without it, faults that change little are missed; with a wrong
 promise, a correct pass can be named.
@@ -484,7 +529,7 @@ cargo run --release -p ugv-frames --example draw_frames -- good.jsonl
 ```
 
 ```bash
-cargo run --release -p ugv-frames --example draw_frames -- bad.jsonl other-machine blur dots
+cargo run --release -p ugv-frames --example draw_frames -- bad.jsonl other-machine light dots
 ```
 
 ```bash

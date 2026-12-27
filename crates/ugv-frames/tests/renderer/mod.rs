@@ -31,6 +31,8 @@ pub enum Fault {
     OldSquare,
     /// The rows are in the wrong order.
     UpsideDown,
+    /// One of 64 parts is 0, which hardly shows in the figures of the whole.
+    SmallPart,
     /// A wrong tile of the atlas, listed as it happened or as intended.
     WrongTile(Listed),
     /// A read of another texture.
@@ -50,7 +52,7 @@ pub enum Listed {
 }
 
 impl Fault {
-    pub const ALL: [Self; 13] = [
+    pub const ALL: [Self; 14] = [
         Self::Nan,
         Self::Zero,
         Self::Double,
@@ -58,6 +60,7 @@ impl Fault {
         Self::Dots,
         Self::OldSquare,
         Self::UpsideDown,
+        Self::SmallPart,
         Self::WrongTile(Listed::AsHappened),
         Self::WrongTile(Listed::AsIntended),
         Self::WrongRead(Listed::AsHappened),
@@ -79,6 +82,8 @@ pub struct Setup {
     /// Moves the camera, in pixels.
     pub shift: f32,
     pub size: [usize; 2],
+    /// How much of its target the haze uses in each direction.
+    pub used: f32,
     /// The format of the lit picture.
     pub hdr: Format,
     /// The number of a pass in the frame, from 0, and its fault.
@@ -118,6 +123,7 @@ impl Setup {
             noise: 1,
             shift: 0.0,
             size: [160, 96],
+            used: 1.0,
             hdr: Format::Rgba16f,
             faults: Vec::new(),
             saw: Vec::new(),
@@ -167,6 +173,8 @@ pub struct Scene {
     lights: Vec<Light>,
     eye: Vec3,
     aim: Vec3,
+    /// Where the sun is in the picture, from 0 to 1.
+    sun: [f32; 2],
 }
 
 const MIPS: usize = 4;
@@ -210,6 +218,7 @@ impl Scene {
             lights: lights.collect(),
             eye: [r(1) * 6.0 - 3.0, 2.2 + r(2) * 1.5, -8.5 - r(3) * 1.5],
             aim: [r(4) * 2.0 - 1.0, 0.8, 2.0],
+            sun: [0.1 + 0.6 * r(5), 0.05 + 0.15 * r(6)],
         }
     }
 
@@ -265,11 +274,21 @@ pub const SKY: usize = 17;
 /// Four mips.
 pub const CHAIN: usize = 18;
 pub const LAST_DEPTH: usize = 19;
+/// How many times each ball is drawn on the map: 0 or 1, between numbers that do not matter.
+pub const COUNTS: usize = 20;
+const OTHER_DRAWS: usize = 25;
+/// One pass draws all 64 tiles, and one tile is read.
+pub const COOKIES: usize = 21;
+pub const LAMP: usize = 22;
+/// Only a part of it is used, from the corner on.
+pub const HAZE: usize = 23;
+/// One pixel, which jumps if something passes a threshold.
+pub const FOCUS: usize = 24;
 
 /// What a frame gets from the one before it.
 pub const KEPT: [usize; 4] = [EXPOSURE, HISTORY, FAR, LAST_DEPTH];
 
-const NAMES: [&str; 20] = [
+const NAMES: [&str; 25] = [
     "geometry",
     "floor",
     "shadow atlas",
@@ -290,10 +309,15 @@ const NAMES: [&str; 20] = [
     "sky",
     "chain",
     "last depth",
+    "counts",
+    "cookies",
+    "lamp",
+    "haze",
+    "focus",
 ];
 
 /// The names of the passes of a frame, in their order.
-pub const PASSES: [&str; 32] = [
+pub const PASSES: [&str; 37] = [
     "clear shadows",
     "shadow",
     "shadow",
@@ -323,7 +347,12 @@ pub const PASSES: [&str; 32] = [
     "smooth",
     "keep",
     "keep depth",
+    "count",
     "map",
+    "cookies",
+    "lamp",
+    "haze",
+    "focus",
     "tone",
     "final",
 ];
@@ -420,6 +449,11 @@ fn draw(setup: &Setup, like: Option<&Run>) -> Run {
         // The mips lie below each other.
         (Format::R11g11b10f, [w / 2, mip_top(h / 2, MIPS)]),
         (Format::R32f, [w, h]),
+        (Format::R32f, [16, 16]),
+        (Format::Rgba16f, [128, 128]),
+        (Format::Rgba16f, [32, 32]),
+        (Format::R32f, half),
+        (Format::R32f, [1, 1]),
     ];
     let mut offset = 0;
     let numbered = NAMES.iter().zip(formats).enumerate();
@@ -449,6 +483,15 @@ fn draw(setup: &Setup, like: Option<&Run>) -> Run {
                     (area, serde_json::json!({"mip": mip}))
                 })
                 .collect(),
+            COOKIES => {
+                let area = [48, 48, 16, 16];
+                vec![(area, serde_json::json!({"rect": area}))]
+            }
+            HAZE => {
+                let [w, h] = half.map(|v| (v as f32 * setup.used) as usize);
+                let area = [0, 0, w, h];
+                vec![(area, serde_json::json!({"rect": area}))]
+            }
             _ => Vec::new(),
         };
         let bytes = (w * h * format.bytes()) as u64;
@@ -688,6 +731,7 @@ impl Renderer<'_> {
                     Some(Fault::Swapped) if new.format.channels() > 2 => pixel.swap(0, 2),
                     Some(Fault::Dots) if (x + y) % 2 == 1 => pixel = [0.0; 4],
                     Some(Fault::OldSquare) if inside(x, w) && inside(y, h) => pixel = old.at(u, v),
+                    Some(Fault::SmallPart) if x * 8 / w == 3 && y * 8 / h == 3 => pixel = [0.0; 4],
                     Some(Fault::UpsideDown) => pixel = right.at(u, top + h - 1 - y),
                     Some(Fault::NoWrite) => pixel = old.at(u, v),
                     _ => {}
@@ -699,7 +743,8 @@ impl Renderer<'_> {
 
     fn frame(&mut self) {
         let setup = self.setup.clone();
-        let time = setup.time + self.frame as f32 / 30.0;
+        let frame = self.frame;
+        let time = setup.time + frame as f32 / 30.0;
         let [w, h] = setup.size;
         let scene = std::mem::replace(
             &mut self.scene,
@@ -708,6 +753,7 @@ impl Renderer<'_> {
                 lights: Vec::new(),
                 eye: [0.0; 3],
                 aim: [0.0; 3],
+                sun: [0.0; 2],
             },
         );
         // The ray through a pixel.
@@ -883,7 +929,16 @@ impl Renderer<'_> {
                 let depth = images[0].sample(u, v)[0];
                 let [r, g, b, _] = images[2].sample(u, v);
                 if depth >= 0.9999 {
-                    return [r, g, b, 1.0];
+                    let far = [(u - scene.sun[0]) * 1.6, v - scene.sun[1]];
+                    let far = far[0] * far[0] + far[1] * far[1];
+                    return if far < 0.002 {
+                        [9000.0, 8000.0, 7000.0, 1.0]
+                    } else if noise(7, x, y, 0) > 0.999 {
+                        // An error of rounding, as such pixels have now and then.
+                        [-0.001, -0.001, -0.001, 1.0]
+                    } else {
+                        [r, g, b, 1.0]
+                    };
                 }
                 let at = add(scene.eye, scale(ray(x, y), depth * 6.0 / (1.0 - depth)));
                 let normal = images[1].sample(u, v).map(|n| n * 2.0 - 1.0);
@@ -982,7 +1037,7 @@ impl Renderer<'_> {
                 let (u, v) = half(x, y);
                 images[0]
                     .smooth(u, v)
-                    .map(|c| if c < 0.7 { 0.0 } else { c - 0.7 })
+                    .map(|c| if c < 0.7 { 0.0 } else { c.min(6.0) - 0.7 })
             },
         );
         for i in 0..6 {
@@ -1027,14 +1082,19 @@ impl Renderer<'_> {
                 ..Spec::default()
             },
             |images, _, _, _| {
-                let (mut sum, image) = (0.0, &images[0]);
+                let (mut sum, mut count, image) = (0.0, 0.0, &images[0]);
                 for y in 0..image.height {
                     for x in 0..image.width {
                         let [r, g, b, _] = image.at(x, y);
+                        // A sun may not make everything else black.
+                        if r > 4.0 {
+                            continue;
+                        }
+                        count += 1.0;
                         sum += r * 0.3 + g * 0.6 + b * 0.1;
                     }
                 }
-                let mean = sum / (image.width * image.height) as f32;
+                let mean = sum / count;
                 [images[1].at(0, 0)[0] * 0.6 + 0.4 * 0.5 / (mean + 0.02); 4]
             },
         );
@@ -1080,7 +1140,26 @@ impl Renderer<'_> {
         );
         self.pass(
             Spec {
+                kind: Kind::Dispatch,
                 reads: &[GEOMETRY],
+                writes: &[COUNTS],
+                constants: vec![("balls", scene.balls.len().into())],
+                ..Spec::default()
+            },
+            |images, _, x, y| {
+                // Four numbers for each ball: how many corners, two offsets, and how many times.
+                // What others draw comes first.
+                let i = (y * 4 + x / 4).wrapping_sub(OTHER_DRAWS);
+                let size = images[0].sample(0.99, 0.5)[3];
+                if i >= scene.balls.len() {
+                    return [0.0; 4];
+                }
+                [[36.0 * size, 36.0 * i as f32, 24.0 * i as f32, 1.0][x % 4]; 4]
+            },
+        );
+        self.pass(
+            Spec {
+                reads: &[GEOMETRY, COUNTS],
                 writes: &[MAP],
                 constants: vec![("time", time.into())],
                 ..Spec::default()
@@ -1093,7 +1172,11 @@ impl Renderer<'_> {
                     7.0 - (y as f32 + 0.5) / 4.0,
                 ];
                 match scene.hit(time, at, [0.0, -1.0, 0.0]) {
-                    Some((t, _, Some(ball))) => {
+                    Some((t, _, Some(ball)))
+                        if images[1]
+                            .at((ball + OTHER_DRAWS) % 4 * 4 + 3, (ball + OTHER_DRAWS) / 4)[0]
+                            >= 1.0 =>
+                    {
                         let [r, g, b] = scale(scene.balls[ball].colour, (24.0 - t * size) / 8.0);
                         [r, g, b, 1.0]
                     }
@@ -1103,7 +1186,73 @@ impl Renderer<'_> {
         );
         self.pass(
             Spec {
-                reads: &[SMOOTH, BLOOM_A, EXPOSURE, CHAIN],
+                kind: Kind::Dispatch,
+                reads: &[TILE_COLOURS],
+                writes: &[COOKIES],
+                constants: vec![("turn", frame.into())],
+                ..Spec::default()
+            },
+            |images, _, x, y| {
+                // Each tile flickers a little, in its own way.
+                let tile = (y / 16 * 8 + x / 16) as u64;
+                let flicker = 0.06 * noise(frame, 0, 0, tile);
+                let base = unit(hash(3, tile, 1)) * 0.7 + 0.2 + flicker;
+                let [r, g, b, _] = images[0].at(x % 64, y % 64);
+                [base + 0.05 * r, base + 0.05 * g, base + 0.05 * b, 1.0]
+            },
+        );
+        self.pass(
+            Spec {
+                reads: &[COOKIES],
+                parts: &[(0, 0)],
+                writes: &[LAMP],
+                ..Spec::default()
+            },
+            |images, _, x, y| {
+                let (u, v) = ((x as f32 + 0.5) / 32.0, (y as f32 + 0.5) / 32.0);
+                let base = unit(hash(3, 27, 1)) * 0.7 + 0.2;
+                let c = images[0].sample(u, v).map(|c| (c - base) * 4.0);
+                let edge = 1.0 - (u - 0.5) * (u - 0.5) - (v - 0.5) * (v - 0.5);
+                [c[0] * edge, c[1] * edge, c[2] * edge, 1.0]
+            },
+        );
+        let part = self.textures[HAZE].parts[0].0;
+        self.pass(
+            Spec {
+                kind: Kind::Dispatch,
+                reads: &[DEPTH],
+                writes: &[HAZE],
+                tile: Some(0),
+                ..Spec::default()
+            },
+            |images, _, x, y| {
+                let u = (x as f32 + 0.5) / part[2] as f32;
+                let v = (y as f32 + 0.5) / part[3] as f32;
+                let far = images[0].smooth(u, v)[0];
+                [far * far * 0.1; 4]
+            },
+        );
+        self.pass(
+            Spec {
+                kind: Kind::Dispatch,
+                reads: &[DEPTH],
+                writes: &[FOCUS],
+                ..Spec::default()
+            },
+            |images, _, _, _| {
+                let mut near = 1.0;
+                for i in 0..9 {
+                    let (u, v) = (0.4 + 0.1 * (i % 3) as f32, 0.45 + 0.1 * (i / 3) as f32);
+                    let depth = images[0].sample(u, v)[0];
+                    near = if depth < near { depth } else { near };
+                }
+                [if near < 0.55 { 1.0 } else { 0.6 }; 4]
+            },
+        );
+        self.pass(
+            Spec {
+                reads: &[SMOOTH, BLOOM_A, EXPOSURE, CHAIN, HAZE, FOCUS],
+                parts: &[(4, 0)],
                 writes: &[LDR],
                 ..Spec::default()
             },
@@ -1115,7 +1264,9 @@ impl Renderer<'_> {
                 let (top, low) = (mip_top(h / 2, 1), mip_top(h / 2, MIPS));
                 let v = (top as f32 + (v * (h / 4) as f32).max(0.6)) / low as f32;
                 let wide = images[3].sample(u * 0.49, v);
-                let c = [0, 1, 2].map(|i| light[i] + glow[i] * 0.6 + wide[i] * 0.1);
+                let (u, v) = uv(x, y);
+                let haze = images[4].smooth(u, v)[0] * images[5].at(0, 0)[0];
+                let c = [0, 1, 2].map(|i| light[i] + glow[i] * 0.6 + wide[i] * 0.1 + haze);
                 let c = c.map(|c| c * exposure);
                 [
                     c[0] / (1.0 + c[0]),
@@ -1127,7 +1278,7 @@ impl Renderer<'_> {
         );
         self.pass(
             Spec {
-                reads: &[LDR, MAP],
+                reads: &[LDR, MAP, LAMP],
                 writes: &[PICTURE],
                 ..Spec::default()
             },
@@ -1136,6 +1287,8 @@ impl Renderer<'_> {
                 let (a, b) = ((u - 0.75) * 4.5, (v - 0.05) * 3.0);
                 if (0.0..1.0).contains(&a) && (0.0..1.0).contains(&b) {
                     images[1].sample(a, b)
+                } else if u < 0.2 && v > 0.8 {
+                    images[2].sample(u * 5.0, (v - 0.8) * 5.0)
                 } else {
                     images[0].sample(u, v)
                 }
