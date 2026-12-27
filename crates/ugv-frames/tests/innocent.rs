@@ -568,3 +568,544 @@ fn figures_of_the_last_frame_do_not_clear_an_input_if_every_byte_counts() {
     let report = report(&two(1, "a"), &two(2, "b"));
     assert!(!named(&report).contains(&"taa".to_owned()));
 }
+
+// A second review ran small pairs. Everything below was named without a doubt, or left out.
+
+/// A content with 256 cells from 0 to 1, of which one is off. `rest` replaces what is given.
+fn picture(off: f64, rest: Value) -> Value {
+    let mut grid: Vec<f64> = (0..256).map(|i| f64::from(i) / 255.0).collect();
+    grid[100] += off;
+    let mean = grid.iter().sum::<f64>() / 256.0;
+    let mut content = json!({
+        "pixels": 4096, "lowest": [0.0], "highest": [1.0], "mean": [mean], "nan": [0],
+        "infinite": [0], "negative": [0], "grid": [grid], "hash": format!("p{off}"),
+    });
+    for (name, value) in rest.as_object().unwrap() {
+        content[name] = value.clone();
+    }
+    content
+}
+
+/// Without the hashes, as if another machine had drawn it.
+fn no_hashes(mut file: File) -> File {
+    fn forget(value: &mut Value) {
+        match value {
+            Value::Object(all) => {
+                all.remove("hash");
+                all.values_mut().for_each(forget);
+            }
+            Value::Array(all) => all.iter_mut().for_each(forget),
+            _ => {}
+        }
+    }
+    file.0.iter_mut().for_each(forget);
+    file
+}
+
+fn line<'a>(file: &'a mut File, key: &str, value: &str) -> &'a mut Value {
+    let mut lines = file.0.iter_mut();
+    lines.find(|line| line[key] == value).unwrap()
+}
+
+fn doubts(report: &Report) -> String {
+    let frames = report.frames.iter();
+    let worse = frames.flat_map(|frame| frame.worse.iter().chain(&frame.begins));
+    let doubts: Vec<String> = worse.flat_map(|finding| finding.doubts.clone()).collect();
+    doubts.join("\n")
+}
+
+// The rule for all: other bytes on the way, although nothing differs by more than the tolerance.
+
+#[test]
+fn other_bytes_that_begin_earlier_leave_a_doubt() {
+    let one = |off: f64, picture_value: f64| {
+        frame(0.4, picture_value).change("light", writes(picture(off, json!({}))))
+    };
+    let (good, bad) = (one(0.0, 0.6), one(0.09, 6.0));
+    let report = report(&good, &bad);
+    assert_eq!(named(&report), NOBODY);
+    assert!(doubts(&report).contains("pass 3 \"light\""), "{report:?}");
+    assert!(text(&good, &bad).contains("no difference seen, 0.3 x, but other bytes"));
+}
+
+#[test]
+fn other_bytes_two_passes_before_leave_a_doubt() {
+    let one = |off: f64, last: f64| {
+        let content = |more: f64| writes(picture(more, json!({})));
+        frame(0.4, 0.6)
+            .change("light", content(off))
+            .change("tone", content(off / 2.0))
+            .texture("screen", None)
+            .pass(1, "show", &["picture"], "screen", last)
+    };
+    let report = report(&one(0.0, 0.5), &one(0.09, 5.0));
+    assert_eq!(named(&report), NOBODY);
+    assert!(doubts(&report).contains("pass 3 \"light\""), "{report:?}");
+}
+
+#[test]
+fn other_bytes_from_outside_leave_a_doubt() {
+    let one = |off: f64, shadow: f64| {
+        let mut file = frame(0.4, 0.6).change("shadow", writes(content(shadow)));
+        line(&mut file, "outside", "geometry")["content"] = picture(off, json!({}));
+        file
+    };
+    let report = report(&one(0.0, 0.3), &one(0.09, 3.0));
+    assert_eq!(named(&report), NOBODY);
+}
+
+// 1. One wrong tile of an atlas is little for the atlas, and all for who reads that tile.
+
+fn atlas(off: f64, light: f64, seen: Value) -> File {
+    frame(light, 0.6)
+        .change("shadow", writes(picture(off, json!({}))))
+        .change("light", |light| {
+            light["reads"][0]["part"] = json!({"rect": [16, 24, 4, 4]});
+            if !seen.is_null() {
+                light["reads"][0]["content"] = seen.clone();
+            }
+        })
+}
+
+#[test]
+fn a_whole_atlas_does_not_clear_one_of_its_tiles() {
+    let (good, bad) = (atlas(0.0, 0.4, Value::Null), atlas(0.09, 4.0, Value::Null));
+    assert_eq!(named(&report(&good, &bad)), NOBODY);
+    let (good, bad) = (no_hashes(good), no_hashes(bad));
+    assert_eq!(named(&report(&good, &bad)), NOBODY);
+}
+
+#[test]
+fn a_read_with_another_hash_is_not_thrown_away() {
+    let seen = |hash: &str| json!({"pixels": 16, "hash": hash});
+    let mut files = [atlas(0.0, 0.4, seen("a")), atlas(0.0, 4.0, seen("b"))];
+    assert_eq!(named(&report(&files[0], &files[1])), NOBODY);
+    // The same if the write was measured without a hash.
+    for file in &mut files {
+        let content = &mut line(file, "name", "shadow")["texture"];
+        assert!(content.is_string() || content.is_null());
+        *file = file.clone().change("shadow", |pass| {
+            let content = pass["writes"][0]["content"].as_object_mut().unwrap();
+            content.remove("hash");
+        });
+    }
+    assert_eq!(named(&report(&files[0], &files[1])), NOBODY);
+}
+
+// 2. A sun makes the spread so large that it hides everything else.
+
+/// `light` times a factor, with a sun in one cell. The lowest value is a tiny negative one.
+fn sun(factor: f64, exposure: f64) -> File {
+    let mut grid: Vec<f64> = (0..256).map(|i| 0.2 + f64::from(i) / 320.0).collect();
+    grid[40] = 600.0;
+    grid.iter_mut().for_each(|cell| *cell *= factor);
+    let mean = grid.iter().sum::<f64>() / 256.0;
+    let light = json!({
+        "pixels": 4096, "lowest": [-0.001], "highest": [20000.0 * factor], "mean": [mean],
+        "nan": [0], "infinite": [0], "negative": [1], "grid": [grid],
+        "hash": format!("s{factor}"),
+    });
+    frame(0.4, exposure).change("light", writes(light))
+}
+
+#[test]
+fn a_sun_does_not_hide_that_all_is_too_bright() {
+    for factor in [1.5, 3.0] {
+        let (good, bad) = (sun(1.0, 0.6), sun(factor, 6.0));
+        assert_eq!(named(&report(&good, &bad)), ["light"], "{factor}");
+        let (good, bad) = (no_hashes(good), no_hashes(bad));
+        assert_eq!(named(&report(&good, &bad)), ["light"], "{factor}");
+    }
+}
+
+// 3. Dynamic resolution on one side only.
+
+#[test]
+fn a_smaller_part_from_the_same_corner_is_no_other_place() {
+    let whole = frame(0.4, 0.6);
+    let part = whole.clone().change("depth", |depth| {
+        depth["writes"][0]["part"] = json!({"rect": [0, 0, 48, 48]});
+    });
+    let part = part.change("light", |light| {
+        light["reads"][1]["part"] = json!({"rect": [0, 0, 48, 48]});
+    });
+    for (a, b) in [(&whole, &part), (&part, &whole)] {
+        assert_eq!(named(&report(a, b)), NOBODY);
+        assert!(text(a, b).contains("48x48 at 0, 0"));
+    }
+}
+
+#[test]
+fn who_reads_more_than_what_was_drawn_is_not_named() {
+    // `depth` draws too little, and `light` reads all of it.
+    let whole = frame(0.4, 0.6).outside("depth", 0.9);
+    let part = frame(4.0, 6.0).outside("depth", 0.9);
+    let part = part.change("depth", |depth| {
+        depth["writes"][0]["part"] = json!({"rect": [0, 0, 48, 48]});
+    });
+    for (a, b) in [(&whole, &part), (&part, &whole)] {
+        assert!(!named(&report(a, b)).contains(&"light".to_owned()));
+    }
+}
+
+// 4. A cascade in turns, and nobody says which frame it is.
+
+#[test]
+fn frames_without_a_number_may_draw_another_layer() {
+    // Two layers are drawn in each frame, and one of the two others in turns.
+    let one = |layer: u64| {
+        let mut file = layers(1, [0, 1, 2, layer], 0.4);
+        let mut faces = 0;
+        file.0.retain(|line| {
+            faces += usize::from(line["name"] == "face" && line["pass"].is_string());
+            line["name"] != "face" || line["pass"].is_null() || faces != 3
+        });
+        let mut file = file.change("face", |face| face["name"] = "far face".into());
+        for line in &mut file.0 {
+            line.as_object_mut().unwrap().remove("frame");
+        }
+        file
+    };
+    for (a, b) in [(2, 3), (3, 2)] {
+        assert_eq!(named(&report(&one(a), &one(b))), NOBODY);
+    }
+}
+
+// 5. The fault was in a frame that nobody recorded.
+
+#[test]
+fn a_frame_that_is_missing_can_have_the_fault() {
+    let later = |mut file: File| {
+        for line in file.0.iter_mut().filter(|line| line["pass"].is_string()) {
+            line["frame"] = (98 + 2 * line["frame"].as_u64().unwrap()).into();
+        }
+        file
+    };
+    let good = later(history(content(0.5), 0.4));
+    let bad = later(history(content(0.5), 4.0));
+    assert_eq!(named(&report(&good, &bad)), NOBODY);
+    assert!(text(&good, &bad).contains("frame 101 is missing"));
+}
+
+// 6. A correct pass that only B has, and a reader that is broken.
+
+#[test]
+fn a_new_pass_is_given_together_with_its_reader() {
+    let good = frame(0.4, 0.6);
+    let mut bad = frame(0.4, 6.0);
+    let tone = bad.0.pop().unwrap();
+    bad = bad
+        .texture("copied", None)
+        .pass(1, "copy", &["light"], "copied", 0.4)
+        // It measures something else, such as another part.
+        .change("copy", writes(content(4.0)));
+    bad.0.push(tone);
+    bad = bad.change("tone", |tone| tone["reads"][0]["texture"] = "copied".into());
+    let report = report(&good, &bad);
+    let all: Vec<_> = report.frames[0].begins.iter().collect();
+    assert_eq!(all.len(), 1);
+    assert_eq!(named(&report), ["copy", "tone"]);
+    assert!(
+        all[0]
+            .inputs
+            .iter()
+            .all(|input| input.state != "equal hash")
+    );
+}
+
+// 7. Four writers that look alike, and a reader that binds them in another order.
+
+fn four(order: [usize; 4], sum: f64, what: impl Fn(usize) -> (Value, Value)) -> File {
+    let mut file = File::new().texture("geometry", None);
+    for i in 0..4 {
+        file = file.texture(&format!("c{i}"), None);
+    }
+    file = file.texture("sum", None).outside("geometry", 1.0);
+    for i in 0..4 {
+        let (content, constants) = what(i);
+        file = file
+            .pass(1, "cascade", &["geometry"], &format!("c{i}"), 0.5)
+            .change("cascade", writes(content))
+            .change("cascade", |pass| pass["constants"] = constants.clone());
+    }
+    let order = order.map(|i| format!("c{i}"));
+    file.texture("depth", None)
+        .pass(1, "depth", &["geometry"], "depth", 0.5)
+        .pass(
+            1,
+            "light",
+            &order.each_ref().map(String::as_str),
+            "sum",
+            sum,
+        )
+}
+
+#[test]
+fn writers_that_a_reader_binds_in_another_order_are_not_named() {
+    let value = |i: usize| content([0.1, 0.3, 0.9, 2.7][i]);
+    let by_hash = |i: usize| (value(i), json!({}));
+    let by_constant = |i: usize| {
+        let mut content = value(i);
+        content.as_object_mut().unwrap().remove("hash");
+        (content, json!({"cascade": i}))
+    };
+    let whats: [&dyn Fn(usize) -> (Value, Value); 2] = [&by_hash, &by_constant];
+    for what in whats {
+        let good = four([0, 1, 2, 3], 0.4, what);
+        let bad = four([0, 2, 1, 3], 4.0, what);
+        let report = report(&good, &bad);
+        assert!(!named(&report).contains(&"cascade".to_owned()));
+        assert!(doubts(&report).contains("in another order"), "{report:?}");
+    }
+}
+
+// 8. Tiles at another place, and a reader that knows it.
+
+/// Four passes draw one tile each, and `light` gets a constant that says where they are.
+fn tiles(places: [u32; 4], picture: f64) -> File {
+    let mut file = File::new();
+    for texture in ["geometry", "atlas", "lit", "picture"] {
+        file = file.texture(texture, None);
+    }
+    file = file.outside("geometry", 1.0);
+    for (i, place) in places.into_iter().enumerate() {
+        let name = format!("shadow {i}");
+        let value = 0.3 + 0.1 * i as f64;
+        file = file
+            .pass(1, &name, &["geometry"], "atlas", value)
+            .change(&name, |pass| {
+                pass["writes"][0]["part"] = json!({"rect": [place * 16, 0, 16, 64]});
+            });
+    }
+    file.pass(1, "light", &["atlas"], "lit", 0.4)
+        .change("light", |light| {
+            light["constants"] = json!({"places": places})
+        })
+        .pass(1, "tone", &["lit"], "picture", picture)
+}
+
+#[test]
+fn a_tile_at_another_place_is_no_fault_if_its_reader_is_right() {
+    let exchanged = tiles([1, 0, 2, 3], 6.0);
+    assert_eq!(
+        named(&report(&tiles([0, 1, 2, 3], 0.6), &exchanged)),
+        ["tone"]
+    );
+}
+
+// 9. What A read is not known.
+
+#[test]
+fn a_late_upload_does_not_blame_who_reads_too_early() {
+    let one = |late: bool, depth: f64| {
+        let mut file = File::new()
+            .texture("source", None)
+            .texture("vertices", None)
+            .texture("old vertices", None)
+            .texture("depth", None)
+            .texture("sky", None)
+            .outside("source", 1.0)
+            .outside("old vertices", 1.0)
+            .pass(1, "sky", &["source"], "sky", 0.2)
+            .pass(1, "upload", &["source"], "vertices", 1.0)
+            .change("upload", writes(Value::Null))
+            .pass(1, "gbuffer", &["vertices"], "depth", depth);
+        if late {
+            let last = file.0.len() - 1;
+            file.0.swap(last - 1, last);
+            file = file.change("gbuffer", |pass| {
+                pass["reads"][0]["texture"] = "old vertices".into();
+            });
+        }
+        file
+    };
+    assert_eq!(named(&report(&one(false, 0.5), &one(true, 5.0))), NOBODY);
+}
+
+// 10. A layer that comes later.
+
+#[test]
+fn a_layer_that_was_not_written_yet_is_not_described() {
+    let one = |light: f64| {
+        let layer = |layer: u64| {
+            move |pass: &mut Value| {
+                pass["writes"][0]["part"] = json!({"layer": layer});
+            }
+        };
+        frame(light, 0.6)
+            .change("shadow", layer(0))
+            .pass(2, "shadow", &["geometry"], "shadow", 0.3)
+            .change("shadow", layer(1))
+    };
+    assert_eq!(named(&report(&one(0.4), &one(4.0))), NOBODY);
+}
+
+// 11. One count of a draw is little for a buffer, and all for what it draws.
+
+fn indirect(args: f64, light: f64, change: impl Fn(&mut File)) -> File {
+    let mut file = frame(light, 0.6);
+    file = file.change("shadow", writes(picture(args, json!({}))));
+    change(&mut file);
+    no_hashes(file)
+}
+
+#[test]
+fn figures_do_not_clear_a_buffer() {
+    let slot = |file: &mut File| {
+        *file = file.clone().change("light", |light| {
+            light["reads"][0]["slot"] = "indirect arguments".into();
+            light["reads"][1]["slot"] = "0".into();
+        });
+    };
+    let format = |file: &mut File| {
+        let mut lines = file.0.iter_mut();
+        lines.find(|line| line["texture"] == "shadow").unwrap()["format"] = "R32_UINT".into();
+    };
+    let buffer = |file: &mut File| {
+        let mut lines = file.0.iter_mut();
+        let line = lines.find(|line| line["texture"] == "shadow").unwrap();
+        line["format"] = "buffer".into();
+        line.as_object_mut().unwrap().remove("size");
+    };
+    let changes: [&dyn Fn(&mut File); 3] = [&slot, &format, &buffer];
+    for (i, change) in changes.into_iter().enumerate() {
+        let (good, bad) = (indirect(0.0, 0.4, change), indirect(0.001, 4.0, change));
+        assert_eq!(named(&report(&good, &bad)), NOBODY, "{i}");
+    }
+}
+
+// 12. A promise of equal bytes, although a constant differs.
+
+#[test]
+fn a_promise_does_not_count_if_the_constants_of_a_group_differ() {
+    let one = |seeds: [u64; 2]| {
+        let mut file = frame(0.4, 0.6);
+        file.0[0]["repeats"] = true.into();
+        for seed in seeds {
+            let to = format!("noise {seed}");
+            file = file
+                .texture(&to, None)
+                .pass(1, "noise", &["geometry"], &to, 0.5)
+                .change("noise", |pass| {
+                    pass["constants"] = json!({"seed": seed});
+                    pass["writes"][0]["content"]["hash"] = format!("n{seed}").into();
+                });
+        }
+        for line in file.0.iter_mut().filter(|line| line["pass"].is_string()) {
+            line["built"] = "x".into();
+        }
+        file
+    };
+    assert_eq!(named(&report(&one([1, 2]), &one([11, 12]))), NOBODY);
+}
+
+#[test]
+fn a_promise_does_not_count_if_only_one_side_has_a_pass() {
+    let one = |more: bool| {
+        let mut file = frame(0.4, 0.6);
+        file.0[0]["repeats"] = true.into();
+        if more {
+            // It may leave something behind that the files do not know of.
+            file = file
+                .texture("more", None)
+                .pass(1, "more", &["geometry"], "more", 0.5)
+                .change("tone", |tone| {
+                    tone["writes"][0]["content"]["hash"] = "other".into();
+                });
+        }
+        for line in file.0.iter_mut().filter(|line| line["pass"].is_string()) {
+            line["built"] = "x".into();
+        }
+        file
+    };
+    assert_eq!(named(&report(&one(false), &one(true))), NOBODY);
+}
+
+// 13 to 17. What the report says.
+
+#[test]
+fn outputs_with_other_bytes_are_counted() {
+    let one = |off: f64| frame(0.4, 0.6).change("light", writes(picture(off, json!({}))));
+    let text = text(&one(0.0), &one(0.09));
+    assert!(text.contains("no known output differs by more than the tolerance"));
+    assert!(
+        text.contains("1 output has other bytes, but no difference was seen. The first one is that of pass 3 \"light\""),
+        "{text}"
+    );
+}
+
+#[test]
+fn who_wrote_what_a_pass_saw_differently_is_in_the_range() {
+    // `shadow` is said to be the same, but what `light` saw there is not. And `light` says that
+    // it reads something else, too.
+    let one = |seen: f64, light: f64| {
+        frame(light, 0.6).change("light", |light| {
+            light["reads"][0]["content"] = content(seen);
+            light["more_reads"] = true.into();
+        })
+    };
+    let good = one(0.3, 0.4).change("shadow", writes(Value::Null));
+    let bad = one(3.0, 4.0).change("shadow", writes(Value::Null));
+    for (good, bad) in [(good, bad), (one(0.3, 0.4), one(3.0, 4.0))] {
+        let report = report(&good, &bad);
+        assert_eq!(named(&report), NOBODY);
+        let ranges = report.frames[0].ranges.iter();
+        let mut all = ranges.flat_map(|range| range.between.iter().chain(&range.earlier));
+        assert!(all.any(|pass| pass.name == "shadow"), "{report:?}");
+    }
+}
+
+#[test]
+fn with_equal_sizes_only_equal_parts_are_the_same_place() {
+    let one = |x: u64| {
+        frame(0.4, 0.6).change("light", |light| {
+            light["writes"][0]["part"] = json!({"rect": [x, 0, 32, 32]});
+        })
+    };
+    let text = text(&one(8), &one(9));
+    assert!(text.contains("32x32 at 8, 0") && text.contains("32x32 at 9, 0"));
+}
+
+#[test]
+fn another_texture_from_outside_is_a_binding() {
+    let one = |bound: &str, light: f64| {
+        let mut file = frame(light, 0.6)
+            .texture("wood", None)
+            .texture("stone", None)
+            .outside("wood", 0.2)
+            .outside("stone", 0.9);
+        // The pass comes after them.
+        let at = file
+            .0
+            .iter()
+            .position(|line| line["name"] == "light" && line["pass"].is_string());
+        for _ in 0..2 {
+            let pass = file.0.remove(at.unwrap());
+            file.0.push(pass);
+        }
+        file.change("light", |light| {
+            light["reads"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({"texture": bound}));
+        })
+    };
+    let (good, bad) = (one("wood", 0.4), one("stone", 4.0));
+    assert_eq!(named(&report(&good, &bad)), ["light"]);
+    let text = text(&good, &bad);
+    assert!(!text.contains("IT DIFFERS ALREADY OUTSIDE"), "{text}");
+    assert!(text.contains("wood from outside") && text.contains("stone from outside"));
+}
+
+#[test]
+fn values_that_are_too_large_to_compare_differ() {
+    let one = |value: f64| {
+        let all = json!({
+            "pixels": 4096, "lowest": [-value], "highest": [value], "mean": [0.0], "nan": [0],
+            "infinite": [0], "negative": [0],
+        });
+        frame(0.4, 0.6).change("light", writes(all))
+    };
+    let report = report(&one(f64::MAX), &one(1.0));
+    assert_ne!(report.frames[0].differ, 0);
+}
