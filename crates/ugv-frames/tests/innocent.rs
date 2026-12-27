@@ -89,7 +89,9 @@ fn array(depth: [Option<f64>; 2], shadow: Option<f64>, light: [f64; 2]) -> File 
 #[test]
 fn a_whole_read_of_layers_still_depends_on_this_frame() {
     let good = array([Some(0.5); 2], Some(0.3), [0.4; 2]);
-    let bad = array([Some(0.5), Some(5.0)], Some(0.3), [0.4, 4.0]);
+    let mut bad = array([Some(0.5), Some(5.0)], Some(0.3), [0.4, 4.0]);
+    // The shadows of the second frame differ by less than the tolerance.
+    bad = bad.change("shadow", writes(content(0.301)));
     assert_eq!(named(&report(&good, &bad)), ["depth"]);
 }
 
@@ -333,7 +335,8 @@ fn very_bright_pixels_do_not_hide_that_the_rest_is_twice_as_bright() {
     };
     for grid in [false, true] {
         let named = light_is_only_known_as(light(0.4, grid), light(0.8, grid));
-        assert_eq!(named, NOBODY, "with a grid: {grid}");
+        let right: &[&str] = if grid { &["light"] } else { &NOBODY };
+        assert_eq!(named, right, "with a grid: {grid}");
     }
 }
 
@@ -621,7 +624,7 @@ fn other_bytes_that_begin_earlier_leave_a_doubt() {
     let one = |off: f64, picture_value: f64| {
         frame(0.4, picture_value).change("light", writes(picture(off, json!({}))))
     };
-    let (good, bad) = (one(0.0, 0.6), one(0.09, 6.0));
+    let (good, bad) = (one(0.0, 0.6), one(0.13, 6.0));
     let report = report(&good, &bad);
     assert_eq!(named(&report), NOBODY);
     assert!(doubts(&report).contains("pass 3 \"light\""), "{report:?}");
@@ -695,13 +698,13 @@ fn a_read_with_another_hash_is_not_thrown_away() {
 // 2. A sun makes the spread so large that it hides everything else.
 
 /// `light` times a factor, with a sun in one cell. The lowest value is a tiny negative one.
-fn sun(factor: f64, exposure: f64) -> File {
+fn sun(cell: f64, factor: f64, exposure: f64) -> File {
     let mut grid: Vec<f64> = (0..256).map(|i| 0.2 + f64::from(i) / 320.0).collect();
-    grid[40] = 600.0;
+    grid[40] = cell;
     grid.iter_mut().for_each(|cell| *cell *= factor);
     let mean = grid.iter().sum::<f64>() / 256.0;
     let light = json!({
-        "pixels": 4096, "lowest": [-0.001], "highest": [20000.0 * factor], "mean": [mean],
+        "pixels": 4096, "lowest": [-0.001], "highest": [30.0 * cell * factor], "mean": [mean],
         "nan": [0], "infinite": [0], "negative": [1], "grid": [grid],
         "hash": format!("s{factor}"),
     });
@@ -710,12 +713,68 @@ fn sun(factor: f64, exposure: f64) -> File {
 
 #[test]
 fn a_sun_does_not_hide_that_all_is_too_bright() {
-    for factor in [1.5, 3.0] {
-        let (good, bad) = (sun(1.0, 0.6), sun(factor, 6.0));
-        assert_eq!(named(&report(&good, &bad)), ["light"], "{factor}");
+    for (cell, factor) in [(600.0, 1.5), (600.0, 3.0), (6000.0, 1.5), (6000.0, 3.0)] {
+        let (good, bad) = (sun(cell, 1.0, 0.6), sun(cell, factor, 6.0));
+        assert_eq!(named(&report(&good, &bad)), ["light"], "{cell} {factor}");
         let (good, bad) = (no_hashes(good), no_hashes(bad));
-        assert_eq!(named(&report(&good, &bad)), ["light"], "{factor}");
+        assert_eq!(named(&report(&good, &bad)), ["light"], "{cell} {factor}");
     }
+}
+
+#[test]
+fn a_sun_in_a_tiny_picture_covers_more_cells() {
+    // The same sun in the corner, which covers 4 of 256 cells in one size and 12 in the other, as a
+    // pixel is larger than a cell there. Its edge is darker.
+    let one = |size: u64, sun: [[f64; 4]; 3]| {
+        let mut grid: Vec<f64> = (0..256)
+            .map(|i| 0.2 + f64::from((i + 128) % 256) / 320.0)
+            .collect();
+        for (row, cells) in sun.iter().enumerate() {
+            let lit = cells.iter().enumerate().filter(|(_, cell)| **cell > 0.0);
+            lit.for_each(|(x, cell)| grid[row * 16 + x] = *cell);
+        }
+        let mean = grid.iter().sum::<f64>() / 256.0;
+        let light = json!({
+            "pixels": size * size, "lowest": [0.2], "highest": [sun[2][2]], "mean": [mean],
+            "nan": [0], "infinite": [0], "negative": [0], "grid": [grid],
+        });
+        let mut file = frame(0.4, size as f64).change("light", writes(light));
+        line(&mut file, "texture", "light")["size"] = json!([size, size]);
+        file
+    };
+    let bright = [1400.0; 4];
+    let small = one(
+        10,
+        [
+            [180.0, 180.0, 180.0, 1400.0],
+            [180.0, 1400.0, 1400.0, 1400.0],
+            bright,
+        ],
+    );
+    let large = one(32, [[0.0; 4], [0.0; 4], [0.0, 3300.0, 3300.0, 3300.0]]);
+    assert_eq!(named(&report(&large, &small)), NOBODY);
+}
+
+#[test]
+fn a_threshold_that_jumps_is_not_named() {
+    // `focus` writes 0.6 or 1.0, and what it reads differs by much less than the tolerance.
+    let one = |light: f64, focus: f64| {
+        let mut file = frame(light, 0.6)
+            .texture("focus", None)
+            .pass(1, "focus", &["light"], "focus", focus)
+            .change("focus", |pass| {
+                pass["writes"][0]["content"] =
+                    json!({"pixels": 1, "common": {"value": [focus], "share": 1.0}});
+            });
+        line(&mut file, "texture", "focus")["size"] = json!([1, 1]);
+        file
+    };
+    let mut bad = one(0.4001, 1.0);
+    line(&mut bad, "texture", "light")["size"] = json!([48, 48]);
+    assert_eq!(named(&report(&one(0.4, 0.6), &bad)), NOBODY);
+    // Nothing can jump if every byte that it reads is the same.
+    let (good, bad) = (one(0.4, 0.6), one(0.4, 1.0));
+    assert_eq!(named(&report(&good, &bad)), ["focus"]);
 }
 
 // 3. Dynamic resolution on one side only.
@@ -1001,27 +1060,52 @@ fn a_promise_does_not_count_if_the_constants_of_a_group_differ() {
 
 #[test]
 fn a_promise_does_not_count_if_only_one_side_has_a_pass() {
-    let one = |more: bool| {
+    // Another seed is another name here, so nothing tells that these belong together.
+    let one = |seed: u64| {
+        let name = format!("noise {seed}");
         let mut file = frame(0.4, 0.6);
         file.0[0]["repeats"] = true.into();
-        if more {
-            // It may leave something behind that the files do not know of.
-            file = file
-                .texture("more", None)
-                .pass(1, "more", &["geometry"], "more", 0.5)
-                .change("tone", |tone| {
-                    tone["writes"][0]["content"]["hash"] = "other".into();
-                });
-        }
+        file = file
+            .texture("noise", None)
+            .texture("mixed", None)
+            .pass(1, &name, &["geometry"], "noise", 0.5)
+            .pass(1, "mix", &["noise"], "mixed", 0.5)
+            .change("mix", |pass| {
+                pass["writes"][0]["content"]["hash"] = format!("n{seed}").into();
+            });
         for line in file.0.iter_mut().filter(|line| line["pass"].is_string()) {
             line["built"] = "x".into();
+            if line["name"] == name {
+                line["pass"] = if seed == 1 { "draw" } else { "dispatch" }.into();
+                line["program"] = name.clone().into();
+            }
         }
         file
     };
-    assert_eq!(named(&report(&one(false), &one(true))), NOBODY);
+    assert_eq!(report(&one(1), &one(2)).frames[0].differ, 0);
 }
 
 // 13 to 17. What the report says.
+
+#[test]
+fn a_group_is_not_named_if_the_content_is_that_of_another_one_of_it() {
+    // Two blurs that nothing tells apart. B draws them in another order, and knows little of one.
+    let blurs = |values: [f64; 2]| {
+        let file = frame(0.4, 0.6).texture("blurred", None);
+        file.pass(1, "blur", &["light"], "blurred", values[0]).pass(
+            1,
+            "blur",
+            &["light"],
+            "blurred",
+            values[1],
+        )
+    };
+    let few = json!({"pixels": 4096, "negative": [0]});
+    let (a, mut b) = (blurs([5.0, 0.4]), blurs([0.4, 5.0]));
+    let first = b.0.iter().position(|line| line["name"] == "blur").unwrap();
+    b.0[first]["writes"][0]["content"] = few;
+    assert_eq!(named(&report(&a, &b)), NOBODY);
+}
 
 #[test]
 fn outputs_with_other_bytes_are_counted() {
@@ -1041,6 +1125,8 @@ fn who_wrote_what_a_pass_saw_differently_is_in_the_range() {
     let one = |seen: f64, light: f64| {
         frame(light, 0.6).change("light", |light| {
             light["reads"][0]["content"] = content(seen);
+            light["reads"][0]["slot"] = "0".into();
+            light["reads"][1]["slot"] = "1".into();
             light["more_reads"] = true.into();
         })
     };
@@ -1069,7 +1155,7 @@ fn with_equal_sizes_only_equal_parts_are_the_same_place() {
 #[test]
 fn another_texture_from_outside_is_a_binding() {
     let one = |bound: &str, light: f64| {
-        let mut file = frame(light, 0.6)
+        let mut file = frame(light, light)
             .texture("wood", None)
             .texture("stone", None)
             .outside("wood", 0.2)

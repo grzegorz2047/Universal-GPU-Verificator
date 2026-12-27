@@ -10,6 +10,14 @@ pub(crate) const LOUD: f64 = 1.5;
 /// A pass can make a small difference larger. So its output has to differ by this many times the
 /// largest difference of its inputs more before it is named.
 pub(crate) const GROWTH: f64 = 2.5;
+/// So many of the lowest and of the highest cells do not count for the spread of the others. A sun
+/// would hide everything else.
+const OUTER: usize = 8;
+/// If the values are so many times as far apart as their mean, a few pixels are much brighter than the
+/// others. How bright these are depends on the size of the picture.
+const PEAK: f64 = 10.0;
+/// A larger share of negative values means that the values have a sign, such as a direction.
+const SIGNED: f64 = 0.01;
 
 /// How much two correct contents may differ. These are guesses.
 ///
@@ -229,6 +237,16 @@ fn ends_of(grid: &[Option<f64>]) -> Option<(f64, f64)> {
     ends(grid.iter().flatten().copied())
 }
 
+/// The same without the outermost ones. If there are fewer pixels than cells, each of them covers
+/// several cells.
+fn most_of(grid: &[Option<f64>], pixels: Option<u64>) -> Option<(f64, f64)> {
+    let mut cells: Vec<f64> = grid.iter().flatten().copied().collect();
+    cells.sort_by(f64::total_cmp);
+    let each = pixels.map_or(1.0, |pixels| (cells.len() as f64 / pixels as f64).max(1.0));
+    let outer = ((OUTER as f64 * each) as usize).min(cells.len() / 4);
+    ends(cells[outer..cells.len() - outer].iter().copied())
+}
+
 /// How many cells the picture may have moved in each direction. With another size, that is half a
 /// pixel of the smaller one, as a cell of a tiny picture is less than a pixel.
 fn shifts(a: Located<'_>, b: Located<'_>, tolerance: &Tolerance) -> [f64; 2] {
@@ -288,6 +306,9 @@ pub(crate) fn compare(a: Located<'_>, b: Located<'_>, tolerance: &Tolerance) -> 
     // Nothing is added if a figure is missing on one side. An infinite ratio means "never".
     let mut add = |what, channel, a: Option<f64>, b: Option<f64>, off: f64, allowed: f64| {
         let ratio = if off <= 0.0 { 0.0 } else { off / allowed };
+        // Such as an infinite difference with an infinite range.
+        let too_large = ratio.is_nan() || off > 0.0 && allowed.is_infinite();
+        let ratio = if too_large { f64::INFINITY } else { ratio };
         diff.ratio = diff.ratio.max(ratio);
         diff.figures.push(Figure {
             what,
@@ -348,12 +369,21 @@ pub(crate) fn compare(a: Located<'_>, b: Located<'_>, tolerance: &Tolerance) -> 
             at(content.mean.as_ref(), c).map(f64::abs).or(ends)
         };
         let level = [x, y].into_iter().filter_map(middle).fold(0.0, f64::max);
+        // What a few pixels do is no difference between two sizes, and it clears nothing either.
+        let wide = a.size != b.size && f64::max(range, spread) > PEAK * level;
+        let at_most = |off: f64, allowed: f64| if wide { allowed.max(off) } else { allowed };
+        let limit = PEAK * level;
         let level = tolerance.level * level;
         let tiny = f64::MIN_POSITIVE;
         let below = |content: &Content| {
-            let negative = content.negative.as_ref().and_then(|counts| counts.get(c));
-            at(content.lowest.as_ref(), c).is_some_and(|v| v < 0.0)
-                || negative.is_some_and(|count| *count > 0)
+            let cells = content.grid.as_ref().and_then(|grid| grid.get(c));
+            let cells = cells.map(|cells| {
+                let below = cells.iter().flatten().filter(|cell| **cell < 0.0);
+                below.count() as f64 / cells.len() as f64
+            });
+            let lowest = at(content.lowest.as_ref(), c).is_some_and(|v| v < 0.0);
+            let counted = share(&content.negative, content.pixels, c).or(cells);
+            counted.unwrap_or(if lowest { 1.0 } else { 0.0 }) > SIGNED
         };
         let signed = below(x) || below(y);
         if let (Some(p), Some(q), true) = (p, q, compared) {
@@ -361,7 +391,15 @@ pub(crate) fn compare(a: Located<'_>, b: Located<'_>, tolerance: &Tolerance) -> 
             let least = if signed { 0.0 } else { large_change(p, q) };
             let allowed = tolerance.mean * spread + level + tiny;
             let allowed = allowed.min((p - q).abs() / least);
-            add("mean", Some(c), Some(p), Some(q), (p - q).abs(), allowed);
+            let off = (p - q).abs();
+            add(
+                "mean",
+                Some(c),
+                Some(p),
+                Some(q),
+                off,
+                at_most(off, allowed),
+            );
         }
         for (what, p, q) in [
             ("lowest", &x.lowest, &y.lowest),
@@ -371,7 +409,8 @@ pub(crate) fn compare(a: Located<'_>, b: Located<'_>, tolerance: &Tolerance) -> 
             let both = (at(p.as_ref(), c), at(q.as_ref(), c));
             if let (Some(p), Some(q), true) = (both.0, both.1, known) {
                 let allowed = tolerance.extreme * range + level + tiny;
-                add(what, Some(c), Some(p), Some(q), (p - q).abs(), allowed);
+                let off = (p - q).abs();
+                add(what, Some(c), Some(p), Some(q), off, at_most(off, allowed));
             }
         }
         if let [Some(p), Some(q)] = grids {
@@ -381,28 +420,53 @@ pub(crate) fn compare(a: Located<'_>, b: Located<'_>, tolerance: &Tolerance) -> 
             };
             let known: Vec<_> = known.map(|cell| (cell, off(&cell))).collect();
             if !known.is_empty() {
-                let sum: f64 = known.iter().map(|(_, off)| off).sum();
-                let allowed = tolerance.grid * spread + level + tiny;
-                let off = sum / known.len() as f64;
-                add("grid", Some(c), None, Some(off), off, allowed);
-                let allowed = tolerance.cell * spread + level + tiny;
-                let mut most = known[0];
+                // The outermost cells are compared with the spread of all, and the others only
+                // with their own.
+                let most = [most_of(p, x.pixels), most_of(q, y.pixels)]
+                    .map(|ends| ends.unwrap_or_default());
+                let body = f64::max(most[0].1 - most[0].0, most[1].1 - most[1].0);
+                // Without a sun, the spread of all is about as large.
+                let body = spread.min(body * 1.25);
+                let outside = |v: f64, (low, high): (f64, f64)| v < low || v > high;
+                let outer = |p: f64, q: f64| outside(p, most[0]) || outside(q, most[1]);
+                // The sun makes the mean of all larger, too.
+                let far = |(low, high): (f64, f64)| f64::max(low.abs(), high.abs());
+                let dim = level.min(tolerance.level * f64::max(far(most[0]), far(most[1])));
+                let allowed = |part: f64, spread: f64, level: f64| part * spread + level + tiny;
+                let grid = |spread: f64, level: f64, all: bool| {
+                    let cells = known.iter().filter(|((_, p, q), _)| all || !outer(*p, *q));
+                    let offs: Vec<f64> = cells.map(|(_, off)| *off).collect();
+                    let off = offs.iter().sum::<f64>() / offs.len().max(1) as f64;
+                    (off, allowed(tolerance.grid, spread, level))
+                };
+                let (mut all, inner) = (grid(spread, level, true), grid(body, dim, false));
+                all.1 = at_most(all.0, all.1);
+                let more = inner.0 / inner.1 > all.0 / all.1;
+                let (off, allow) = if more { inner } else { all };
+                add("grid", Some(c), None, Some(off), off, allow);
+                let mut worst = (known[0], 0.0, tiny);
                 for cell in &known {
-                    cells[cell.0.0] |= cell.1 > allowed;
-                    if cell.1 > most.1 {
-                        most = *cell;
+                    let ((i, p, q), off) = *cell;
+                    let allow = if outer(p, q) || body > limit {
+                        at_most(off, allowed(tolerance.cell, spread, level))
+                    } else {
+                        allowed(tolerance.cell, body, dim)
+                    };
+                    cells[i] |= off > allow;
+                    if off / allow > worst.1 {
+                        worst = (*cell, off / allow, allow);
                     }
                 }
-                let ((_, p, q), off) = most;
+                let (((_, p, q), off), _, allow) = worst;
                 let changed = known.iter().filter(|((_, p, q), off)| {
                     !signed && *off > 0.0 && large_change(*p, *q) >= 1.0
                 });
-                let allowed = if changed.count() * 4 > known.len() && off > 0.0 {
-                    allowed.min(off)
+                let allow = if changed.count() * 4 > known.len() && off > 0.0 {
+                    allow.min(off)
                 } else {
-                    allowed
+                    allow
                 };
-                add("cell", Some(c), Some(p), Some(q), off, allowed);
+                add("cell", Some(c), Some(p), Some(q), off, allow);
             }
         }
         let steps = (at(x.neighbours.as_ref(), c), at(y.neighbours.as_ref(), c));
@@ -415,6 +479,7 @@ pub(crate) fn compare(a: Located<'_>, b: Located<'_>, tolerance: &Tolerance) -> 
             let expected = [p.min(p * more), p.max(p * more)];
             let off = f64::max(expected[0] - q, q - expected[1]);
             let allowed = tolerance.neighbours * p.max(q) + tolerance.level * spread + level + tiny;
+            let allowed = at_most(off, allowed);
             add("neighbours", Some(c), Some(p), Some(q), off, allowed);
         }
         if let (Some(p), Some(q)) = (

@@ -9,6 +9,9 @@ use std::collections::{BTreeMap, BTreeSet};
 /// The name of an empty slot.
 pub(crate) const NOTHING: &str = "nothing";
 
+const PARTLY: &str =
+    "only a part of what was measured is read, and nobody knows whether that part is the same";
+
 /// What enters a node.
 pub(crate) struct Input {
     pub slot: String,
@@ -32,6 +35,12 @@ pub(crate) struct Input {
     pub seen: bool,
     /// Both files say what the pass saw.
     pub told: bool,
+    /// What the pass saw there differs.
+    pub saw_other: bool,
+    /// Only an equal hash clears it: it is a buffer, or has whole numbers.
+    pub whole: bool,
+    /// What the report shows, if that is not the state.
+    pub shown: Option<State>,
 }
 
 /// What a read or the old content of a write depends on, and which part of which texture it is.
@@ -47,6 +56,8 @@ struct Found {
     wired: Option<Wired>,
     doubt: Option<String>,
     outside: Vec<(usize, State)>,
+    whole: bool,
+    shown: Option<State>,
 }
 
 impl Input {
@@ -72,6 +83,10 @@ pub(crate) struct Output {
     pub moved: Option<String>,
     /// Nobody knows whether it was written to the same place.
     pub unclear: bool,
+    /// It has another size or format, or nobody knows whether it has.
+    pub other_shape: bool,
+    /// How many pixels with several values it has, on the side with fewer.
+    pub pixels: Option<u64>,
 }
 
 /// All that is known about a node.
@@ -112,6 +127,40 @@ impl Facts {
         self.outputs.iter().any(|output| output.state.differs()) || self.moved()
     }
 
+    /// Whether the content of an output differs, wherever it is.
+    pub fn differs(&self) -> bool {
+        self.outputs.iter().any(|output| output.state.differs())
+    }
+
+    /// Whether every byte is known to be the same.
+    pub fn equal(&self) -> bool {
+        let equal = |output: &Output| {
+            matches!(output.state, State::Equal) && output.moved.is_none() && !output.unclear
+        };
+        !self.outputs.is_empty() && self.outputs.iter().all(equal)
+    }
+
+    /// Whether an output has other bytes. Without hashes, a figure that differs tells it, too.
+    pub fn other_bytes(&self) -> bool {
+        let other = |output: &Output| {
+            let off = output.state.diff().is_some_and(|diff| diff.ratio > 0.0);
+            output.state.other_bytes() || off && !output.other_shape
+        };
+        self.outputs.iter().any(other)
+    }
+
+    /// Whether an output that differs has only one value, or few pixels, or nobody knows how many.
+    pub fn can_jump(&self, few: u64) -> bool {
+        let jumps =
+            |output: &Output| output.state.differs() && output.pixels.is_none_or(|n| n <= few);
+        self.outputs.iter().any(jumps)
+    }
+
+    /// Whether an output has another size or format.
+    pub fn other_shape(&self) -> bool {
+        self.outputs.iter().any(|output| output.other_shape)
+    }
+
     /// Whether all outputs are known and none differs.
     pub fn good(&self) -> bool {
         let good = |output: &Output| {
@@ -138,7 +187,7 @@ pub(crate) struct Frame<'a> {
     pub first: usize,
     /// How each content in B differs from its counterpart, for nodes with several passes.
     pub contents: BTreeMap<(usize, usize), State>,
-    /// The two frames do not have the same number.
+    /// The two frames do not have the same number, or a file does not give it.
     pub other_number: bool,
 }
 
@@ -152,6 +201,26 @@ pub(crate) fn show(value: &Constant) -> String {
         }
         Constant::Text(text) => format!("\"{text}\""),
     }
+}
+
+/// Whether a format has whole numbers, as far as its name tells. A part for stencils does not count.
+fn whole_numbers(format: &str) -> bool {
+    let format = format.to_lowercase();
+    let short = |end: &str| {
+        let rest = format.strip_suffix(end);
+        rest.is_some_and(|rest| rest.ends_with(|c: char| c.is_ascii_digit()))
+    };
+    let real = format.contains("norm") || format.contains("float");
+    format.contains("buffer") || !real && (format.contains("int") || short("ui") || short("i"))
+}
+
+/// Whether a slot takes the counts or the vertices of a draw, as far as its name tells.
+fn drives_draws(slot: &str) -> bool {
+    let slot = slot.to_lowercase();
+    let words = [
+        "indirect", "argument", "vertex", "vertices", "index", "indices",
+    ];
+    words.iter().any(|word| slot.contains(word))
 }
 
 /// Whether the same program really ran.
@@ -230,6 +299,28 @@ impl<'a> Frame<'a> {
         }
     }
 
+    /// The number of pixels on the side with fewer. All in one colour on both sides count as one.
+    fn pixels(&self, a: Source, b: Source) -> Option<u64> {
+        let sides = [self.located(0, a), self.located(1, b)];
+        let one = |side: &Located<'_>| {
+            let common = side.content.and_then(|content| content.common.as_ref());
+            common.is_some_and(|common| common.share >= 1.0)
+        };
+        if sides.iter().all(one) {
+            return Some(1);
+        }
+        let count = |side: &Located<'_>| {
+            let area = side.size.map(|[w, h]| u64::from(w) * u64::from(h));
+            area.or(side.content.and_then(|content| content.pixels))
+        };
+        Some(count(&sides[0])?.min(count(&sides[1])?))
+    }
+
+    fn other_shape(&self, a: Source, b: Source) -> bool {
+        let (a, b) = (self.located(0, a), self.located(1, b));
+        a.size.is_none() || a.size != b.size || a.format != b.format
+    }
+
     fn compare(&self, a: Located<'_>, b: Located<'_>) -> State {
         self.strict(difference(a, b, self.tolerance))
     }
@@ -251,11 +342,29 @@ impl<'a> Frame<'a> {
 
     /// Finds out whether equal inputs have to give equal bytes in this frame.
     pub fn is_exact(&self) -> bool {
-        let pairs = self.nodes[self.first..].iter().filter_map(Node::pair);
         if !self.repeats() {
             return false;
         }
-        for (a, b) in pairs {
+        for node in &self.nodes[self.first..] {
+            let Some((a, b)) = node.pair() else {
+                // In a group, the passes have to be the same in some order.
+                let what = |side: usize| {
+                    let passes = node.side(side).iter().map(|pass| self.pass(side, *pass));
+                    let what =
+                        passes.map(|p| format!("{:?} {:?} {:?}", p.kind, p.built, p.constants));
+                    let mut all: Vec<String> = what.collect();
+                    all.sort_unstable();
+                    all
+                };
+                let built = |a: &usize| {
+                    let pass = self.pass(0, *a);
+                    same_built(pass, pass)
+                };
+                if what(0) != what(1) || !node.a.iter().all(built) {
+                    return false;
+                }
+                continue;
+            };
             let (x, y) = (self.pass(0, a), self.pass(1, b));
             let shape = |side: usize, pass: &Pass| {
                 let writes = pass.writes.iter().enumerate();
@@ -316,6 +425,53 @@ impl<'a> Frame<'a> {
         }
     }
 
+    /// Whether figures cannot show that two contents of a texture are the same: one count in a
+    /// buffer can change everything. A texture without a size is taken for a buffer.
+    fn is_whole(&self, side: usize, texture: usize) -> bool {
+        let texture = &self.sides[side].textures[texture];
+        texture.size.is_none() || texture.format.as_deref().is_some_and(whole_numbers)
+    }
+
+    /// What a state says about a content for which only equal bytes count.
+    fn only_bytes(state: State) -> State {
+        match state {
+            State::Unseen(diff) => State::Few(diff),
+            state => state,
+        }
+    }
+
+    /// Whether a read gets all of the content of a source, and nobody wrote only a part of it on one
+    /// side.
+    fn reads_all(
+        &self,
+        a: Option<(usize, &Part)>,
+        b: Option<(usize, &Part)>,
+        x: Source,
+        y: Source,
+    ) -> bool {
+        let covers = |side: usize, asked: Option<(usize, &Part)>, source: Source| {
+            let (texture, part) = self.part(side, source);
+            let size = self.sides[side].textures[texture].size;
+            asked.is_none_or(|(_, read)| read.covers(part, size))
+        };
+        // Any part of one single colour is like the whole.
+        let one = |side: usize, source: Source| {
+            let common = self
+                .located(side, source)
+                .content
+                .and_then(|c| c.common.as_ref());
+            common.is_some_and(|common| common.share >= 1.0)
+        };
+        if one(0, x) && one(1, y) {
+            return true;
+        }
+        let resized = self.places(self.part(0, x), self.part(1, y)) == Place::Resized;
+        let exactly = |asked: Option<(usize, &Part)>, side: usize, source: Source| {
+            asked.is_some_and(|(_, read)| read == self.part(side, source).1)
+        };
+        covers(0, a, x) && covers(1, b, y) && (!resized || exactly(a, 0, x) && exactly(b, 1, y))
+    }
+
     /// Compares two parts. A frame with another number may be the turn of another part.
     fn places(&self, a: (usize, &Part), b: (usize, &Part)) -> Place {
         match place(self.sides, a, b) {
@@ -325,7 +481,8 @@ impl<'a> Frame<'a> {
     }
 
     fn same_place(&self, a: Source, b: Source) -> bool {
-        self.places(self.part(0, a), self.part(1, b)) == Place::Same
+        let place = self.places(self.part(0, a), self.part(1, b));
+        matches!(place, Place::Same | Place::Resized)
     }
 
     /// Like [`Self::direct`], but only if both are the same part of their textures.
@@ -486,6 +643,8 @@ impl<'a> Frame<'a> {
             wired: None,
             doubt: None,
             outside: Vec::new(),
+            whole: false,
+            shown: None,
         };
         let mut rest: Vec<Source> = b.inputs.sources.clone();
         let mut lost = Vec::new();
@@ -498,8 +657,14 @@ impl<'a> Frame<'a> {
         };
         for x in &a.inputs.sources {
             let there = |y: &Source| same(*x, *y) && self.same_place(*x, *y);
-            let at = rest.iter().position(there);
-            let Some(at) = at.or_else(|| rest.iter().position(|y| same(*x, *y))) else {
+            let clean = |y: &Source| there(y) && self.direct(*x, *y).clean();
+            let outside = matches!(x, Source::Outside(_));
+            let at = rest.iter().position(|y| outside && clean(y));
+            let at = at.or_else(|| rest.iter().position(there));
+            let at = at.or_else(|| rest.iter().position(|y| same(*x, *y)));
+            // Another texture from outside is bound if A has this one, too.
+            let bound = |at: &usize| !outside || clean(&rest[*at]) || !self.own(rest[*at]).clean();
+            let Some(at) = at.filter(bound) else {
                 lost.push(*x);
                 continue;
             };
@@ -529,6 +694,14 @@ impl<'a> Frame<'a> {
                 }
                 (None, _) => State::Unknown,
             };
+            let whole = self.is_whole(0, self.part(0, *x).0) || self.is_whole(1, self.part(1, y).0);
+            let one = if whole { Self::only_bytes(one) } else { one };
+            found.whole |= whole;
+            if one.clean() && !matches!(one, State::Equal) && !self.reads_all(a.part, b.part, *x, y)
+            {
+                found.doubt = Some(PARTLY.to_owned());
+                found.state = found.state.worse(State::Unknown);
+            }
             found.state = found.state.worse(one);
         }
         // What is left was written by other passes. That matters only if the content differs.
@@ -584,7 +757,14 @@ impl<'a> Frame<'a> {
                 (false, true) => "in A",
                 _ => "in B",
             };
-            found.doubt = Some(format!("nobody says who wrote it {side}"));
+            let missing = b
+                .inputs
+                .missing_words()
+                .or_else(|| a.inputs.missing_words());
+            found.doubt = Some(match missing {
+                Some(missing) => format!("{missing}, and may have changed it"),
+                None => format!("nobody says who wrote it {side}"),
+            });
         }
         found
     }
@@ -636,10 +816,42 @@ impl<'a> Frame<'a> {
                 "both sides read the same texture, but another pass wrote it last: {text}"
             ));
         } else {
+            // It is a mistake of the reader only if A gets something that is known to be another
+            // content.
+            let known =
+                |side: usize, source: &Source| self.located(side, *source).content.is_some();
+            let known = lost.iter().all(|x| known(0, x)) && rest.iter().all(|y| known(1, y));
+            let named = |side: usize, source: &Source| {
+                let (texture, _) = self.part(side, *source);
+                self.sides[side].textures[texture].name.clone()
+            };
+            let outside = |sources: &[Source]| {
+                let mut sources = sources.iter();
+                sources.any(|source| matches!(source, Source::Outside(_)))
+            };
+            let compared = match (lost, rest) {
+                ([x], [y]) => !matches!(self.direct(*x, *y), State::Unknown),
+                _ => true,
+            };
+            if !known || !compared {
+                return doubt(format!(
+                    "{text}, and nobody knows whether that is the same content"
+                ));
+            }
+            if outside(lost) && outside(rest) {
+                let names = [named(0, &lost[0]), named(1, &rest[0])];
+                if names[0].is_none() || names[0] == names[1] {
+                    return doubt(format!(
+                        "{text}. The content is one that another texture from outside has in A. \
+                         Another one is bound, or their contents were exchanged"
+                    ));
+                }
+            }
             for y in rest {
                 found.state = found.state.clone().worse(self.own(*y));
             }
         }
+        found.shown = Some(direct.clone());
         found.wired = Some(Wired { text, instead });
     }
 
@@ -699,6 +911,9 @@ impl<'a> Frame<'a> {
             wired: None,
             doubt: None,
             seen: false,
+            whole: false,
+            shown: None,
+            saw_other: false,
         };
         for (side, read) in [(0, a), (1, b)] {
             let sources = read.inputs.sources.iter();
@@ -716,6 +931,7 @@ impl<'a> Frame<'a> {
             (None, None) => input.state = State::Equal,
             (Some(_), None) => {
                 input.state = State::Equal;
+                input.shown = Some(State::Unknown);
                 input.wired = wired(format!("{} is empty in B, but not in A", input.place()));
             }
             (None, Some(_)) => {
@@ -725,6 +941,7 @@ impl<'a> Frame<'a> {
                     input.state = State::Unknown;
                     input.doubt = Some("nobody says who wrote it in B".to_owned());
                 }
+                input.shown = Some(State::Unknown);
                 input.wired = wired(format!("{} is empty in A, but not in B", input.place()));
             }
             (Some(x), Some(y)) => {
@@ -735,9 +952,23 @@ impl<'a> Frame<'a> {
                 let found = self.sources(asked(x, a), asked(y, b));
                 (input.state, input.wired, input.doubt) = (found.state, found.wired, found.doubt);
                 input.outside = found.outside;
-                match self.places((x, &a.part), (y, &b.part)) {
+                input.shown = found.shown;
+                input.whole = found.whole || drives_draws(&input.slot);
+                if input.whole {
+                    input.state = Self::only_bytes(input.state);
+                }
+                // If both read what was written, they have to read another part if it is one.
+                let written = |side: usize, texture: usize, read: &Read| {
+                    let mut sources = read.inputs.sources.iter();
+                    sources.any(|s| self.part(side, *s) == (texture, &read.part))
+                };
+                let place = match self.places((x, &a.part), (y, &b.part)) {
+                    Place::Resized if written(0, x, a) && written(1, y, b) => Place::Same,
+                    place => place,
+                };
+                match place {
                     Place::Same => self.saw((x, a), (y, b), &mut input),
-                    Place::Elsewhere if input.wired.is_none() => {
+                    Place::Elsewhere | Place::Resized if input.wired.is_none() => {
                         let words = [
                             self.part_words(0, x, &a.part),
                             self.part_words(1, y, &b.part),
@@ -745,7 +976,7 @@ impl<'a> Frame<'a> {
                         input.wired =
                             wired(format!("it reads {} in A, but {} in B", words[0], words[1]));
                     }
-                    Place::Elsewhere => {}
+                    Place::Elsewhere | Place::Resized => {}
                     Place::Unclear => {
                         input.state = input.state.worse(State::Unknown);
                         input.doubt =
@@ -767,8 +998,14 @@ impl<'a> Frame<'a> {
                 format: texture.format.as_deref(),
             }
         };
-        let seen = self.compare(located(0, a), located(1, b));
-        if matches!(seen, State::Unknown | State::Few(_)) {
+        let mut seen = self.compare(located(0, a), located(1, b));
+        if input.whole {
+            seen = Self::only_bytes(seen);
+        }
+        // Other bytes are no news if other bytes were written there.
+        let news = matches!(seen, State::Few(_)) && seen.other_bytes();
+        let written = input.state.other_bytes() && input.state.diff().is_some();
+        if matches!(seen, State::Unknown | State::Few(_)) && (!news || written) {
             return;
         }
         // What was written is only good for the part that is read if the bytes are equal, or if it
@@ -781,6 +1018,7 @@ impl<'a> Frame<'a> {
         });
         let good = matches!(input.state, State::Equal) || whole && input.state.clean();
         input.doubt = None;
+        input.saw_other = seen.differs();
         if seen.clean() {
             input.wired = None;
         }
@@ -799,6 +1037,7 @@ impl<'a> Frame<'a> {
         } else {
             input.state = seen;
             input.seen = true;
+            input.shown = None;
         }
     }
 
@@ -841,7 +1080,7 @@ impl<'a> Frame<'a> {
     fn moved(&self, a: &Pass, b: &Pass, i: usize) -> (Option<String>, bool) {
         let (x, y) = (&a.writes[i], &b.writes[i]);
         match self.places((x.texture, &x.part), (y.texture, &y.part)) {
-            Place::Same => (None, false),
+            Place::Same | Place::Resized => (None, false),
             Place::Unclear => (None, true),
             Place::Elsewhere => {
                 let words = [self.place(0, x), self.place(1, y)];
@@ -849,6 +1088,16 @@ impl<'a> Frame<'a> {
                 (Some(text), false)
             }
         }
+    }
+
+    /// The parts that two passes write, if they are not the same, although the textures have the
+    /// same size or the corner is the same.
+    pub fn other_part(&self, a: &Write, b: &Write) -> Option<String> {
+        let place = self.places((a.texture, &a.part), (b.texture, &b.part));
+        let size = |side: usize, write: &Write| self.sides[side].textures[write.texture].size;
+        let differ = a.part.rect != b.part.rect && size(0, a) == size(1, b);
+        (differ || place == Place::Resized)
+            .then(|| format!("{} in A, {} in B", self.place(0, a), self.place(1, b)))
     }
 
     /// Where a write goes, in words.
@@ -938,6 +1187,8 @@ impl<'a> Frame<'a> {
                     state: State::Unknown,
                     moved: None,
                     unclear: false,
+                    other_shape: true,
+                    pixels: None,
                 });
                 continue;
             };
@@ -949,6 +1200,8 @@ impl<'a> Frame<'a> {
                 state,
                 moved,
                 unclear,
+                other_shape: self.other_shape(Source::Pass(a, i), Source::Pass(b, i)),
+                pixels: self.pixels(Source::Pass(a, i), Source::Pass(b, i)),
             });
         }
         outputs
@@ -991,6 +1244,9 @@ impl<'a> Frame<'a> {
                     told: false,
                     seen: false,
                     wired: None,
+                    whole: false,
+                    shown: None,
+                    saw_other: false,
                 });
             }
             for (p, q) in x.writes.iter().zip(&y.writes) {
@@ -1065,13 +1321,16 @@ impl<'a> Frame<'a> {
             told: false,
             wired: found.wired,
             doubt: found.doubt,
+            whole: found.whole,
+            shown: found.shown,
+            saw_other: false,
         }
     }
 
     /// Facts for several passes that nothing tells apart, or for one without a counterpart.
     fn group(&self, node: &Node, number: usize, writers: &Writers, facts: &mut Facts) {
         let mut inputs = [Inputs::default(), Inputs::default()];
-        let mut possible = false;
+        let (mut possible, mut partly) = (false, false);
         // What all of them got from the last frame, as long as there is nothing else.
         let mut back = Some(BTreeSet::new());
         facts.complete = [true; 2];
@@ -1091,8 +1350,11 @@ impl<'a> Frame<'a> {
                         _ => back = None,
                     }
                     inputs.described &= from.described;
+                    inputs.missing = inputs.missing.or(from.missing);
                     inputs.overwritten = inputs.overwritten.or(from.overwritten);
                     for source in &from.sources {
+                        let size = self.sides[side].textures[part.0].size;
+                        partly |= !part.1.covers(self.part(side, *source).1, size);
                         if self.node(side, *source) != Some(number)
                             && !inputs.sources.contains(source)
                         {
@@ -1111,12 +1373,14 @@ impl<'a> Frame<'a> {
         });
         let from: Vec<usize> = from.filter_map(|(side, s)| self.node(side, s)).collect();
         let alone = node.a.is_empty() || node.b.is_empty();
-        let found = if alone {
+        let mut found = if alone {
             Found {
                 state: State::Unknown,
                 wired: None,
                 doubt: Some("only one side has this pass".to_owned()),
                 outside: Vec::new(),
+                whole: false,
+                shown: None,
             }
         } else {
             let asked = |side: usize| Asked {
@@ -1125,6 +1389,10 @@ impl<'a> Frame<'a> {
             };
             self.sources(asked(0), asked(1))
         };
+        if partly && found.state.clean() && !matches!(found.state, State::Equal) {
+            found.state = State::Unknown;
+            found.doubt = found.doubt.or(Some(PARTLY.to_owned()));
+        }
         facts.inputs.push(Input {
             slot: "all inputs".to_owned(),
             texture: "what the passes read".to_owned(),
@@ -1140,6 +1408,9 @@ impl<'a> Frame<'a> {
             told: false,
             wired: found.wired,
             doubt: found.doubt,
+            whole: found.whole,
+            shown: found.shown,
+            saw_other: false,
         });
     }
 
@@ -1156,15 +1427,18 @@ impl<'a> Frame<'a> {
         }
         let place = |x: &Write, y: &Write| self.places((x.texture, &x.part), (y.texture, &y.part));
         // What is left if the same places are taken away on both sides.
-        a.retain(
-            |x| match b.iter().position(|y| place(x, y) == Place::Same) {
+        a.retain(|x| {
+            match b
+                .iter()
+                .position(|y| matches!(place(x, y), Place::Same | Place::Resized))
+            {
                 Some(at) => {
                     b.remove(at);
                     false
                 }
                 None => true,
-            },
-        );
+            }
+        });
         if a.iter()
             .any(|x| b.iter().any(|y| place(x, y) == Place::Unclear))
         {
@@ -1190,7 +1464,7 @@ impl<'a> Frame<'a> {
             (has && self.same_place(source, b)).then_some(source)
         };
         let mut can = node.a.iter().filter_map(there);
-        can.all(|a| self.direct(a, b).ratio().is_some())
+        can.all(|a| self.direct(a, b).differs())
     }
 
     /// Each content of B goes with the one of A that is most like it.
@@ -1245,6 +1519,8 @@ impl<'a> Frame<'a> {
                     state,
                     moved: moved.clone().filter(|_| outputs.len() < count),
                     unclear: count > 0 && moved.is_none(),
+                    other_shape: self.other_shape(Source::Pass(a, i), Source::Pass(*b, i)),
+                    pixels: self.pixels(Source::Pass(a, i), Source::Pass(*b, i)),
                 });
             }
         }

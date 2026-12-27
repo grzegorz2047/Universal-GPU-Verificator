@@ -138,7 +138,9 @@ fn compared(text: &mut String, title: &str, compared: &Compared, figures: usize)
 /// `differs, 3.2 x`
 fn state(compared: &Compared) -> String {
     if ["differs", "no difference seen"].contains(&compared.state) {
-        format!("{}, {}", compared.state, ratio(compared.ratio))
+        let quiet = compared.state == "no difference seen" && compared.other_bytes;
+        let bytes = if quiet { ", but other bytes" } else { "" };
+        format!("{}, {}{bytes}", compared.state, ratio(compared.ratio))
     } else {
         compared.state.to_owned()
     }
@@ -164,7 +166,9 @@ fn finding(text: &mut String, finding: &Finding, first: &str) {
         What::Pass => String::new(),
         What::Group => ", passes that nothing tells apart".to_owned(),
         What::Loop => ", a loop: they feed the picture back into itself".to_owned(),
-        What::Missing => ", a pass that only one side has".to_owned(),
+        What::Missing => {
+            ", a pass that only one side has, and who reads something else then".to_owned()
+        }
     };
     let passes: Vec<String> = finding.passes.iter().map(pass).collect();
     let _ = writeln!(
@@ -395,7 +399,7 @@ fn frame(text: &mut String, frame: &FrameReport) {
     text.push_str("\nIT BEGINS HERE\n");
     if frame.begins.is_empty() {
         let why = if frame.differ == 0 {
-            "no known output differs"
+            "no known output differs by more than the tolerance"
         } else {
             "no pass can be named with certainty"
         };

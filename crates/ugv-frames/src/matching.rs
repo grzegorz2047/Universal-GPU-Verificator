@@ -1,6 +1,6 @@
 //! Finds out which passes of two frames belong together. Handles are never compared.
 
-use crate::read::{Frames, Part, Pass, Source};
+use crate::read::{Frames, Part, Pass, Source, Write};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Passes of A and B that belong together: one of each, several if nothing tells them apart, or
@@ -12,6 +12,8 @@ pub(crate) struct Node {
     pub b: Vec<usize>,
     pub how: &'static str,
     pub certain: bool,
+    /// Another pair would fit better crosswise, by the hashes or the constants.
+    pub crossed: bool,
 }
 
 impl Node {
@@ -118,13 +120,15 @@ fn within(source: Source, first: usize) -> Option<usize> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Place {
     Same,
+    /// The same corner, but another width or height, such as with a dynamic resolution.
+    Resized,
     Elsewhere,
     /// The files do not say enough, or the part is so small that nobody can tell.
     Unclear,
 }
 
-/// Compares a part of a texture in A with one in B, relative to their sizes. They may differ by one
-/// pixel of the smaller texture, and by 1/64.
+/// Compares a part of a texture in A with one in B, relative to their sizes. If these are not the
+/// same, the parts may differ by one pixel of the smaller texture, and by 1/64.
 pub(crate) fn place(frames: [&Frames; 2], a: (usize, &Part), b: (usize, &Part)) -> Place {
     let other = |a: Option<u32>, b: Option<u32>| a.unwrap_or(0) != b.unwrap_or(0);
     if other(a.1.mip, b.1.mip) || other(a.1.layer, b.1.layer) {
@@ -150,21 +154,33 @@ pub(crate) fn place(frames: [&Frames; 2], a: (usize, &Part), b: (usize, &Part)) 
         let [_, _, width, height] = whole.area(size).expect("the size is known").map(i128::from);
         [[x, x + w, width], [y, y + h, height]]
     };
-    let mut unclear = false;
+    let (mut unclear, mut resized) = (false, false);
     for (p, q) in ends(a.1, sizes[0]).into_iter().zip(ends(b.1, sizes[1])) {
         let (all, other) = (p[2], q[2]);
         // Both in units of 1 / (all * other).
         let p = [p[0].min(all) * other, p[1].min(all) * other];
         let q = [q[0].min(other) * all, q[1].min(other) * all];
-        let allowed = (all * other / 64).max(all.max(other));
-        if p.iter().zip(&q).any(|(p, q)| (p - q).abs() > allowed) {
+        let allowed = if sizes[0] == sizes[1] {
+            0
+        } else {
+            (all * other / 64).max(all.max(other))
+        };
+        if (p[0] - q[0]).abs() > allowed {
             return Place::Elsewhere;
+        }
+        if (p[1] - q[1]).abs() > allowed {
+            resized = true;
+            continue;
         }
         // Small neighbours are nearer to each other than that.
         let common = p[1].min(q[1]) - p[0].max(q[0]);
         unclear |= common * 2 <= (p[1] - p[0]).max(q[1] - q[0]);
     }
-    if unclear { Place::Unclear } else { Place::Same }
+    match (unclear, resized) {
+        (true, _) => Place::Unclear,
+        (_, true) => Place::Resized,
+        _ => Place::Same,
+    }
 }
 
 /// Compares where two passes write to, if that tells anything: if they do not write everything.
@@ -177,8 +193,9 @@ fn places(frames: [&Frames; 2], a: &Pass, b: &Pass) -> Option<Place> {
     let places = both.map(|(a, b)| place(frames, (a.texture, &a.part), (b.texture, &b.part)));
     places.reduce(|x, y| match (x, y) {
         (Place::Elsewhere, _) | (_, Place::Elsewhere) => Place::Elsewhere,
+        (Place::Unclear, _) | (_, Place::Unclear) => Place::Unclear,
         (Place::Same, Place::Same) => Place::Same,
-        _ => Place::Unclear,
+        _ => Place::Resized,
     })
 }
 
@@ -351,8 +368,9 @@ impl Matching<'_> {
                     } else {
                         (*j, here[0])
                     };
+                    let place = self.places(a, b);
                     self.sides[1 - side].pass(*j).kind as u8 == kind
-                        && self.places(a, b) == Some(Place::Same)
+                        && matches!(place, Some(Place::Same | Place::Resized))
                 });
                 let there: Vec<usize> = there.collect();
                 if here.len() != there.len() {
@@ -362,6 +380,54 @@ impl Matching<'_> {
                             0 => Some(*i),
                             _ => self.partner[1][*i],
                         }));
+                    }
+                }
+            }
+        }
+        all
+    }
+
+    /// The passes of A that were matched by their neighbours, although the hashes and the constants
+    /// of two such pairs fit better crosswise. Perhaps who reads them has bound them in another
+    /// order.
+    fn crossed(&self, how: &BTreeMap<usize, (&'static str, bool)>) -> BTreeSet<usize> {
+        // What a pass can be known by: its hashes, one by one, and all of its constants.
+        let marks = |side: usize, i: usize| {
+            let pass = self.sides[side].pass(i);
+            let hash = |write: &Write| write.content.as_ref()?.hash.clone();
+            let constants = &pass.constants;
+            let mut marks = vec![(!constants.is_empty()).then(|| format!("{constants:?}"))];
+            marks.extend(pass.writes.iter().map(hash));
+            marks
+        };
+        let same = |p: &[Option<String>], q: &[Option<String>]| {
+            let both = p.iter().zip(q);
+            both.filter(|(p, q)| p.is_some() && p == q).count()
+        };
+        let mut all = BTreeSet::new();
+        for class in &self.classes {
+            let pairs = class.members[0].iter().filter_map(|a| {
+                let (words, _) = how.get(a)?;
+                let b = self.partner[0][*a].filter(|_| !words.ends_with("place"))?;
+                Some((*a, marks(0, *a), marks(1, b)))
+            });
+            let pairs: Vec<_> = pairs.collect();
+            let mut by_mark: BTreeMap<(usize, &str), Vec<usize>> = BTreeMap::new();
+            for (i, (_, _, b)) in pairs.iter().enumerate() {
+                for (at, mark) in b.iter().enumerate() {
+                    if let Some(mark) = mark {
+                        by_mark.entry((at, mark)).or_default().push(i);
+                    }
+                }
+            }
+            for (a, mine, own) in &pairs {
+                // Only what its own partner does not have can speak for another one.
+                let lost = (0..mine.len()).filter(|at| own.get(*at) != Some(&mine[*at]));
+                let lost = lost.filter_map(|at| by_mark.get(&(at, mine[at].as_deref()?)));
+                for other in lost.flatten() {
+                    let (c, theirs, its) = &pairs[*other];
+                    if same(mine, its) + same(theirs, own) > same(mine, own) + same(theirs, its) {
+                        all.extend([*a, *c]);
                     }
                 }
             }
@@ -597,13 +663,15 @@ fn nodes(
     passes: [&[usize]; 2],
 ) -> Vec<Node> {
     let mut nodes = Vec::new();
+    let crossed = all.crossed(how);
     for (a, (words, certain)) in how {
         let b = all.partner[0][*a].expect("it has a partner");
         nodes.push(Node {
             a: vec![passes[0][*a]],
             b: vec![passes[1][b]],
             how: words,
-            certain: *certain,
+            certain: *certain && !crossed.contains(a),
+            crossed: crossed.contains(a),
         });
     }
     for class in &all.classes {
@@ -622,6 +690,7 @@ fn nodes(
             b,
             how: class.how[0],
             certain,
+            crossed: false,
         });
     }
     for side in [0, 1] {
@@ -642,6 +711,7 @@ fn nodes(
                 b: Vec::new(),
                 how: "no counterpart",
                 certain: named && pass.name.is_some() || known && program(pass).is_some(),
+                crossed: false,
             };
             [&mut node.a, &mut node.b][side].push(passes[side][i]);
             nodes.push(node);

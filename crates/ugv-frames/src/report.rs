@@ -126,7 +126,7 @@ pub enum What {
     Group,
     /// Passes that feed the picture back into itself.
     Loop,
-    /// A pass that only one side has.
+    /// A pass that only one side has, and the one that reads something else because of it.
     Missing,
 }
 
@@ -135,7 +135,7 @@ pub enum What {
 pub struct Finding {
     /// One or more passes.
     pub what: What,
-    /// These passes. A loop has several.
+    /// These passes. A loop has several, and a missing pass comes with the one that reads.
     pub passes: Vec<PassNames>,
     /// How the first one was matched.
     pub matched: &'static str,
@@ -159,8 +159,10 @@ pub struct Compared {
     /// The texture, and who wrote it.
     pub texture: String,
     /// `equal hash`, `empty on both sides`, `no difference seen`, `differs`, `other bytes`,
-    /// `too few figures` or `not known`.
+    /// `too few figures`, `not known`, or `not compared` if B gets something else there.
     pub state: &'static str,
+    /// Whether the hashes tell that the bytes differ.
+    pub other_bytes: bool,
     /// The largest difference in tolerances. Nothing if it is not known or never within it.
     pub ratio: Option<f64>,
     /// The figures that differ most.

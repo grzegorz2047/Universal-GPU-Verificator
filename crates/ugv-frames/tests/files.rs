@@ -89,7 +89,7 @@ fn a_pass_that_is_missing_is_named() {
     bad = bad.change("end", |end| end["reads"][0]["texture"] = "light".into());
     let report = report(&with(0.7), &bad);
     let begins = &report.frames[0].begins;
-    assert_eq!(names(begins), [["fog"]]);
+    assert_eq!(names(begins), [["fog", "end"]]);
     assert_eq!(begins[0].what, What::Missing);
 }
 
@@ -337,7 +337,7 @@ fn hints_from_one_file() {
 #[test]
 fn the_tolerance_can_be_changed_but_never_covers_nan() {
     let good = frame(0.4, 0.6);
-    let bad = frame(0.41, 0.6);
+    let bad = frame(0.41, 0.601);
     let mut options = Options::default();
     let count = |bad: &File, options: &Options| {
         let report = compare(&good.read(), &bad.read(), options).unwrap().report;

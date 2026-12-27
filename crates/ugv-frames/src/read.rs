@@ -4,7 +4,7 @@ use crate::content::Content;
 use serde::de::{Deserializer, Error as _, MapAccess, Visitor};
 use serde::{Deserialize, Serialize};
 use serde_json::error::Category;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 use std::marker::PhantomData;
 
@@ -83,6 +83,9 @@ pub(crate) struct Inputs {
     pub described: bool,
     /// What was written last into the same memory since then, for another texture.
     pub overwritten: Option<Source>,
+    /// Frames that the file does not have, from the first to the last, between the write and the
+    /// read.
+    pub missing: Option<[u64; 2]>,
 }
 
 #[derive(Clone, Debug)]
@@ -117,6 +120,8 @@ pub(crate) struct Outside {
 #[derive(Clone, Debug)]
 pub(crate) struct Pass {
     pub frame: u64,
+    /// Whether the file says which frame it is.
+    pub numbered: bool,
     /// The number in its frame, from 1.
     pub number: usize,
     pub kind: Kind,
@@ -279,6 +284,16 @@ impl Part {
         self.rect.or_else(|| self.level(size))
     }
 
+    /// Whether all of `other` is in this part of the same texture.
+    pub fn covers(&self, other: &Self, size: Option<[u32; 2]>) -> bool {
+        let rects = match (self.rect, other.area(size)) {
+            (None, _) => true,
+            (Some(_), None) => self.rect == other.rect,
+            (Some(rect), Some(other)) => without(other, rect).is_some_and(|rest| rest.is_empty()),
+        };
+        index(self.mip, other.mip).1 && index(self.layer, other.layer).1 && rects
+    }
+
     /// All of this mip.
     fn level(&self, size: Option<[u32; 2]>) -> Option<[u32; 4]> {
         let mip = self.mip.unwrap_or(0).min(31);
@@ -332,22 +347,48 @@ struct Event {
     source: Source,
     part: Part,
     time: usize,
+    frame: u64,
 }
 
 /// Follows the contents of all textures through the file.
 #[derive(Default)]
 struct Books {
     events: Vec<Vec<Event>>,
+    /// The mips and the layers of each texture that the file names anywhere.
+    named: Vec<[BTreeSet<u32>; 2]>,
+    /// Textures that change while the file goes on.
+    changes: Vec<bool>,
+    /// Frames that the file does not have, from the first to the last.
+    missing: Vec<[u64; 2]>,
     /// All textures in a piece of memory.
     memories: HashMap<String, Vec<usize>>,
     time: usize,
 }
 
 impl Books {
-    fn write(&mut self, texture: usize, source: Source, part: Part) {
+    fn write(&mut self, texture: usize, source: Source, part: Part, frame: u64) {
         self.time += 1;
         let time = self.time;
-        self.events[texture].push(Event { source, part, time });
+        self.events[texture].push(Event {
+            source,
+            part,
+            time,
+            frame,
+        });
+    }
+
+    /// "All mips" and "all layers" are those that the file names.
+    fn all_of(&self, texture: usize, part: Part) -> Vec<Part> {
+        let [mips, layers] = &self.named[texture];
+        let each = |one: Option<u32>, all: &BTreeSet<u32>| match one {
+            None if !all.is_empty() => all.iter().copied().map(Some).collect(),
+            one => vec![one],
+        };
+        let layers = each(part.layer, layers);
+        let mips = each(part.mip, mips).into_iter();
+        let part = |mip, layer| Part { mip, layer, ..part };
+        mips.flat_map(|mip| layers.iter().map(move |layer| part(mip, *layer)))
+            .collect()
     }
 
     /// Finds what is in a part of a texture. `before` leaves out what was written in this frame
@@ -358,14 +399,12 @@ impl Books {
         passes: &[Pass],
         texture: usize,
         part: Part,
-        before: Option<u64>,
+        (frame, before): (u64, Option<u64>),
     ) -> Inputs {
         let size = textures[texture].size;
-        let mut left = vec![part];
-        // A part of what is left was written, but not how much of it is known: "all mips" are
-        // those that the file knows.
-        let mut touched = Vec::new();
+        let mut left = self.all_of(texture, part);
         let (mut sources, mut oldest) = (Vec::new(), usize::MAX);
+        let mut missing = None;
         // The parts of the newer writes. A write to one layer leaves a read of all layers open, but
         // it hides the older writes to the same layer.
         let mut newer: Vec<Part> = Vec::new();
@@ -384,9 +423,8 @@ impl Books {
             newer.push(event.part);
             let (mut rest, mut used) = (Vec::new(), false);
             for part in left {
-                let (mip, all_mips) = index(event.part.mip, part.mip);
-                let (layer, all_layers) = index(event.part.layer, part.layer);
-                let all = all_mips && all_layers;
+                let mip = index(event.part.mip, part.mip).0;
+                let layer = index(event.part.layer, part.layer).0;
                 let cut = match (part.area(size), event.part.rect) {
                     (_, None) => Some(Vec::new()),
                     (Some(area), Some(rect)) => without(area, rect),
@@ -398,31 +436,28 @@ impl Books {
                     continue;
                 };
                 used = true;
-                if all {
-                    let area = |rect| Part {
-                        rect: Some(rect),
-                        ..part
-                    };
-                    rest.extend(cut.into_iter().map(area));
-                } else {
-                    if cut.is_empty() {
-                        touched.push(part);
-                    }
-                    rest.push(part);
-                }
+                let area = |rect| Part {
+                    rect: Some(rect),
+                    ..part
+                };
+                rest.extend(cut.into_iter().map(area));
             }
             left = rest;
             if used {
                 sources.push(event.source);
                 oldest = event.time;
+                // Whatever changed it in a frame that is not there is not known.
+                let mut between = self.missing.iter().rev();
+                let between = between.find(|[from, to]| event.frame < *from && *to < frame);
+                missing = missing.or(between.copied().filter(|_| self.changes[texture]));
             }
         }
         sources.reverse();
-        let described = left.iter().all(|part| touched.contains(part));
         Inputs {
             overwritten: self.overwritten(textures, texture, oldest),
-            described,
+            described: left.is_empty() && missing.is_none(),
             sources,
+            missing,
         }
     }
 
@@ -444,6 +479,19 @@ impl Books {
     }
 }
 
+impl Inputs {
+    /// `frame 101 is missing`
+    pub fn missing_words(&self) -> Option<String> {
+        self.missing.map(|[from, to]| {
+            if from == to {
+                format!("frame {from} is missing")
+            } else {
+                format!("the frames {from} to {to} are missing")
+            }
+        })
+    }
+}
+
 /// Collects what the lines say.
 #[derive(Default)]
 struct Reader {
@@ -454,6 +502,7 @@ struct Reader {
     outside: Vec<Outside>,
     passes: Vec<Pass>,
     frame: u64,
+    numbered: bool,
     number: usize,
 }
 
@@ -520,6 +569,7 @@ impl Reader {
     }
 
     fn pass(&mut self, kind: Kind, line: Line) -> Result<(), String> {
+        self.numbered |= line.frame.is_some();
         let frame = line.frame.unwrap_or(self.frame);
         if frame < self.frame && !self.passes.is_empty() {
             return Err(format!(
@@ -553,6 +603,7 @@ impl Reader {
         self.order.push(Source::Pass(self.passes.len(), 0));
         self.passes.push(Pass {
             frame,
+            numbered: self.numbered,
             number: self.number,
             kind,
             name: line.name.map(one_line),
@@ -609,9 +660,10 @@ impl Reader {
 
 impl Reader {
     /// Brings all parts to one form: what means all of a texture is no part. "All mips" and mip 0
-    /// are the same if the file never speaks of another mip.
-    fn one_form(&mut self) {
-        let mut several = vec![[false; 2]; self.textures.len()];
+    /// are the same if the file never speaks of another mip. The result is the mips and layers of
+    /// each texture that has several.
+    fn one_form(&mut self) -> Vec<[BTreeSet<u32>; 2]> {
+        let mut named = vec![[BTreeSet::new(), BTreeSet::new()]; self.textures.len()];
         let mut parts: Vec<(usize, &mut Part)> = Vec::new();
         for pass in &mut self.passes {
             let reads = pass.reads.iter_mut();
@@ -622,8 +674,13 @@ impl Reader {
         let outside = self.outside.iter_mut();
         parts.extend(outside.map(|outside| (outside.texture, &mut outside.part)));
         for (texture, part) in &parts {
-            several[*texture][0] |= part.mip.is_some_and(|mip| mip > 0);
-            several[*texture][1] |= part.layer.is_some_and(|layer| layer > 0);
+            named[*texture][0].extend(part.mip);
+            named[*texture][1].extend(part.layer);
+        }
+        for all in named.iter_mut().flatten() {
+            if all.last() == Some(&0) {
+                all.clear();
+            }
         }
         for (texture, part) in parts {
             let level = part.level(self.textures[texture].size);
@@ -634,15 +691,31 @@ impl Reader {
             {
                 part.rect = None;
             }
-            part.mip = part.mip.filter(|_| several[texture][0]);
-            part.layer = part.layer.filter(|_| several[texture][1]);
+            part.mip = part.mip.filter(|_| !named[texture][0].is_empty());
+            part.layer = part.layer.filter(|_| !named[texture][1].is_empty());
         }
+        named
     }
 
     /// Finds out what every read depends on.
-    fn follow(&mut self) {
-        let mut books = Books::default();
+    fn follow(&mut self, named: Vec<[BTreeSet<u32>; 2]>) {
+        let mut books = Books {
+            changes: vec![false; self.textures.len()],
+            named,
+            ..Books::default()
+        };
         books.events.resize_with(self.textures.len(), Vec::new);
+        for write in self.passes.iter().flat_map(|pass| &pass.writes) {
+            books.changes[write.texture] = true;
+        }
+        for two in self.passes.windows(2) {
+            let [from, to] = [two[0].frame.saturating_add(1), two[1].frame];
+            if from < to && two[0].numbered {
+                books.missing.push([from, to - 1]);
+            }
+        }
+        // What comes from outside belongs to the frame of the next pass.
+        let mut next = 0;
         for (number, texture) in self.textures.iter().enumerate() {
             if let Some(place) = &texture.place {
                 let all = books.memories.entry(place.memory.clone()).or_default();
@@ -653,14 +726,19 @@ impl Reader {
             let Source::Pass(number, _) = *step else {
                 if let Source::Outside(number) = step {
                     let outside = &self.outside[*number];
-                    books.write(outside.texture, *step, outside.part);
+                    let frame = self.passes.get(next).map_or(u64::MAX, |pass| pass.frame);
+                    let before = books.events[outside.texture].last();
+                    books.changes[outside.texture] |= before.is_some_and(|e| e.frame != frame);
+                    books.write(outside.texture, *step, outside.part, frame);
                 }
                 continue;
             };
-            let find = |texture: usize, part: Part, before| {
-                books.find(&self.textures, &self.passes, texture, part, before)
-            };
+            next = number + 1;
             let pass = &self.passes[number];
+            let find = |texture: usize, part: Part, before| {
+                let when = (pass.frame, before);
+                books.find(&self.textures, &self.passes, texture, part, when)
+            };
             let reads = pass.reads.iter().map(|read| {
                 let before = read.last_frame.then_some(pass.frame);
                 let find = |texture| find(texture, read.part, before);
@@ -675,7 +753,12 @@ impl Reader {
             }
             for (i, (write, old)) in pass.writes.iter_mut().zip(old).enumerate() {
                 write.old = old;
-                books.write(write.texture, Source::Pass(number, i), write.part);
+                books.write(
+                    write.texture,
+                    Source::Pass(number, i),
+                    write.part,
+                    pass.frame,
+                );
             }
         }
     }
@@ -734,8 +817,8 @@ impl Frames {
         if reader.passes.is_empty() {
             return Err("there are no passes".to_owned());
         }
-        reader.one_form();
-        reader.follow();
+        let named = reader.one_form();
+        reader.follow(named);
         let short = file.rsplit(['/', '\\']).next().unwrap_or(file);
         let short = short.strip_suffix(".jsonl").unwrap_or(short);
         Ok(Self {

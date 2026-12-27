@@ -14,6 +14,8 @@ use std::collections::{BTreeMap, BTreeSet};
 const WORSE: f64 = 3.0;
 /// So many outputs or reads are asked for at once.
 const NEXT: usize = 4;
+/// An output with no more pixels than this can jump, as a focus or a threshold does.
+const FEW_PIXELS: u64 = 16;
 /// If so many beginnings differ, and half of all, it is another scene.
 const BEGINNINGS: usize = 3;
 /// The report shows so many figures of each content.
@@ -26,13 +28,35 @@ struct Unit {
     turns: bool,
 }
 
+/// Why the output of a pass has other bytes.
+#[derive(Clone)]
+enum Bytes {
+    /// It has another size or format, or comes from something that has.
+    Shape,
+    /// They begin here, in these words.
+    Since(String),
+}
+
+/// What earlier frames left behind, by the numbers of the nodes.
+#[derive(Default)]
+struct Past {
+    /// Loops that were named already.
+    began: BTreeSet<usize>,
+    /// Passes whose output has other bytes.
+    bytes: BTreeMap<usize, Bytes>,
+}
+
 /// What came out for a unit.
 #[derive(Default)]
 struct Verdict {
     bad: bool,
     begins: bool,
-    /// The bytes differ, although all known inputs are equal and no figure differs.
-    odd: bool,
+    /// The first pass or content on the way that has other bytes.
+    bytes: Option<Bytes>,
+    /// That is a doubt.
+    since: bool,
+    /// All that read it are equal, so it does not matter for the picture.
+    harmless: bool,
     /// A pass that is missing on one side, and causes this.
     instead: Option<usize>,
     /// A known input differs.
@@ -97,9 +121,9 @@ pub fn compare(a: &Frames, b: &Frames, options: &Options) -> Result<Comparison, 
         exact: false,
         first: 0,
         contents: BTreeMap::new(),
-        other_number: pairs[0][0] != pairs[0][1],
+        other_number: false,
     };
-    let (mut reports, mut began) = (Vec::new(), BTreeSet::new());
+    let (mut reports, mut past) = (Vec::new(), Past::default());
     let (mut matched, mut all) = (0, 0);
     for pair in pairs {
         let passes = [0, 1].map(|side| frames[side][&pair[side]].as_slice());
@@ -117,7 +141,9 @@ pub fn compare(a: &Frames, b: &Frames, options: &Options) -> Result<Comparison, 
         }
         all += passes[0].len().min(passes[1].len());
         frame.exact = frame.is_exact();
-        let mut report = judge(&mut frame, passes, options, &mut began);
+        let numbered = |side: usize| passes[side].iter().all(|p| sides[side].passes[*p].numbered);
+        frame.other_number = pair[0] != pair[1] || !numbered(0) || !numbered(1);
+        let mut report = judge(&mut frame, passes, options, &mut past);
         report.frame = pair;
         reports.push(report);
     }
@@ -215,6 +241,8 @@ struct Judge<'a, 'b> {
     units: Vec<Unit>,
     /// The unit of each node.
     unit_of: Vec<usize>,
+    /// The nodes of this frame that read what each node writes.
+    read_by: Vec<BTreeSet<usize>>,
     /// The largest difference that is known in or before each unit, and where.
     trouble: Vec<(f64, usize)>,
 }
@@ -223,7 +251,7 @@ fn judge(
     frame: &mut Frame<'_>,
     passes: [&[usize]; 2],
     options: &Options,
-    began: &mut BTreeSet<usize>,
+    past: &mut Past,
 ) -> FrameReport {
     let first = frame.first;
     let nodes = first..frame.nodes.len();
@@ -239,7 +267,15 @@ fn judge(
     for (i, unit) in units.iter().enumerate() {
         unit.nodes.iter().for_each(|n| unit_of[n - first] = i);
     }
+    let mut read_by = vec![BTreeSet::new(); facts.len()];
+    for (i, facts) in facts.iter().enumerate() {
+        let from = facts.inputs.iter().flat_map(|input| &input.from);
+        for from in from.filter(|from| **from >= first && **from != first + i) {
+            read_by[from - first].insert(first + i);
+        }
+    }
     let mut all = Judge {
+        read_by,
         frame,
         facts,
         units,
@@ -248,7 +284,11 @@ fn judge(
     };
     let mut verdicts: Vec<Verdict> = Vec::new();
     for i in 0..all.units.len() {
-        let verdict = all.unit(i, &verdicts, began);
+        let verdict = all.unit(i, past);
+        if let Some(bytes) = &verdict.bytes {
+            let nodes = all.units[i].nodes.iter();
+            past.bytes.extend(nodes.map(|n| (*n, bytes.clone())));
+        }
         verdicts.push(verdict);
     }
     let mut report = FrameReport::default();
@@ -287,7 +327,7 @@ fn judge(
         });
         if !clear && known && complete && good && !verdict.explained {
             report.beginnings[0] += 1;
-            report.beginnings[1] += usize::from(verdict.bad);
+            report.beginnings[1] += usize::from(verdict.bad && !verdict.harmless);
         }
     }
     let [beginnings, bad] = report.beginnings;
@@ -304,7 +344,7 @@ fn judge(
         all.findings(&verdicts, &mut report);
         for (unit, verdict) in all.units.iter().zip(&verdicts) {
             if verdict.begins && unit.turns {
-                began.extend(&unit.nodes);
+                past.began.extend(&unit.nodes);
             }
         }
     }
@@ -353,7 +393,47 @@ impl Judge<'_, '_> {
             && input.from.iter().all(|n| began.contains(n))
     }
 
-    fn unit(&mut self, number: usize, verdicts: &[Verdict], began: &BTreeSet<usize>) -> Verdict {
+    /// Where the other bytes of some inputs come from.
+    fn bytes(&self, inputs: &[&Input], past: &Past) -> Option<Bytes> {
+        let mut found = None;
+        for input in inputs
+            .iter()
+            .filter(|input| !matches!(input.state, State::Equal))
+        {
+            let outside = input
+                .outside
+                .iter()
+                .filter(|(_, state)| state.other_bytes());
+            let outside = outside.map(|(number, _)| {
+                Bytes::Since(format!("{} from outside", self.frame.outside_name(*number)))
+            });
+            let from = input.from.iter().filter_map(|n| past.bytes.get(n).cloned());
+            for bytes in outside.chain(from) {
+                if matches!(bytes, Bytes::Since(_)) {
+                    return Some(bytes);
+                }
+                found = Some(bytes);
+            }
+        }
+        found
+    }
+
+    /// The nodes of this frame that read what these write, and whether all of them are known to
+    /// leave the same bytes as in A.
+    fn readers(&self, unit: &Unit) -> (Vec<usize>, bool) {
+        let all = unit
+            .nodes
+            .iter()
+            .flat_map(|n| &self.read_by[n - self.frame.first]);
+        let all: BTreeSet<usize> = all.copied().collect();
+        let readers = all.into_iter().filter(|n| !unit.nodes.contains(n));
+        let readers: Vec<usize> = readers.collect();
+        let equal = readers.iter().all(|n| self.facts(*n).equal());
+        let equal = equal && !readers.is_empty();
+        (readers, equal)
+    }
+
+    fn unit(&mut self, number: usize, past: &Past) -> Verdict {
         let unit = &self.units[number];
         let mut verdict = Verdict::default();
         let mut doubts = Vec::new();
@@ -380,11 +460,11 @@ impl Judge<'_, '_> {
         } else {
             worst
         };
-        let odd = before.iter().find(|u| verdicts[**u].odd);
         // The inputs.
         let inputs = self.entering(unit).into_iter();
         let (own, inputs): (Vec<_>, Vec<_>) =
-            inputs.partition(|input| self.began_there(unit, input, began));
+            inputs.partition(|input| self.began_there(unit, input, &past.began));
+        let bytes_before = self.bytes(&inputs, past);
         let place = |input: &Input| format!("{} ({})", input.slot, input.texture);
         let (mut equal, mut most, mut not_finite, mut one_colour, mut dots) =
             (true, 0.0, 0.0, false, false);
@@ -412,6 +492,11 @@ impl Judge<'_, '_> {
                     place(input)
                 ),
                 (Some(doubt), _) => format!("{}: {doubt}", place(input)),
+                (None, State::Few(_)) if input.whole => format!(
+                    "{} is a buffer or has whole numbers, and only an equal hash shows that it is \
+                     the same",
+                    place(input)
+                ),
                 (None, State::Few(_)) if input.state.other_bytes() => format!(
                     "{} has other bytes, and nobody knows how much it differs",
                     place(input)
@@ -430,7 +515,14 @@ impl Judge<'_, '_> {
             });
         }
         for node in &unit.nodes {
-            if !self.frame.nodes[*node].certain {
+            if self.frame.nodes[*node].crossed {
+                let readers = self.readers(unit).0;
+                let readers = readers.iter().take(2).map(|n| self.words(*n));
+                doubts.push(format!(
+                    "another pass of A fits better. Perhaps {} binds what they write in another order",
+                    readers.collect::<Vec<_>>().join(" or ")
+                ));
+            } else if !self.frame.nodes[*node].certain {
                 doubts.push("it is not certain that these passes belong together".to_owned());
             }
             for (side, complete) in ["A", "B"].iter().zip(self.facts(*node).complete) {
@@ -454,12 +546,9 @@ impl Judge<'_, '_> {
                 doubts.push("the two do not have the same number of outputs".to_owned());
             }
         }
-        if let Some(other) = odd {
-            let node = self.units[*other].nodes[0];
-            doubts.push(format!(
-                "the bytes differ already since {}",
-                self.words(node)
-            ));
+        if let (Some(Bytes::Since(first)), false) = (&bytes_before, verdict.explained) {
+            verdict.since = true;
+            doubts.push(format!("the bytes differ already since {first}"));
         } else if worst.0 > QUIET && !verdict.explained {
             let node = self.units[worst.1].nodes[0];
             doubts.push(format!(
@@ -475,6 +564,29 @@ impl Judge<'_, '_> {
                 "an input differs by {most:.1} of the tolerance, and this pass may have made that larger"
             ));
         }
+        let (readers, unharmed) = self.readers(unit);
+        if verdict.bad && !equal && outputs().any(|facts| facts.can_jump(FEW_PIXELS)) {
+            doubts.push(
+                "an output with one value can jump if an input differs a little, such as a \
+                 threshold or a focus"
+                    .to_owned(),
+            );
+        }
+        verdict.harmless = verdict.bad && unharmed;
+        if verdict.harmless {
+            doubts.push("all that read this leave the same bytes as in A".to_owned());
+        } else if moved && !outputs().any(|facts| facts.differs()) {
+            let knows = |n: &usize| {
+                self.pair(*n)
+                    .is_none_or(|(a, b)| a.constants != b.constants)
+            };
+            if let Some(reader) = readers.iter().find(|n| knows(n)) {
+                doubts.push(format!(
+                    "{} has other constants, too, and may know the other place",
+                    self.words(*reader)
+                ));
+            }
+        }
         doubts.dedup();
         // The verdict.
         let certain = doubts.is_empty() && !verdict.explained;
@@ -486,10 +598,21 @@ impl Judge<'_, '_> {
         });
         let bytes = same && equal && output.other_bytes();
         let built = self.frame.repeats() && pairs().flatten().all(|(a, b)| same_built(a, b));
-        verdict.odd = odd.is_some() || bytes && built && ratio <= 1.0;
+        let shape = || outputs().any(Facts::other_shape);
+        verdict.bytes = match bytes_before {
+            Some(bytes) => Some(bytes),
+            None if output.other_bytes() || outputs().any(Facts::other_bytes) => {
+                Some(Bytes::Since(self.since(unit.nodes[0])))
+            }
+            None => shape().then_some(Bytes::Shape),
+        };
         if certain && verdict.bad && loud {
             verdict.begins = true;
-            verdict.why = if moved {
+            verdict.why = if verdict.instead.is_some() {
+                "only one side has the first of these passes. It gets the right content, and leaves \
+                 another one than the second pass reads in the other file. One of the two is wrong"
+                    .to_owned()
+            } else if moved {
                 "no input shows a difference, but the output goes to another place".to_owned()
             } else if own.iter().any(|input| !input.state.clean()) {
                 "no input shows a difference but what it left itself in the last frame, where it \
@@ -549,8 +672,19 @@ impl Judge<'_, '_> {
             (verdict.class, verdict.why) = (class, why);
         }
         verdict.doubts = doubts;
-        self.trouble.push(trouble);
+        // Nothing gets through a pass that leaves the same bytes.
+        let equal = outputs().all(Facts::equal);
+        self.trouble
+            .push(if equal { (0.0, number) } else { trouble });
         verdict
+    }
+
+    /// Like [`Self::words`], with the number of the frame, as later frames say it, too.
+    fn since(&self, node: usize) -> String {
+        let one = &self.frame.nodes[node];
+        let side = usize::from(one.a.is_empty());
+        let frame = self.frame.pass(side, one.side(side)[0]).frame;
+        format!("{} of frame {frame}", self.words(node))
     }
 
     fn words(&self, node: usize) -> String {
@@ -585,6 +719,7 @@ impl Judge<'_, '_> {
                 {
                     words.push(format!("{p} and {q}"));
                 }
+                words.extend(self.frame.other_part(x, y));
                 let text = format!("{}: {}", self.frame.texture(0, x.texture), words.join(", "));
                 if !words.is_empty() && !all.contains(&text) {
                     all.push(text);
@@ -670,7 +805,8 @@ impl Judge<'_, '_> {
         let mut nodes = unit.nodes.clone();
         let what = match verdict.instead {
             Some(node) if verdict.begins => {
-                nodes = vec![node];
+                // Nobody knows which of the two is wrong.
+                nodes.insert(0, node);
                 What::Missing
             }
             _ if unit.turns && nodes.len() > 1 => What::Loop,
@@ -706,9 +842,18 @@ impl Judge<'_, '_> {
                 format!("{}, from {}", input.texture, from.join(" and "))
             }
         };
-        let inputs = inputs
-            .iter()
-            .map(|input| compared(input.slot.clone(), from(input), &input.state));
+        let inputs = inputs.iter().map(|input| {
+            let shown = input.shown.as_ref().filter(|_| input.wired.is_some());
+            let mut one = compared(
+                input.slot.clone(),
+                from(input),
+                shown.unwrap_or(&input.state),
+            );
+            if matches!(shown, Some(State::Unknown)) {
+                one.state = "not compared";
+            }
+            one
+        });
         let outputs = unit.nodes.iter().flat_map(|n| {
             let name = if unit.nodes.len() > 1 {
                 format!("{}, ", self.words(*n))
@@ -843,6 +988,7 @@ fn compared(slot: String, texture: String, state: &State) -> Compared {
             State::Unknown => "not known",
         },
         texture,
+        other_bytes: state.other_bytes(),
         ratio,
         figures: figures.unwrap_or_default(),
         area: diff.and_then(|diff| diff.area),
@@ -906,8 +1052,16 @@ impl Judge<'_, '_> {
                         *limit = (*limit).max(place);
                     }
                 }
-                let inputs = facts.inputs.iter().filter(|input| !input.state.clean());
-                for input in inputs.filter(|input| !one || sure(input)) {
+                // Where the bytes differ already, a figure clears nothing.
+                let clean =
+                    |state: &State| state.clean() && !(verdict.since && state.other_bytes());
+                let good = |facts: &Facts| facts.good() && !(verdict.since && facts.other_bytes());
+                let inputs = facts
+                    .inputs
+                    .iter()
+                    .filter(|input| !clean(&input.state) || input.saw_other);
+                // What it saw there is wrong, whatever the files say about those who wrote it.
+                for input in inputs.filter(|input| !one || sure(input) || input.saw_other) {
                     let turns = input.back.iter();
                     let turns =
                         turns.filter(|n| self.unit_of[**n - first] == self.unit_of[at - first]);
@@ -918,7 +1072,7 @@ impl Judge<'_, '_> {
                     for from in from.chain(turns) {
                         let facts = self.facts(*from);
                         bad_before |= facts.bad() && *from != node && !input.back.contains(from);
-                        if !facts.good() && seen.insert(*from) {
+                        if (input.saw_other || !good(facts)) && seen.insert(*from) {
                             way.push(*from);
                         }
                     }
@@ -1100,6 +1254,25 @@ impl Judge<'_, '_> {
             "output is not known on both sides, or only a few of its figures",
             "outputs are not known on both sides, or only a few of their figures",
         );
+        let nodes = self.frame.first..self.frame.nodes.len();
+        let quiet = |n: &usize| {
+            let outputs = self.facts(*n).outputs.iter();
+            let quiet = outputs.filter(|o| o.state.other_bytes() && !o.state.differs());
+            quiet.count()
+        };
+        if let Some(first) = nodes.clone().find(|n| quiet(n) > 0) {
+            let count = nodes.map(|n| quiet(&n)).sum::<usize>();
+            let first = self.words(first);
+            let (one, many) = (
+                format!(
+                    "output has other bytes, but no difference was seen. The first one is that of {first}"
+                ),
+                format!(
+                    "outputs have other bytes, but no difference was seen. The first one is that of {first}"
+                ),
+            );
+            add(count, &one, &many);
+        }
         let unclear = self.facts.iter().flat_map(|facts| &facts.outputs);
         let unclear = unclear.filter(|output| output.unclear).count();
         add(

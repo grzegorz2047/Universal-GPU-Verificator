@@ -59,7 +59,10 @@ pub fn check(frames: &Frames) -> Check {
             } else {
                 "only a part was written"
             };
-            let mut what = format!("{some}, and it is not listed as coming from outside");
+            let mut what = match read.inputs.missing_words() {
+                Some(missing) => format!("{missing}, and may have changed it"),
+                None => format!("{some}, and it is not listed as coming from outside"),
+            };
             if read.last_frame {
                 what += ". It is from an earlier frame, which may be before the file begins";
             }
