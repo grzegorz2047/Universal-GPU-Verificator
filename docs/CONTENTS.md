@@ -1,7 +1,5 @@
 # Does a texture hold the right data when it is read?
 
-**Draft of the design. Nothing of it is written yet.**
-
 ```bash
 ugv contents check run.jsonl
 ```
@@ -15,10 +13,37 @@ themselves what to send, and when. There is one rule:
 Two textures may lie on the same range. As long as nobody reads a level, it may be missing, old or
 overwritten. The checker never asks which texture owns a range.
 
+## A first recording
+
+This is the least that finds a level that never arrived, and one that is old:
+
+```json
+{"ugv_contents":1,"contains":["textures","writes","fills","gpu-writes","submissions"]}
+{"type":"texture","id":1,"levels":[[0,65536],[65536,16384]]}
+{"type":"written","start":0,"bytes":81920}
+{"type":"filled","texture":1,"levels":[1,1],"from":"memory","queue":0}
+{"type":"read","texture":1,"levels":[0,1],"queue":0}
+{"type":"submitted","queue":0,"submission":1}
+{"type":"end","records":5}
+```
+
+Level 0 never arrived. So a program needs five types: `texture`, `written`, `filled`, `read` and
+`submitted`. Three more are needed if they apply to it:
+
+* `hash`, if it knows only that a page was written, and not whether these bytes changed. Without it, such a
+  program finds what never arrived, but an old level stays an open case. It is enough to record the hash
+  that it computes anyway to decide whether to send a level again.
+* `gpu-written`, if the application's work on the GPU writes to textures.
+* `discarded`, if command lists are thrown away.
+
+List a kind in `contains` if you record all of it, **also if there is none in your program**. Without
+`gpu-writes`, for example, any level could have been drawn, and nothing is certain.
+
 ## The file
 
 One JSON object per line, in the order in which things happened. An unknown key or type is an error.
-Names that [`FORMAT.md`](FORMAT.md) has as well mean the same here. A complete example:
+Names that [`FORMAT.md`](FORMAT.md) has as well mean the same here. Any record can have a time `t`, which
+is not used. A complete example:
 
 ```json
 {"ugv_contents":1,"name":"example","contains":["textures","writes","fills","gpu-writes","write-backs","reads","submissions","waits","fences"]}
@@ -45,18 +70,20 @@ Names that [`FORMAT.md`](FORMAT.md) has as well mean the same here. A complete e
 The sign lies on level 0 of the wall, which nobody reads. That is fine. Level 1 is old:
 
 ```text
+example: 2 textures, 4 levels
+
 RULES
   arrived          kept
   up-to-date       BROKEN, 1 read
   not-overwritten  kept
 
 FAULTS
-  1. texture 1 "wall", level 1: old since line 14. 1 read, 1 level
-       line  4  filled from memory, queue 1, submission 1. This is what the level holds
-       line 13  decided: ended, because another texture lies on it (texture 2 "sign")
-       line 14  the application wrote all 16384 bytes of it. No upload after that
-       line 15  decided: left-out, because the texture has ended
-       line 16  read by queue 0, submission 2
+  1. texture 1 "wall", level 1: old since line 14. 1 read of 1 level
+       line   4  filled from memory, queue 1, submission 1. This is what the level holds
+       line  13  decided: ended, because another texture lies on it (texture 2 "sign")
+       line  14  the application wrote all 16384 bytes of it. No upload brought this state
+       line  15  decided: left-out, because the texture has ended
+       line  16  read by queue 0, submission 2
 
 5 levels were read: 4 right, 1 wrong, 0 open
 ```
@@ -75,8 +102,9 @@ level is meant. `"part":"some"` means that nobody knows which part. `list` may b
 | `released` | `id` | It is gone. The `id` can be used again |
 | `written` | `start`, `bytes` | The application's processor wrote there |
 | | `zeros`?, `possible`? | It wrote only zeros. Perhaps nothing changed, or only a part: for example, only the page is known |
-| `hash` | `start`, `bytes`, `hash` | The bytes that are there now have this hash. Equal hashes of a range are equal bytes, so writing the same again makes nothing old |
-| `staged` | `stage`, `start`, `bytes` | The program copied the application's memory into a buffer of its own, for a later upload |
+| | `queue`?, `list`? | Not the processor wrote there, but work on the GPU, straight into the memory: [see below](#work-that-writes-into-the-memory-itself) |
+| `hash` | `start`, `bytes`, `hash`, `zeros`? | The bytes that are there now have this hash, and all of them are zero, or not: [see below](#hashes). With `zeros`, `hash` may be missing |
+| `staged` | `stage`, `start`, `bytes` | The program copied the application's memory into a buffer of its own, for a later upload. `stage` is any number that you give to this copy |
 | `filled` | `texture`, `levels`, `part`?, `queue`, `list`?, `from` | **The program** gives a level its content. `from` is `"memory"` (read at this line), `"memory-when-run"` (the GPU reads it itself), `{"stage":7}`, `"zeros"`, `"nothing"` (new memory, old content lost) or `{"texture":2,"level":0,"part":[0,4096]}` |
 | `gpu-written` | the same; `from`? | **The application's** work on the GPU writes a level. With `from`, it is a copy or a clear, and a copy is also a certain read of its source |
 | `read` | `texture`, `levels`, `part`?, `queue`, `list`? | Work that certainly uses these levels |
@@ -89,6 +117,11 @@ level is meant. `"part":"some"` means that nobody knows which part. `list` may b
 
 A copy moves bytes unchanged. If it does not, because the two textures see memory in different ways,
 it says `"converts":true`.
+
+`stage` is a name for the data, not for the buffer. It may be used again: a `filled` gets what was `staged`
+last with this number **before its own line**, and a later `staged` does not change it, even if the
+upload has not run yet. If your program really overwrites the buffer too early, that is a mistake in the use of
+that buffer, which `ugv judge` looks for. The same is true for `read-back` and `written-back`.
 
 ## What a level holds, and what it should hold
 
@@ -110,17 +143,49 @@ If the two are equal in every piece, the level is right. If not, the rule that i
 | `up-to-date` | holds an earlier state; the report names the first write that is missing |
 | `not-overwritten` | held the right state, and something was written over it |
 
+A level that holds nothing, or only zeros that the program itself put there, has not `arrived` as soon as
+its range was written, **perhaps** written, or has a `hash`: whatever is there, it was not sent. For such
+zeros, that needs to be known a little better, because the application may have written zeros, too. If its
+writes are only possible, a `hash` with `"zeros":false` makes it a fault, one with `true` makes it right, and
+without any it is open.
+
+A write by the GPU counts as new bytes. If the work that wrote them had read something wrong, the report names
+that read, and not all that follows from it.
+
 The report also looks for the upload that should have been: none, thrown away with its list, never
 submitted, or run only after the read. Reads with the same rule, the same such reason and the same
 decision are one entry with counts; without a decision, there is one entry for each texture.
+
+### Hashes
+
+A write that is only `possible` makes a level that was sent before neither right nor old, but open. A
+`hash` settles that, if there was another one for the same range before, with the state that was sent:
+
+* **An equal hash** undoes all that was written to the range since then, also writes that were
+  not called possible. The level is right again.
+* **Another hash** makes it certain that something changed. All levels whose range includes that of the
+  hash, and that hold the earlier state, are old.
+* If a range had the same bytes twice and something else in between, a level that holds what was there
+  in between is open, unless that state has a hash as well.
+
+Record the hash right after computing it. A hash of a larger range than the level says nothing if it
+differs. Hashes of two different ranges are compared, too, if a copy moved bytes from one to the other.
+
+### Work that writes into the memory itself
+
+A job on the GPU can write straight into the application's memory, and textures are sent from there afterwards.
+This is a `written` with a `queue` and, if you have any, a `list`. It happens when that work runs, and is ordered
+like all other work on the GPU. An upload for which the **processor** reads the memory sees it only after a
+`fence-completed` that shows it finished. If the work was submitted and there was no fence yet, nobody knows, and
+the case is open. The same goes if the processor writes there before the fence.
 
 ## What comes first
 
 The **line** decides between the application's processor and anything else: a write counts for a read,
 an upload or a write by the GPU if its line comes before theirs. So write a `read` where the
 application asks for the work. A program that records lists long before it submits them
-puts `"moment":"submitted"` into the first line: then the line of the `submitted` counts for reads.
-That is always so if a list is submitted again.
+puts `"moment":"submitted"` into the first line: then the line of the `submitted` counts for reads
+and for writes by the GPU. That is always so if a list is submitted again.
 
 Between two pieces of work on the **GPU**, the line does not count. One runs before the other only if
 
@@ -134,15 +199,20 @@ known, and the checker takes every write that could be the last one before the r
 
 ## Fault, right or open
 
-A read is a **fault** only if the level is wrong in every reading of the file, and **right** only if it
-is right in all of them. Anything else is an **open case**, counted by its reason:
+For each piece of a level, the checker keeps the **set of names** that it may hold, and the set that it
+should hold. The piece is wrong only if the two sets have nothing in common, and right only if both are the
+same single name. A level is a **fault** if one piece is wrong, and **right** if all are. Anything else is an
+**open case**, counted by its reason. Links between pieces, or between the two sets, are not followed:
+"either both are new, or both are old" is open, although it is right in both cases. This can only turn a
+fault or a right level into an open case, never the other way round. The reasons:
 
 * the read is only `possible`, and the level would be wrong;
 * the order of two queues is not known, or the lines and the queues contradict each other about which of
   two writes came last, and it matters;
-* a write is only `possible`, or touches a part of a `loose` range, and no `hash` settles it;
+* a write is only `possible`, and no `hash` settles it;
+* the level is `loose`, and not all pieces of its range are wrong. The others could be the level;
 * `"part":"some"`, if the wrong bytes could lie in this part or outside it. If an old upload replaces the
-  whole level afterwards, that is a fault, wherever the part was;
+  whole level after a write by the GPU, that is a fault, wherever the part was;
 * the GPU reads the application's memory itself, and it is written before the fence;
 * the level holds a **newer** state than the one in the line of the read;
 * the content comes from before the recording or from a copy that converts, or the application never
@@ -154,12 +224,16 @@ is right in all of them. Anything else is an **open case**, counted by its reaso
 |---|---|
 | `textures` | records with an unknown `id` are counted and not checked. Otherwise they are an error |
 | `writes`, `fills`, `gpu-writes`, `submissions` | all three rules are `SKIPPED`, with this reason. What looks wrong is open |
-| `write-backs` | an upload over something that the GPU wrote is open |
+| `write-backs` | an upload from a range that the GPU wrote before is open |
 | `waits`, `fences` | with several queues, more orders stay unknown, and so more cases are open |
 | `reads` | what is recorded is checked; the report says that there were more reads |
+| `reads` or `write-backs`, and a list is submitted twice | it could be a new list with the same number, so all three rules are `SKIPPED`. Use each number once, or write `discarded` before a new list |
 
-If records were `dropped`, everything counts as missing. If the last line is cut off or `end` is
-missing, that is a warning, and all lines before it count.
+If records were `dropped`, or if `end` gives another number of records than there are, everything counts as
+missing. If the last line is cut off or `end` is missing, that is a warning, and all lines before it count.
+
+The exit status is 0 if no rule was broken, 1 if one was, and 2 if the file is refused. Look for `SKIPPED`
+and for the open cases: 0 says nothing about them.
 
 ## What part 2 will add
 

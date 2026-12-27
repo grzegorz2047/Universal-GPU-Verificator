@@ -51,6 +51,10 @@ If a picture is wrong, `ugv frames compare` finds the pass that broke it first. 
 description of what each pass read and wrote, from a good frame and a bad one, and the good one
 may come from another machine: [`docs/FRAMES.md`](docs/FRAMES.md).
 
+If textures are old, black or belong to something else, `ugv contents check` finds the reads that got
+the wrong data, and what should have been uploaded. It needs a recording of what was written, uploaded
+and read: [`docs/CONTENTS.md`](docs/CONTENTS.md).
+
 Some mistakes show only if one thread is held up at the wrong moment. `ugv explore` looks for
 them, shows step by step what happened, and writes a file that repeats it each time:
 [`docs/EXPLORE.md`](docs/EXPLORE.md).
@@ -75,6 +79,7 @@ some are submitted twice. Choose with `--workload`; `calibrate` uses both.
 | `runs forecast RUN...` | says where the budget of a run goes and when it is used up; replays nothing |
 | `frames compare GOOD BAD` | says in which pass a bad frame begins to differ from a good one; draws nothing |
 | `frames check FILE` | lists what is odd in one frame, such as NaN |
+| `contents check FILE` | says which reads of a texture level got old, foreign or no data, and why |
 | `explore [FILE]` | tries many orders of the threads, and repeats a mistake that depends on them |
 | `calibrate` | checks the harness and the attached code over many seeds |
 | `synth OUT` | writes a generated workload |

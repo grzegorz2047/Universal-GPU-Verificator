@@ -1,4 +1,6 @@
-use crate::{RuleSettings, Target, calibrate, compare, explore, frames, judge, replay, runs};
+use crate::{
+    RuleSettings, Target, calibrate, compare, contents, explore, frames, judge, replay, runs,
+};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use std::ffi::OsString;
 use std::fs::File;
@@ -162,6 +164,13 @@ enum Command {
     Frames {
         #[command(subcommand)]
         command: frames::Frames,
+    },
+    /// Check whether each texture level held the right data when it was read. Runs no code.
+    ///
+    /// docs/CONTENTS.md describes the recording.
+    Contents {
+        #[command(subcommand)]
+        command: contents::Contents,
     },
     /// Check the harness itself, and the code under test, over many seeds.
     Calibrate {
@@ -540,6 +549,7 @@ fn run(target: &dyn Target, command: Command) -> Result<u8, String> {
             html,
         }),
         Command::Frames { command } => frames::run(&command),
+        Command::Contents { command } => contents::run(&command),
         Command::Calibrate {
             bug_seeds,
             clean_seeds,
