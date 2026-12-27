@@ -109,8 +109,9 @@ except where newer writes that replace everything cover an older one completely.
 Every key is optional. A program that can measure only one output in ten writes only those. But an
 input **clears a pass only if enough is known about it**: equal hashes, or on both sides the same set
 of figures with at least `nan`, `infinite` and `grid`. If all pixels have one colour, `common` alone is
-enough. Anything less can show a difference, but not that there is none. The values are those that a shader reads: 0 to 1 for `rgba8`, for example. Lists have one entry for
-each channel, always in the order red, green, blue, alpha.
+enough. Anything less can show a difference, but not that there is none. The values are those that a
+shader reads: 0 to 1 for `rgba8`, for example. Lists have one entry for each channel, always in the
+order red, green, blue, alpha.
 
 | Key | Exactly |
 |---|---|
@@ -298,77 +299,107 @@ promise, a correct pass can be named.
 
 ## How well it works
 
-Measured with a small renderer in [the tests](../crates/ugv-frames/tests/renderer/mod.rs): 22 passes
-in each of two frames, with a shadow atlas, depth, light, fog, a blur that uses one program six
-times, exposure and smoothing over frames, and tone mapping. No data from a real program was used, so
-**these numbers say nothing about yours**. The tolerances were chosen on other scenes than those
-that are counted here. To count again, which takes about six minutes on 4 cores:
+Measured with a small renderer in [the tests](../crates/ugv-frames/tests/renderer/mod.rs): 32 passes
+in each of two frames, with a shadow atlas, another atlas of which each frame draws one tile, a sky
+whose layers and a chain whose mips are drawn one by one, depth, light, fog, a blur that uses one
+program six times, exposure, smoothing that reads its own history and the depth of the last frame,
+and tone mapping. No data from a real program was used, so **these numbers say nothing about yours**.
+The tolerances were chosen on other scenes. The comparison was finished before the scenes that are
+counted here were looked at, and was not changed after that.
+
+"Named" means that the pass with the fault is in a finding of "it begins here". A finding can be a loop
+or a group of passes that nothing tells apart, and then has innocent passes, too. So the tables also
+say how many findings have exactly one pass. "A wrong pass named" is a finding without the right one.
+
+To count again, which takes about fifteen minutes on 4 cores:
 
 ```bash
-cargo test --release -p ugv-frames --test truth -- --ignored --nocapture --test-threads 1
+cargo test --release -p ugv-frames --test truth --test knowledge -- --ignored --nocapture --test-threads 1
 ```
 
 ### One fault at a time
 
 Thirteen faults (NaN in one pixel, all 0, twice as bright, red and blue exchanged, every second pixel
 missing, a square of old contents, upside down, a wrong tile and a wrong texture, each listed as it
-happened and as intended, no write at all, and shared memory) in each pass where they make sense, in
-5 scenes: 1025 faults for each row. 75 more changed no byte and are left out.
+happened and as intended, no write at all, and shared memory) in each pass where they make sense. In
+each of 20 scenes, one in five of them, and other ones in each scene: 1220 faults for each row.
+100 more changed no byte and are left out.
 
 Both files list all constants and promise equal bytes:
 
-| Kind of pair | Named | Among the first five | In the range (median length) | A wrong pass named | Nothing found |
-|---|---|---|---|---|---|
-| a clean pair | 100.0 % | 100.0 % | 0.0 % | 0 | 0.0 % |
-| other time and seed, camera moved by half a pixel | 77.2 % | 92.2 % | 10.0 % (of 1) | 0 | 6.7 % |
-| B at two thirds of the size, another format | 73.8 % | 91.6 % | 12.9 % (of 1) | 0 | 6.7 % |
-| no names, other handles, another order | 97.1 % | 100.0 % | 2.9 % (of 6) | 0 | 0.0 % |
-| incomplete reads, few contents | 0.0 % | 10.2 % | 95.3 % (of 18) | 0 | 4.7 % |
-| the last four together | 0.0 % | 9.0 % | 61.2 % (of 18) | 0 | 35.9 % |
+| Kind of pair | Named | Findings with exactly one pass | Among the first five | In the range (median length) | A wrong pass named | Nothing found |
+|---|---|---|---|---|---|---|
+| a clean pair | 99.7 % | 88.8 % | 99.7 % | 1.3 % (of 1) | 0 | 0.0 % |
+| other time and seed, camera moved by half a pixel | 72.5 % | 87.6 % | 92.9 % | 15.7 % (of 1) | 0 | 5.4 % |
+| B at two thirds of the size, another format | 74.1 % | 87.2 % | 91.1 % | 15.7 % (of 1) | 0 | 8.0 % |
+| no names, other handles, another order | 97.4 % | 90.5 % | 98.4 % | 2.3 % (of 1) | 0 | 1.1 % |
+| incomplete reads, few contents | 0.1 % | too few | 2.8 % | 94.9 % (of 28) | 0 | 4.2 % |
+| the last four together | 0.2 % | too few | 3.2 % | 48.4 % (of 27) | 0 | 50.8 % |
+| B has a copy and a clear that A has not | 98.0 % | 89.6 % | 98.7 % | 3.0 % (of 2) | 0 | 0.0 % |
+| the same parts in other words | 99.5 % | 88.6 % | 99.7 % | 3.8 % (of 1) | 0 | 0.0 % |
+| one of twelve figures is missing in B | 84.8 % | 90.6 % | 92.8 % | 32.6 % (of 2) | 0 | 0.0 % |
 
 Neither the constants nor the promise are there, which is the usual case:
 
-| Kind of pair | Named | Among the first five | In the range (median length) | A wrong pass named | Nothing found |
-|---|---|---|---|---|---|
-| a clean pair | 84.6 % | 91.9 % | 0.5 % (of 2) | 0 | 7.2 % |
-| other time and seed, camera moved by half a pixel | 77.2 % | 92.2 % | 10.0 % (of 1) | 0 | 6.7 % |
-| B at two thirds of the size, another format | 73.8 % | 91.6 % | 12.9 % (of 1) | 0 | 6.7 % |
-| no names, other handles, another order | 83.5 % | 91.9 % | 3.4 % (of 5) | 0 | 7.2 % |
-| incomplete reads, few contents | 0.0 % | 8.9 % | 63.1 % (of 17) | 0 | 36.9 % |
-| the last four together | 0.0 % | 9.0 % | 61.2 % (of 18) | 0 | 35.9 % |
+| Kind of pair | Named | Findings with exactly one pass | Among the first five | In the range (median length) | A wrong pass named | Nothing found |
+|---|---|---|---|---|---|---|
+| a clean pair | 83.3 % | 87.2 % | 92.1 % | 1.1 % (of 1) | 0 | 7.4 % |
+| other time and seed, camera moved by half a pixel | 71.6 % | 87.4 % | 92.4 % | 15.7 % (of 1) | 0 | 5.9 % |
+| B at two thirds of the size, another format | 74.1 % | 87.2 % | 91.1 % | 15.7 % (of 1) | 0 | 8.0 % |
+| no names, other handles, another order | 81.0 % | 89.3 % | 90.9 % | 3.4 % (of 1) | 0 | 7.4 % |
+| incomplete reads, few contents | 0.2 % | too few | 3.3 % | 49.2 % (of 27) | 0 | 50.0 % |
+| the last four together | 0.2 % | too few | 3.2 % | 48.4 % (of 27) | 0 | 50.8 % |
+| B has a copy and a clear that A has not | 82.0 % | 88.2 % | 91.1 % | 2.5 % (of 2) | 0 | 7.4 % |
+| the same parts in other words | 83.1 % | 87.1 % | 92.1 % | 3.1 % (of 1) | 0 | 7.4 % |
+| one of twelve figures is missing in B | 74.9 % | 88.0 % | 88.5 % | 20.0 % (of 2) | 0 | 7.5 % |
 
 With few contents, the range is nearly the whole frame at first, because only the last picture is always
-known. That is what "record next" is for. Of 274 faults, 30 show nothing in any known content.
-All of the other 244 lead to the right pass if one records what the report asks for: after 3 rounds
-in the middle, 6 at most. No wrong pass was named on the way.
+known. That is what "record next" is for. This is what becomes of such faults if one records what the
+report asks for, again and again, in 5 scenes:
+
+| The files | Faults | Show nothing at first | Show something | Named at last | Only a suspicion or a range | Lost | A wrong pass named | Rounds, in the middle |
+|---|---|---|---|---|---|---|---|---|
+| promise equal bytes | 412 | 46 | 366 | 365 (99.7 %) | 1 | 0 | 0 | 3, at most 8 |
+| do not | 412 | 223 | 189 | 180 (95.2 %) | 8 | 1 | 0 | 3, at most 8 |
+
+"Only a suspicion or a range" means that nothing is left to ask for, and the pass with the fault is
+listed, but not named.
 
 ### Two faults at once
 
-In passes that do not depend on each other. With few contents, no pass is named without another round.
+In passes that do not depend on each other. The first number is with the promise of equal bytes, the
+second one without it and without the constants. With few contents, hardly any pass is named without
+another round.
 
 | Kind of pair | Pairs | Both named | One | None | A wrong one |
 |---|---|---|---|---|---|
-| a clean pair | 120 | 120 | 0 | 0 | 0 |
-| other time and seed, camera moved by half a pixel | 120 | 103 | 17 | 0 | 0 |
-| B at two thirds of the size, another format | 120 | 98 | 22 | 0 | 0 |
-| no names, other handles, another order | 120 | 120 | 0 | 0 | 0 |
-| incomplete reads, few contents | 120 | 0 | 0 | 120 | 0 |
-| the last four together | 120 | 0 | 0 | 120 | 0 |
+| a clean pair | 180 | 180 / 170 | 0 / 10 | 0 / 0 | 0 / 0 |
+| other time and seed, camera moved by half a pixel | 180 | 147 / 147 | 33 / 33 | 0 / 0 | 0 / 0 |
+| B at two thirds of the size, another format | 180 | 158 / 158 | 22 / 22 | 0 / 0 | 0 / 0 |
+| no names, other handles, another order | 180 | 180 / 170 | 0 / 10 | 0 / 0 | 0 / 0 |
+| incomplete reads, few contents | 180 | 0 / 0 | 2 / 2 | 178 / 178 | 0 / 0 |
+| the last four together | 180 | 0 / 0 | 2 / 2 | 178 / 178 | 0 / 0 |
+| B has a copy and a clear that A has not | 180 | 180 / 170 | 0 / 10 | 0 / 0 | 0 / 0 |
+| the same parts in other words | 180 | 180 / 170 | 0 / 10 | 0 / 0 | 0 / 0 |
+| one of twelve figures is missing in B | 180 | 141 / 135 | 22 / 27 | 17 / 18 | 0 / 0 |
 
 ### Correct pairs, and other scenes
 
-Two numbers mean: with and without the promise.
+The numbers are the same with and without the promise.
 
 | 200 correct pairs of each kind | Begins here | Much worse | A range |
 |---|---|---|---|
 | a clean pair | 0 | 0 | 0 |
-| other time and seed, camera moved by half a pixel | 2 | 3 | 0 |
+| other time and seed, camera moved by half a pixel | 0 | 4 | 1 |
 | B at two thirds of the size, another format | 0 | 0 | 0 |
 | no names, other handles, another order | 0 | 0 | 0 |
 | incomplete reads, few contents | 0 | 0 | 0 |
-| the last four together | 0 | 0 | 0 |
+| the last four together | 0 | 0 | 2 |
+| B has a copy and a clear that A has not | 0 | 0 | 0 |
+| the same parts in other words | 0 | 0 | 0 |
+| one of twelve figures is missing in B | 0 | 0 | 0 |
 
-So a correct pair can be blamed, too: with another time and a moved camera, about one in a hundred.
+So something can be suspected in a correct pair, too, if the time is another one and the camera has moved.
 
 | 50 pairs with another scene | Noticed or in doubt | Begins here | Much worse | A range |
 |---|---|---|---|---|
@@ -376,51 +407,65 @@ So a correct pair can be blamed, too: with another time and a moved camera, abou
 | other time and seed, camera moved by half a pixel | 50 | 0 | 0 | 0 |
 | B at two thirds of the size, another format | 50 | 0 | 0 | 0 |
 | no names, other handles, another order | 50 | 0 | 0 | 0 |
-| incomplete reads, few contents | 50 | 0 | 0 | 49 |
-| the last four together | 50 | 0 | 0 | 42 |
+| incomplete reads, few contents | 50 | 0 | 0 | 50 |
+| the last four together | 50 | 0 | 0 | 39 |
+| B has a copy and a clear that A has not | 50 | 0 | 0 | 0 |
+| the same parts in other words | 50 | 0 | 0 | 0 |
+| one of twelve figures is missing in B | 50 | 0 | 0 | 0 |
 
 ### Faults that nobody had thought of
 
 Somebody who knew only the renderer, and not how frames are compared, made up ten more faults.
-The numbers are percent: named / among the first five. Both files promise equal bytes:
+The comparison was never changed because of them. In 3 scenes, **0 of 15,792 reports named a wrong
+pass**, in all nine kinds of pairs. The numbers are percent: named / among the first five. Both files
+promise equal bytes:
 
 | Fault | Faults | clean pair | other time | other size | no names | few contents: in the range | all four: in the range |
 |---|---|---|---|---|---|---|---|
-| one pixel to the right | 60 | 100.0 / 100.0 | 0.0 / 0.0 | 0.0 / 1.7 | 100.0 / 100.0 | 100.0 % | 0.0 % |
-| scissor too small | 63 | 100.0 / 100.0 | 50.8 / 63.5 | 41.3 / 63.5 | 100.0 / 100.0 | 95.2 % | 27.0 % |
-| seam between two triangles | 63 | 100.0 / 100.0 | 11.1 / 27.0 | 6.3 / 30.2 | 100.0 / 100.0 | 95.2 % | 4.8 % |
-| flat compression blocks | 60 | 100.0 / 100.0 | 6.7 / 35.0 | 8.3 / 51.7 | 100.0 / 100.0 | 100.0 % | 31.7 % |
-| gamma applied twice | 63 | 100.0 / 100.0 | 77.8 / 96.8 | 54.0 / 96.8 | 100.0 / 100.0 | 100.0 % | 44.4 % |
-| rounded down | 63 | 100.0 / 100.0 | 9.5 / 25.4 | 9.5 / 22.2 | 100.0 / 100.0 | 93.7 % | 7.9 % |
-| blending left on | 66 | 100.0 / 100.0 | 36.4 / 43.9 | 30.3 / 43.9 | 100.0 / 100.0 | 95.5 % | 10.6 % |
-| wrong row length | 60 | 100.0 / 100.0 | 56.7 / 96.7 | 31.7 / 96.7 | 100.0 / 100.0 | 100.0 % | 48.3 % |
-| clamped to 1 | 33 | 100.0 / 100.0 | 6.1 / 63.6 | 0.0 / 63.6 | 100.0 / 100.0 | 100.0 % | 24.2 % |
-| half the resolution | 60 | 100.0 / 100.0 | 0.0 / 21.7 | 0.0 / 18.3 | 100.0 / 100.0 | 100.0 % | 6.7 % |
+| one pixel to the right | 90 | 100.0 / 100.0 | 13.3 / 20.0 | 0.0 / 0.0 | 100.0 / 100.0 | 98.9 % | 0.0 % |
+| scissor too small | 92 | 100.0 / 100.0 | 46.7 / 69.6 | 29.2 / 67.4 | 100.0 / 100.0 | 95.7 % | 19.1 % |
+| seam between two triangles | 93 | 100.0 / 100.0 | 19.4 / 34.4 | 6.5 / 33.3 | 100.0 / 100.0 | 95.7 % | 5.4 % |
+| flat compression blocks | 84 | 100.0 / 100.0 | 23.8 / 46.4 | 16.7 / 60.7 | 100.0 / 100.0 | 98.8 % | 19.0 % |
+| gamma applied twice | 93 | 100.0 / 100.0 | 65.6 / 100.0 | 52.7 / 92.5 | 100.0 / 100.0 | 98.9 % | 36.6 % |
+| rounded down | 93 | 100.0 / 100.0 | 19.4 / 39.8 | 6.5 / 22.6 | 100.0 / 100.0 | 92.5 % | 5.4 % |
+| blending left on | 96 | 100.0 / 100.0 | 34.4 / 46.9 | 18.8 / 37.5 | 100.0 / 100.0 | 95.8 % | 9.4 % |
+| wrong row length | 90 | 100.0 / 100.0 | 80.0 / 98.9 | 47.8 / 97.8 | 100.0 / 100.0 | 98.9 % | 33.3 % |
+| clamped to 1 | 57 | 100.0 / 100.0 | 47.4 / 96.5 | 21.1 / 96.5 | 100.0 / 100.0 | 100.0 % | 26.3 % |
+| half the resolution | 90 | 100.0 / 100.0 | 13.3 / 30.0 | 0.0 / 14.4 | 100.0 / 100.0 | 92.2 % | 2.2 % |
 
 Without the promise and the constants:
 
 | Fault | Faults | clean pair | other time | other size | no names | few contents: in the range | all four: in the range |
 |---|---|---|---|---|---|---|---|
-| one pixel to the right | 60 | 0.0 / 0.0 | 0.0 / 0.0 | 0.0 / 1.7 | 0.0 / 0.0 | 0.0 % | 0.0 % |
-| scissor too small | 63 | 61.9 / 63.5 | 50.8 / 63.5 | 41.3 / 63.5 | 61.9 / 63.5 | 28.6 % | 27.0 % |
-| seam between two triangles | 63 | 14.3 / 27.0 | 11.1 / 27.0 | 6.3 / 30.2 | 14.3 / 27.0 | 4.8 % | 4.8 % |
-| flat compression blocks | 60 | 23.3 / 40.0 | 6.7 / 35.0 | 8.3 / 51.7 | 23.3 / 40.0 | 20.0 % | 31.7 % |
-| gamma applied twice | 63 | 84.1 / 96.8 | 77.8 / 96.8 | 54.0 / 96.8 | 84.1 / 96.8 | 47.6 % | 44.4 % |
-| rounded down | 63 | 9.5 / 25.4 | 9.5 / 25.4 | 9.5 / 22.2 | 9.5 / 25.4 | 3.2 % | 7.9 % |
-| blending left on | 66 | 37.9 / 43.9 | 36.4 / 43.9 | 30.3 / 43.9 | 37.9 / 43.9 | 10.6 % | 10.6 % |
-| wrong row length | 60 | 70.0 / 96.7 | 56.7 / 96.7 | 31.7 / 96.7 | 70.0 / 96.7 | 53.3 % | 48.3 % |
-| clamped to 1 | 33 | 18.2 / 63.6 | 6.1 / 63.6 | 0.0 / 63.6 | 18.2 / 63.6 | 30.3 % | 24.2 % |
-| half the resolution | 60 | 0.0 / 25.0 | 0.0 / 21.7 | 0.0 / 18.3 | 0.0 / 25.0 | 5.0 % | 6.7 % |
+| one pixel to the right | 90 | 2.2 / 5.6 | 0.0 / 6.7 | 0.0 / 0.0 | 2.2 / 5.6 | 1.1 % | 0.0 % |
+| scissor too small | 92 | 45.7 / 65.2 | 35.9 / 65.2 | 29.2 / 67.4 | 45.7 / 65.2 | 19.6 % | 19.1 % |
+| seam between two triangles | 93 | 7.5 / 31.2 | 6.5 / 31.2 | 6.5 / 33.3 | 7.5 / 31.2 | 4.3 % | 5.4 % |
+| flat compression blocks | 84 | 29.8 / 57.1 | 20.2 / 46.4 | 16.7 / 60.7 | 29.8 / 57.1 | 15.5 % | 19.0 % |
+| gamma applied twice | 93 | 67.7 / 100.0 | 63.4 / 100.0 | 52.7 / 92.5 | 67.7 / 100.0 | 36.6 % | 36.6 % |
+| rounded down | 93 | 6.5 / 26.9 | 6.5 / 26.9 | 6.5 / 22.6 | 6.5 / 26.9 | 3.2 % | 5.4 % |
+| blending left on | 96 | 25.0 / 37.5 | 21.9 / 37.5 | 18.8 / 37.5 | 25.0 / 37.5 | 9.4 % | 9.4 % |
+| wrong row length | 90 | 88.9 / 98.9 | 80.0 / 98.9 | 47.8 / 97.8 | 88.9 / 98.9 | 34.4 % | 33.3 % |
+| clamped to 1 | 57 | 54.4 / 96.5 | 45.6 / 96.5 | 21.1 / 96.5 | 54.4 / 96.5 | 26.3 % | 26.3 % |
+| half the resolution | 90 | 0.0 / 16.7 | 0.0 / 16.7 | 0.0 / 14.4 | 0.0 / 16.7 | 3.3 % | 2.2 % |
 
-**In the first try, a wrong pass was named** for one of these faults in one of the three scenes. The flat
-blocks were in the depth of `surfaces`, where they stayed within the tolerance; a later pass reacted
-strongly to exactly that, and was named because no difference was seen in its input. The comparison
-was not changed because of it. But the first table showed the same mistake later, in other scenes and
-with another fault, and was the reason to ask for a much larger difference if an input differs a
-little. After that, this one is gone, too. The numbers above are those of the last version.
+### Who knows less
 
-So "it begins here" means: the first place where something is **seen**. Look at the figures of the
-inputs next to it.
+Another test takes pairs in which the right pass is named, and removes knowledge at random: a figure, a
+content, a read, a description or a whole frame, on one side or on both. The report may become less
+certain, but may never name another pass. With `CASES=20000..22000`, 39,448 of 46,044 reports on such
+files still named the right pass, and none a wrong one.
+
+### How often it was wrong before
+
+In the first version, this chapter also said "0 wrong passes". That was only true for frames like those
+of the renderer of that time. A reviewer found seven ways to have a correct pass named, by reading the
+code. They are now small files in [a test](../crates/ugv-frames/tests/innocent.rs), and so are most of the
+others that the larger renderer and the removal of knowledge showed after that. The removal still found
+5 wrong names in 110,000 reports when nearly all was done, and none in the next 137,000. So **expect that
+some are left**, above all in frames that are built in another way.
+
+"It begins here" means: the first place where something is **seen**. Look at the figures of the inputs
+next to it.
 
 ## What it cannot see
 

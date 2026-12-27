@@ -138,13 +138,18 @@ fn percent(part: usize, all: usize) -> String {
     format!("{:.1} %", part as f64 * 100.0 / all.max(1) as f64)
 }
 
-/// Prints the tables. Returns for each row the share of the faults whose pass is named, in per
-/// cent, and how often a wrong pass was named.
-fn table(
-    seeds: std::ops::Range<u64>,
-    faults: &[Fault],
-    every: usize,
-) -> BTreeMap<Row, (f64, usize)> {
+/// What a row says.
+struct Sums {
+    /// Of a hundred faults, how many have their pass named.
+    named: f64,
+    /// And how many have it in a range.
+    range: f64,
+    /// How many reports name a wrong pass.
+    wrong: usize,
+}
+
+/// Prints the tables.
+fn table(seeds: std::ops::Range<u64>, faults: &[Fault], every: usize) -> BTreeMap<Row, Sums> {
     let work = DRAWN
         .iter()
         .flat_map(|kinds| seeds.clone().map(|s| (s, *kinds)));
@@ -183,8 +188,13 @@ fn table(
                 percent(count(&|o| o.nothing), all.len()),
                 mine().map(|(_, planted)| planted.same).sum::<usize>(),
             );
-            let share = named as f64 * 100.0 / all.len().max(1) as f64;
-            sums.insert((told, kind), (share, wrong));
+            let share = |part: usize| part as f64 * 100.0 / all.len().max(1) as f64;
+            let row = Sums {
+                named: share(named),
+                range: share(lengths.len()),
+                wrong,
+            };
+            sums.insert((told, kind), row);
             let details = std::env::var("DETAILS").unwrap_or_default();
             for (seed, pass, fault, outcome) in &all {
                 let number = *pass + 1;
@@ -461,25 +471,39 @@ fn seeds(count: u64) -> std::ops::Range<u64> {
     given.unwrap_or(5000..5000 + count)
 }
 
-/// How many of a hundred faults have to be named at least: a little less than what was measured.
-/// The kinds have the order of `KINDS`. Without these, a comparison that names nothing would pass.
-const NAMED: [(Told, [f64; 9]); 2] = [(Told::All, [0.0; 9]), (Told::Nothing, [0.0; 9])];
-/// The same for pairs with two faults, of which both have to be named.
-const BOTH_NAMED: [(Told, [f64; 9]); 2] = [(Told::All, [0.0; 9]), (Told::Nothing, [0.0; 9])];
-/// The same for faults that show something at first, after all that the report asks for.
-const NAMED_AT_LAST: [(Told, f64); 2] = [(Told::All, 0.0), (Told::Nothing, 0.0)];
+/// How many of a hundred have to be right at least: a little less than what was measured. The
+/// kinds have the order of `KINDS`. Without these, a comparison that names nothing would pass.
+type Limits = [(Told, [f64; 9]); 2];
 
-fn at_least(limits: &[(Told, [f64; 9]); 2], (told, kind): Row, named: f64) {
+const NAMED: Limits = [
+    (Told::All, [97., 70., 71., 94., 0., 0., 95., 97., 82.]),
+    (Told::Nothing, [80., 69., 71., 78., 0., 0., 79., 80., 72.]),
+];
+/// With few contents, hardly any pass is named, but it is in a range.
+const IN_RANGE: Limits = [
+    (Told::All, [0., 0., 0., 0., 92., 45., 0., 0., 0.]),
+    (Told::Nothing, [0., 0., 0., 0., 46., 45., 0., 0., 0.]),
+];
+/// Pairs with two faults, of which both have to be named.
+const BOTH_NAMED: Limits = [
+    (Told::All, [97., 79., 83., 97., 0., 0., 97., 97., 75.]),
+    (Told::Nothing, [89., 79., 83., 89., 0., 0., 89., 89., 72.]),
+];
+/// Faults that show something at first, after all that the report asks for.
+const NAMED_AT_LAST: [(Told, f64); 2] = [(Told::All, 97.0), (Told::Nothing, 93.0)];
+
+fn at_least(what: &str, limits: &Limits, (told, kind): Row, share: f64) {
     let (_, limits) = limits.iter().find(|(other, _)| *other == told).unwrap();
     let limit = limits[KINDS.iter().position(|other| *other == kind).unwrap()];
-    println!("{told:?} {kind:?}: {named:.1} % are named, and at least {limit} % have to be");
-    assert!(named >= limit, "{told:?} {kind:?}: {named:.1} %");
+    println!("{told:?} {kind:?}: {share:.1} % {what}, and at least {limit} % have to be");
+    assert!(share >= limit, "{told:?} {kind:?}: {share:.1} % {what}");
 }
 
 fn tables(scenes: u64, every: usize) {
-    for (row, (named, wrong)) in table(seeds(scenes), &Fault::ALL, every) {
-        assert_eq!(wrong, 0, "{row:?}: a wrong pass was named");
-        at_least(&NAMED, row, named);
+    for (row, sums) in table(seeds(scenes), &Fault::ALL, every) {
+        assert_eq!(sums.wrong, 0, "{row:?}: a wrong pass was named");
+        at_least("are named", &NAMED, row, sums.named);
+        at_least("are in a range", &IN_RANGE, row, sums.range);
     }
 }
 
@@ -488,7 +512,7 @@ fn two_faults(scenes: u64) {
         for (kind, [none, one, both, wrong]) in two_at_once(told, seeds(scenes)) {
             assert_eq!(wrong, 0, "{told:?} {kind:?}: a wrong pass was named");
             let named = both as f64 * 100.0 / (none + one + both) as f64;
-            at_least(&BOTH_NAMED, (told, kind), named);
+            at_least("are both named", &BOTH_NAMED, (told, kind), named);
         }
     }
 }
@@ -526,9 +550,9 @@ fn unforeseen(scenes: u64, every: usize) {
     let mut all = Vec::new();
     for (number, name) in NAMES.iter().enumerate() {
         println!("{name}");
-        for (row, (_, wrong)) in table(seeds(scenes), &[Fault::Unforeseen(number)], every) {
-            if wrong > 0 {
-                all.push((*name, row, wrong));
+        for (row, sums) in table(seeds(scenes), &[Fault::Unforeseen(number)], every) {
+            if sums.wrong > 0 {
+                all.push((*name, row, sums.wrong));
             }
         }
     }
