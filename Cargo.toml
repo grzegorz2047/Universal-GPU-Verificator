@@ -15,6 +15,7 @@ ugv-core = { path = "crates/ugv-core", version = "0.1.0" }
 ugv-judge = { path = "crates/ugv-judge", version = "0.1.0" }
 ugv-reference = { path = "crates/ugv-reference", version = "0.1.0" }
 ugv-runs = { path = "crates/ugv-runs", version = "0.1.0" }
+ugv-frames = { path = "crates/ugv-frames", version = "0.1.0" }
 ugv-cli = { path = "crates/ugv-cli", version = "0.1.0" }
 
 [workspace.lints.rust]

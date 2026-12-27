@@ -54,6 +54,10 @@ jobs:
         run: cargo build --release --workspace --locked
       - name: How well a forecast finds the end, with the programs that decided last
         run: cargo test --release -p ugv-runs --test forecast --locked -- --ignored
+      - name: How often the right pass of a frame is named, and never a wrong one
+        # The tests above do the same with fewer seeds on both systems.
+        if: runner.os == 'Linux'
+        run: cargo test --release -p ugv-frames --test truth --test knowledge --locked -- --ignored --nocapture --test-threads 1
       - name: Calibrate the harness with the reference implementation
         run: ./target/release/ugv calibrate --json calibrate.json --live-recording live-reference.ugv
       - name: Check the two attached examples
@@ -104,6 +108,14 @@ jobs:
             --json forecast.json --html forecast.html | tee forecast.txt
           ./target/release/ugv runs forecast now.jsonl | tee -a forecast.txt
           grep "without a name is among the three" forecast.txt
+      - name: Find the pass that broke a picture
+        run: |
+          draw="cargo run --release -p ugv-frames --example draw_frames --locked --"
+          $draw good-frames.jsonl
+          $draw bad-frames.jsonl other-machine light nan
+          ./target/release/ugv frames compare good-frames.jsonl bad-frames.jsonl --json frames.json | tee frames.txt
+          grep -A1 "^IT BEGINS HERE" frames.txt | grep 'pass 13 "light"'
+          ./target/release/ugv frames check bad-frames.jsonl | tee -a frames.txt
       - uses: actions/upload-artifact@v4
         with:
           name: reports-${{ matrix.os }}
@@ -117,6 +129,10 @@ jobs:
             forecast.json
             forecast.txt
             forecast.html
+            frames.json
+            frames.txt
+            good-frames.jsonl
+            bad-frames.jsonl
       - uses: actions/upload-artifact@v4
         with:
           name: c-results-${{ matrix.os }}
@@ -140,7 +156,7 @@ jobs:
       - uses: actions/download-artifact@v4
       - name: Compare the results byte by byte
         run: |
-          for report in calibrate compare runs forecast; do
+          for report in calibrate compare runs forecast frames; do
             for os in ubuntu-latest windows-latest; do
               jq .result "reports-$os/$report.json" > "$report-$os.json"
             done
@@ -151,6 +167,6 @@ jobs:
           diff -r c-results-ubuntu-latest c-results-windows-latest
           sha256sum c-results-*/*
           # What a reader sees has to be the same, too.
-          for file in runs.txt runs.html forecast.txt forecast.html; do
+          for file in runs.txt runs.html forecast.txt forecast.html frames.txt good-frames.jsonl bad-frames.jsonl; do
             cmp "reports-ubuntu-latest/$file" "reports-windows-latest/$file"
           done
