@@ -469,14 +469,13 @@ impl Reader {
             .flatten()
         {
             if !possible {
-                let (line, maybe) = (at, 0);
-                space.set(from, to, Cell { val, line, maybe });
+                space.set(from, to, Cell::new(val, at));
                 continue;
             }
             for Piece { from, to, what } in space.get(from, to) {
                 let val = self.out.names.after((what.val, 0), val);
-                let (line, maybe) = (what.line, at);
-                space.set(from, to, Cell { val, line, maybe });
+                let maybe = at;
+                space.set(from, to, Cell { val, maybe, ..what });
             }
         }
         Ok(())
@@ -530,6 +529,18 @@ impl Reader {
             }
             if !gpu && !zeros {
                 self.come_back(&real, &old);
+            }
+        }
+        if let Some((_, first)) = same {
+            // A write that is only possible has then brought bytes that were in memory before.
+            // Where those are not what should be there, they are still not new.
+            for piece in self.should.get(from, to) {
+                let writes: Vec<Val> = self.out.names.writes(piece.what.val).collect();
+                for by in writes {
+                    if self.out.names.line(by) > first {
+                        self.out.names.is_no_news(by);
+                    }
+                }
             }
         }
         let real = self.real.as_ref().unwrap_or(&self.should).get(from, to);
@@ -605,7 +616,8 @@ impl Reader {
         {
             for found in space.get(from, to) {
                 if found.what == now {
-                    space.set(found.from, found.to, Cell { val, ..now });
+                    let undone = now.maybe;
+                    space.set(found.from, found.to, Cell { val, undone, ..now });
                 }
             }
         }
@@ -715,9 +727,8 @@ impl Reader {
         let at = self.line;
         self.out.backs.push(Back { op, line: at });
         let val = self.out.names.back(number, at);
-        let (line, maybe) = (at, 0);
         let real = self.real.get_or_insert_with(|| self.should.clone());
-        real.set(level.from, level.to, Cell { val, line, maybe });
+        real.set(level.from, level.to, Cell::new(val, at));
         self.changes += 1;
         // Until now, both states of a level were the same.
         for last in &mut self.last {
@@ -783,9 +794,11 @@ impl Reader {
                     // Levels can overlap, so each gets a name of its own.
                     let names = &mut self.out.names;
                     let is_somewhere = some && op.does == Does::GpuWrite;
-                    let mut new = || match is_somewhere {
-                        true => names.somewhere(at),
-                        false => names.write(at),
+                    let is_moving = some && matches!(op.does, Does::GpuCopy(_));
+                    let mut new = || match (is_somewhere, is_moving) {
+                        (true, _) => names.somewhere(at),
+                        (_, true) => names.moving(at),
+                        _ => names.write(at),
                     };
                     let first = new();
                     for _ in 1..op.levels {

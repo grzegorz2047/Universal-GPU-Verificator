@@ -467,10 +467,10 @@ impl State {
         }
         let not_known = one(from, to, (unknown(Why::Order), 0));
         let back = &self.recording.backs[number as usize];
-        let runs = self.read_backs.get(&back.op).into_iter().flatten();
+        let mut runs = self.read_backs.get(&back.op).into_iter().flatten();
         let line =
             |run: &u32| self.recording.units[self.recording.runs[*run as usize].unit as usize].line;
-        let last = runs.filter(|run| line(run) < back.line).next_back();
+        let last = runs.rfind(|run| line(run) < back.line);
         let Some(run) = last.filter(|run| self.order.finished(&self.recording, **run) < back.line)
         else {
             return not_known;
@@ -550,8 +550,7 @@ impl State {
             // Work that writes into the memory itself can still do so after the processor.
             let last = cell.line.max(cell.maybe);
             let races = item.level == MEMORY
-                && last > line
-                && self.order.finished(&self.recording, item.run) > last;
+                && self.first_after(cell, line) < self.order.finished(&self.recording, item.run);
             if cell.line > line && !races {
                 processor = true;
                 continue;
@@ -574,7 +573,7 @@ impl State {
                 let mut later: Vec<Val> = later.collect();
                 drop(names);
                 later.reverse();
-                processor |= later.is_empty();
+                processor |= later.is_empty() || cell.undone > line;
                 self.apply(&mut sets, &later);
             }
             all.push(sets);
@@ -583,6 +582,15 @@ impl State {
             all.push(self.cell(cell.val, from, to, depth));
         }
         result.extend(union(all));
+    }
+
+    /// The first line after this one in which the processor surely or perhaps wrote to a cell, as
+    /// far as the cell still shows it.
+    fn first_after(&self, cell: Cell, line: u32) -> u32 {
+        let names = self.names.borrow();
+        let possible = names.writes(cell.val).map(|by| names.line(by));
+        let all = possible.chain([cell.line, cell.maybe, cell.undone]);
+        all.filter(|at| *at > line).min().unwrap_or(u32::MAX)
     }
 
     /// Whether work that leaves a part as it was began with a newer state of the processor than

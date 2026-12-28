@@ -760,17 +760,18 @@ impl Machine {
                         self.note(key, (texture, level), (first, end), &should);
                     }
                     let salt = if converts { u64::from(op.at) << 32 } else { 0 };
-                    let change = |val: u64| {
+                    let change = |val: u64, cell: usize| {
                         if converts {
-                            Rng(val ^ salt).next()
+                            // A larger level gets no bytes twice.
+                            Rng(val ^ salt ^ (cell as u64) << 20).next()
                         } else {
                             val
                         }
                     };
                     for cell in 0..b - a {
                         let skipped = if op.part == Part::Some { a } else { 0 };
-                        let cell = (at + skipped + cell).min(held.len() - 1);
-                        news.push((change(should[cell]), change(held[cell])));
+                        let source = (at + skipped + cell).min(held.len() - 1);
+                        news.push((change(should[source], cell), change(held[source], cell)));
                     }
                 }
                 Work::MemoryWrite(..) => {}

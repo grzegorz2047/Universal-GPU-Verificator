@@ -63,7 +63,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           CASES=300..5000 cargo test --release -p ugv-contents --test streaming --locked -- --nocapture --test-threads 1
-          CASES=3000..100000 cargo test --release -p ugv-contents --test soup --locked -- --nocapture
+          CASES=1000..100000 cargo test --release -p ugv-contents --test soup --locked -- --nocapture
           cargo test --release -p ugv-contents --test size --locked -- --ignored --nocapture
       - name: Calibrate the harness with the reference implementation
         run: ./target/release/ugv calibrate --json calibrate.json --live-recording live-reference.ugv

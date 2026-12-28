@@ -119,6 +119,8 @@ struct Entry {
     line: u32,
     /// The write surely changed something, but nobody knows where.
     somewhere: bool,
+    /// The write copied bytes, so they can be the same as those with another name.
+    moving: bool,
 }
 
 /// All names.
@@ -150,6 +152,7 @@ impl Names {
             base,
             line,
             somewhere: false,
+            moving: false,
         });
         val
     }
@@ -164,6 +167,18 @@ impl Names {
         let val = self.add(Kind::Plain, line);
         self.all[val.0 as usize].somewhere = true;
         val
+    }
+
+    /// The name of a copy to a part that nobody knows.
+    pub fn moving(&mut self, line: u32) -> Val {
+        let val = self.add(Kind::Plain, line);
+        self.all[val.0 as usize].moving = true;
+        val
+    }
+
+    /// The bytes of a write turned out to be the same as others.
+    pub fn is_no_news(&mut self, val: Val) {
+        self.all[val.0 as usize].moving = true;
     }
 
     pub fn back(&mut self, number: u32, line: u32) -> Val {
@@ -222,6 +237,11 @@ impl Names {
     pub fn last_somewhere(&self, val: Val) -> Option<Val> {
         let by = self.writes(val).next()?;
         self.all[by.0 as usize].somewhere.then_some(by)
+    }
+
+    /// Whether a copy perhaps brought bytes that have another name, too.
+    pub fn is_moved(&self, val: Val) -> bool {
+        self.writes(val).any(|by| self.all[by.0 as usize].moving)
     }
 
     /// Whether both have a write in common that perhaps made them equal.

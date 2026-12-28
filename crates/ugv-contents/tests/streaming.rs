@@ -8,7 +8,7 @@ mod streamer;
 
 use machine::{Notice, verdicts};
 use std::collections::BTreeMap;
-use streamer::{MISTAKES, Mistake, Program, STRATEGIES, Strategy, run, run_with};
+use streamer::{MISTAKES, MORE, Mistake, Program, STRATEGIES, Strategy, run, run_with};
 use ugv_contents::Outcome;
 
 const FRAMES: usize = 12;
@@ -233,6 +233,25 @@ fn without_exact_writes_more_is_open_but_nothing_is_called_right() {
             let tally = tally_with(Strategy::Late, mistake, notice, seeds(20));
             let name = mistake.map_or("no mistake".to_owned(), |mistake| format!("{mistake:?}"));
             let name = format!("{name}, {notice:?}");
+            println!(
+                "{} right, but open: {:?}",
+                tally.row(&name),
+                tally.right_open
+            );
+            tally.check(&name);
+        }
+    }
+}
+
+/// Somebody who knew only the simulated program, and not the checker, made these up. The checker was
+/// finished before. Whatever is not found is in the table, and only a wrong answer is an error.
+#[test]
+fn mistakes_that_nobody_had_thought_of() {
+    println!("{HEAD}");
+    for mistake in MORE {
+        for strategy in [Strategy::Needed, Strategy::Late] {
+            let tally = tally(strategy, Some(mistake), seeds(30));
+            let name = format!("{mistake:?}, {strategy:?}");
             println!(
                 "{} right, but open: {:?}",
                 tally.row(&name),

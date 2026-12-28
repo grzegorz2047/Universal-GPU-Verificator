@@ -51,7 +51,56 @@ pub enum Mistake {
     CopyOfUnsent,
     /// A write by the GPU is overwritten by an old upload.
     OldOverGpuWrite,
+    /// The draws do not wait for the queue that does the uploads.
+    DrawsDoNotWait,
+    /// The uploads do not wait for the draws before them, which still use the old state.
+    UploadsDoNotWait,
+    /// The newest state is only on the GPU, in another texture, but the upload takes the memory.
+    MemoryOlderThanGpu,
+    /// The copy for the write-back is made before the draw that it should bring back.
+    ReadBackTooEarly,
+    /// A staged copy ends one cell too early.
+    StagedTooShort,
+    /// There are two places for staged copies, and they are used again while they are still needed.
+    StageReused,
+    /// The loop over the levels of a view ends before the last one.
+    LastLevelForgotten,
+    /// A new texture takes over what an older one with the same address and size holds.
+    SameAddress,
+    /// The end of a write is rounded down to a block of four cells.
+    WriteRoundedDown,
+    /// If a level was written several times, only the part of the last write is sent.
+    OnlyTheLastWrite,
+    /// The GPU takes the bytes from the memory when it runs, and they may have changed by then.
+    ReadWhenRun,
+    /// New data for a level that is already there is sent behind the draw that needs it.
+    UploadBehindTheDraw,
+    /// After a draw all levels are marked as sent, also those that the view does not show.
+    WholeTextureMarked,
+    /// Textures on the same cells share a mark for changes, and the first upload removes it.
+    SharedChangeMark,
+    /// The program thinks that the small levels stay on the GPU when a texture is evicted.
+    TailThoughtToStay,
 }
+
+/// More mistakes, with other causes than the ones in `MISTAKES`.
+pub const MORE: [Mistake; 15] = [
+    Mistake::DrawsDoNotWait,
+    Mistake::UploadsDoNotWait,
+    Mistake::MemoryOlderThanGpu,
+    Mistake::ReadBackTooEarly,
+    Mistake::StagedTooShort,
+    Mistake::StageReused,
+    Mistake::LastLevelForgotten,
+    Mistake::SameAddress,
+    Mistake::WriteRoundedDown,
+    Mistake::OnlyTheLastWrite,
+    Mistake::ReadWhenRun,
+    Mistake::UploadBehindTheDraw,
+    Mistake::WholeTextureMarked,
+    Mistake::SharedChangeMark,
+    Mistake::TailThoughtToStay,
+];
 
 pub const MISTAKES: [Mistake; 9] = [
     Mistake::ReplacedByOverlap,
@@ -162,8 +211,17 @@ impl Program {
             return;
         }
         let other = 1 - queue;
+        let forgets = if queue == DRAWS {
+            Mistake::DrawsDoNotWait
+        } else {
+            Mistake::UploadsDoNotWait
+        };
         if self.submissions[other] > 0 {
-            self.m.wait(queue, other, self.submissions[other]);
+            if self.has(forgets) {
+                self.slips += 1;
+            } else {
+                self.m.wait(queue, other, self.submissions[other]);
+            }
         }
         self.submissions[queue] += 1;
         let list = Some(self.lists[queue]);
@@ -188,11 +246,17 @@ impl Program {
         if levels.is_empty() {
             return;
         }
+        let mut queue = DRAWS;
+        if self.has(Mistake::ReadBackTooEarly) {
+            // The other queue is submitted first, and the open list of draws comes after it.
+            queue = UPLOADS;
+            self.slips += u64::from(self.used[DRAWS]);
+        }
         let mut stages = Vec::new();
         for (texture, level) in &levels {
             self.stage += 1;
             stages.push(self.stage);
-            self.work(DRAWS, Work::ReadBack(self.stage), *texture, *level);
+            self.work(queue, Work::ReadBack(self.stage), *texture, *level);
         }
         self.wait_for_all();
         for stage in stages {
@@ -212,6 +276,56 @@ impl Program {
         cached.sent[level].is_some_and(|sent| sent >= *newest)
     }
 
+    /// Notes that a level holds the newest state now.
+    fn mark(&mut self, texture: usize, level: usize) {
+        self.cached[texture].sent[level] = Some(self.now);
+        if !self.has(Mistake::SharedChangeMark) {
+            return;
+        }
+        let (from, to) = self.cached[texture].levels[level];
+        for other in 0..self.cached.len() {
+            for level in 0..self.cached[other].levels.len() {
+                let (a, b) = self.cached[other].levels[level];
+                let was_sent = self.cached[other].sent[level].is_some();
+                if a < to && from < b && was_sent && !self.is_valid(other, level) {
+                    self.slips += 1;
+                    self.cached[other].sent[level] = Some(self.now);
+                }
+            }
+        }
+    }
+
+    /// The number for a new staged copy.
+    fn new_stage(&mut self) -> u64 {
+        self.stage += 1;
+        if !self.has(Mistake::StageReused) {
+            return self.stage;
+        }
+        let place = 1_000_000 + self.stage % 2;
+        let mut waiting = self.cached.iter().flat_map(|cached| &cached.staged);
+        let is_needed = waiting.any(|staged| staged.is_some_and(|(stage, _)| stage == place));
+        self.slips += u64::from(is_needed);
+        place
+    }
+
+    /// Sends only the cells of a level that were written last.
+    fn send_last_write(&mut self, texture: usize, level: usize, queue: usize, sent: u64) {
+        let (from, to) = self.cached[texture].levels[level];
+        let cells = &self.written[from..to];
+        let newest = *cells.iter().max().unwrap();
+        let first = cells.iter().position(|at| *at == newest).unwrap();
+        let end = 1 + cells.iter().rposition(|at| *at == newest).unwrap();
+        let mut others = cells[..first].iter().chain(&cells[end..]);
+        let is_missed = others.any(|at| *at > sent);
+        self.slips += u64::from(is_missed);
+        let place = (queue, Some(self.lists[queue]));
+        self.used[queue] = true;
+        let id = self.cached[texture].texture;
+        let part = Part::Cells(first, end);
+        self.m.work(place, Work::FillMemory, id, (level, 1), part);
+        self.mark(texture, level);
+    }
+
     /// Makes sure that a level holds the newest state. `queue` is where the work goes.
     pub fn ensure(&mut self, texture: usize, level: usize, queue: usize) {
         if self.is_valid(texture, level) {
@@ -225,16 +339,24 @@ impl Program {
             return;
         }
         let range = self.cached[texture].levels[level];
-        let on_gpu = self.on_gpu[range.0..range.1]
+        let mut on_gpu = self.on_gpu[range.0..range.1]
             .iter()
             .flatten()
             .next()
             .copied();
+        if on_gpu.is_some() && self.has(Mistake::MemoryOlderThanGpu) {
+            self.slips += 1;
+            on_gpu = None;
+        }
         let same = |program: &Self, (t, l): (usize, usize)| {
             program.cached[t].levels[l] == range && (t, l) != (texture, level)
         };
         let mut source =
             on_gpu.filter(|other| same(self, *other) && self.is_valid(other.0, other.1));
+        if self.has(Mistake::ReadBackTooEarly) {
+            // This program always takes the way through the memory.
+            source = None;
+        }
         if source.is_none() && self.strategy == Strategy::Share {
             let others = (0..self.cached.len()).flat_map(|t| {
                 let levels = 0..self.cached[t].levels.len();
@@ -247,11 +369,17 @@ impl Program {
         if let Some((other, from)) = source {
             let other = self.cached[other].texture;
             self.work(queue, Work::FillCopy(other, from, 0, false), texture, level);
-            self.cached[texture].sent[level] = Some(self.now);
+            self.mark(texture, level);
             return;
         }
         if on_gpu.is_some() {
             self.write_back(range);
+        }
+        if self.has(Mistake::OnlyTheLastWrite)
+            && let Some(sent) = self.cached[texture].sent[level]
+        {
+            self.send_last_write(texture, level, queue, sent);
+            return;
         }
         if let Some((stage, state)) = self.cached[texture].staged[level].take() {
             let newest = *self.written[range.0..range.1].iter().max().unwrap();
@@ -259,7 +387,7 @@ impl Program {
             if is_new || self.has(Mistake::MarkedTooNew) {
                 self.slips += u64::from(!is_new);
                 self.work(queue, Work::FillStage(stage), texture, level);
-                self.cached[texture].sent[level] = Some(self.now);
+                self.mark(texture, level);
                 return;
             }
         }
@@ -274,8 +402,18 @@ impl Program {
             self.cached[texture].sent[level] = Some(self.now);
             return;
         }
-        self.work(queue, Work::FillMemory, texture, level);
-        self.cached[texture].sent[level] = Some(self.now);
+        let work = if self.has(Mistake::StageReused) {
+            let stage = self.new_stage();
+            self.m.staged(stage, range);
+            Work::FillStage(stage)
+        } else if self.has(Mistake::ReadWhenRun) {
+            self.slips += 1;
+            Work::FillWhenRun
+        } else {
+            Work::FillMemory
+        };
+        self.work(queue, work, texture, level);
+        self.mark(texture, level);
     }
 
     /// Gives a texture memory on the GPU, and takes it from others if there is too little.
@@ -306,9 +444,33 @@ impl Program {
             for level in 0..self.cached[old].levels.len() {
                 self.work(DRAWS, Work::FillNothing, old, level);
             }
+            let keeps_small = self.has(Mistake::TailThoughtToStay);
             let cached = &mut self.cached[old];
             cached.evicted = true;
-            cached.sent.fill(None);
+            for (sent, (a, b)) in cached.sent.iter_mut().zip(&cached.levels) {
+                if keeps_small && b - a <= 2 && sent.is_some() {
+                    self.slips += 1;
+                } else {
+                    *sent = None;
+                }
+            }
+        }
+    }
+
+    /// Fills a new texture with what an older one with the same levels holds, old or not.
+    fn take_over(&mut self, new: usize) {
+        let old = (0..new).rev().find(|old| {
+            let old = &self.cached[*old];
+            !old.evicted && old.levels == self.cached[new].levels
+        });
+        let Some(old) = old else { return };
+        let source = self.cached[old].texture;
+        for level in 0..self.cached[old].levels.len() {
+            if self.cached[old].sent[level].is_some() {
+                self.slips += u64::from(!self.is_valid(old, level));
+                self.work(DRAWS, Work::FillCopy(source, level, 0, false), new, level);
+                self.mark(new, level);
+            }
         }
     }
 
@@ -328,6 +490,9 @@ impl Program {
         });
         let new = self.cached.len() - 1;
         self.make_room(new);
+        if self.has(Mistake::SameAddress) {
+            self.take_over(new);
+        }
         if self.has(Mistake::ReplacedByOverlap) {
             let (from, to) = self.whole(new);
             for old in 0..new {
@@ -368,7 +533,12 @@ impl Program {
     /// The application wrote.
     pub fn after_write(&mut self, (from, to): (usize, usize)) {
         self.now += 1;
-        self.written[from..to].fill(self.now);
+        let mut end = to;
+        if self.has(Mistake::WriteRoundedDown) {
+            end = from.max(to - to % 4);
+            self.slips += u64::from(end < to);
+        }
+        self.written[from..end].fill(self.now);
         self.on_gpu[from..to].fill(None);
         if self.has(Mistake::WrittenBeforeTheView) {
             for cached in &mut self.cached {
@@ -440,11 +610,21 @@ impl Program {
             };
             self.make_room(texture);
             self.submit(DRAWS);
-            for level in view..self.cached[texture].levels.len() {
+            for level in view..self.end_of_levels(texture) {
                 self.ensure(texture, level, UPLOADS);
             }
         }
         self.submit(UPLOADS);
+    }
+
+    /// Where the loop over the levels that a view needs ends.
+    fn end_of_levels(&mut self, texture: usize) -> usize {
+        let levels = self.cached[texture].levels.len();
+        if self.has(Mistake::LastLevelForgotten) && levels > 1 {
+            self.slips += u64::from(!self.is_valid(texture, levels - 1));
+            return levels - 1;
+        }
+        levels
     }
 
     /// The application draws with a texture.
@@ -454,8 +634,16 @@ impl Program {
         };
         self.make_room(texture);
         let levels = self.cached[texture].levels.len();
-        for level in view..levels {
-            self.ensure(texture, level, DRAWS);
+        let mut behind = Vec::new();
+        for level in view..self.end_of_levels(texture) {
+            let was_sent = self.cached[texture].sent[level].is_some();
+            let is_change = was_sent && !self.is_valid(texture, level);
+            if is_change && self.has(Mistake::UploadBehindTheDraw) {
+                self.slips += 1;
+                behind.push(level);
+            } else {
+                self.ensure(texture, level, DRAWS);
+            }
         }
         let id = self.cached[texture].texture;
         let work = Work::Read { possible: false };
@@ -463,6 +651,15 @@ impl Program {
         self.used[DRAWS] = true;
         self.m
             .work(place, work, id, (view, levels - view), Part::All);
+        for level in behind {
+            self.ensure(texture, level, DRAWS);
+        }
+        if self.has(Mistake::WholeTextureMarked) {
+            for level in 0..levels {
+                self.slips += u64::from(!self.is_valid(texture, level));
+                self.cached[texture].sent[level] = Some(self.now);
+            }
+        }
     }
 
     /// A view that was left behind is still in a table.
@@ -521,9 +718,14 @@ impl Program {
                 let is_free = self.on_gpu[a..b].iter().all(Option::is_none);
                 let is_there = a < to && from < b && is_free;
                 if is_there && !self.is_valid(texture, level) && self.m.rng.one_in(2) {
-                    self.stage += 1;
-                    self.m.staged(self.stage, (a, b));
-                    self.cached[texture].staged[level] = Some((self.stage, self.now));
+                    let stage = self.new_stage();
+                    let mut end = b;
+                    if self.has(Mistake::StagedTooShort) && b - a > 1 {
+                        self.slips += 1;
+                        end -= 1;
+                    }
+                    self.m.staged(stage, (a, end));
+                    self.cached[texture].staged[level] = Some((stage, self.now));
                 }
             }
         }

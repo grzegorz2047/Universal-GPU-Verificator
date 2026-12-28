@@ -2,7 +2,7 @@
 
 use crate::names::{NEVER, NOTHING, Named, Val, Why, ZEROS};
 use crate::order::View;
-use crate::record::{Does, Fate, Kind, Recording};
+use crate::record::{Does, Fate, Kind, Loop, Recording};
 use crate::report::{Event, Fault, Missed, Open, Place, Reads, Report, Rule, RuleReport, Status};
 use crate::space::Piece;
 use crate::state::{Sets, State};
@@ -197,23 +197,31 @@ impl Checker {
     /// same bytes as the other name.
     fn came_back(&self, held: Named, should: Named, from: u64, to: u64) -> bool {
         let loops = &self.recording().loops;
-        if loops.is_empty() || held.1 != 0 || should.1 != 0 {
+        if loops.is_empty() {
             return false;
         }
         let names = self.state.names.borrow();
-        let line = |name: Named| names.line(name.0).max(names.line(names.base(name).0));
-        let (a, b) = (line(held), line(should));
+        let lines = |name: Named| {
+            let writes = names.writes(name.0).map(|by| names.line(by));
+            writes.chain([names.line(names.base(name).0)])
+        };
+        // Copies move bytes, and then a loop at the place where they belong counts.
+        let bases = [names.base(held), names.base(should)];
+        let shifts = [held.1, should.1, bases[0].1, bases[1].1];
+        let is_there = |l: &Loop| {
+            let mut places = shifts.iter().map(|shift| {
+                let [a, b] = [from, to].map(|at| at.wrapping_add_signed(*shift));
+                (a, b)
+            });
+            places.any(|(a, b)| l.from < b && a < l.to)
+        };
         loops.iter().any(|l| {
-            let between = |line: u32| l.after < line && line <= l.until;
+            let between = |name: Named| lines(name).any(|line| l.after < line && line <= l.until);
             let is_val = |name: Named| name.0 == l.val || names.base(name).0 == l.val;
-            let pair = |line: u32, name: Named| {
-                between(line) || is_val(name) || (l.gpu && line <= l.until)
+            let pair = |name: Named| {
+                between(name) || is_val(name) || (l.gpu && lines(name).any(|line| line <= l.until))
             };
-            l.from < to
-                && from < l.to
-                && (between(a) || between(b))
-                && pair(a, held)
-                && pair(b, should)
+            is_there(l) && (between(held) || between(should)) && pair(held) && pair(should)
         })
     }
 
@@ -262,12 +270,16 @@ impl Checker {
         let maybe_zeros = |name: Named| never(name) || names.writes(name.0).next().is_some();
         if (bases[0].0 == ZEROS && maybe_zeros(should))
             || (bases[1].0 == ZEROS && maybe_zeros(held))
+            || (maybe_zeros(held) && maybe_zeros(should))
         {
             return Relation::Open(if never(should) || never(held) {
                 Why::NeverWritten
             } else {
                 possible
             });
+        }
+        if names.is_moved(held.0) || names.is_moved(should.0) {
+            return Relation::Open(Why::SomePart);
         }
         drop(names);
         if self.came_back(held, should, from, to) {
@@ -343,7 +355,7 @@ impl Checker {
     }
 
     /// Compares hashes. Returns whether a range inside the level is surely different.
-    fn use_hashes(&self, pieces: &mut Vec<Both>, level: u32, line: u32) -> bool {
+    fn use_hashes(&self, pieces: &mut [Both], level: u32, line: u32) -> bool {
         let (Some(first), Some(last)) = (pieces.first(), pieces.last()) else {
             return false;
         };
@@ -402,6 +414,12 @@ impl Checker {
                 let last = facts.partition_point(|fact| fact.line <= line);
                 let last = last.checked_sub(1).filter(|last| holds.fact < *last);
                 let last = last.map(|last| &facts[last]).filter(|fact| fact.should);
+                // A hash of another range can say so, too.
+                let loops = &self.recording().loops;
+                let last = last.filter(|fact| {
+                    let is_later = |l: &Loop| l.from < range.1 && range.0 < l.to;
+                    !loops.iter().any(|l| l.until > fact.line && is_later(l))
+                });
                 if let (Some(last), Some(hash)) = (last, holds.hash) {
                     differs |= last.hash.is_some_and(|last| last != hash);
                 }

@@ -577,3 +577,251 @@ fn a_cut_off_line_is_a_warning_and_all_else_an_error() {
     let more = whole.clone() + "{\"type\":\"frame\",\"frame\":1}\n";
     assert!(error(&more).contains("line 8: there is something after the `end`"));
 }
+
+#[test]
+fn hashes_that_lead_back_and_forth_come_to_an_end() {
+    let hash = |start: u32, bytes: u32, text: &str| {
+        format!("hash 'start':{start},'bytes':{bytes},'hash':'{text}'\n")
+    };
+    let (p, q) = (hash(0, 60, "p"), hash(40, 60, "q"));
+    let some = "written 'start':40,'bytes':20,'possible':true\n";
+    // The first name leads to the second one, and later the second one to the first.
+    let found = lines(&[ONE, WRITE, &p, some, &q, &p, &q, FILL, READ, SUBMIT]);
+    assert_eq!(found, [RIGHT]);
+}
+
+#[test]
+fn two_levels_that_nobody_filled_are_not_equal() {
+    let two = "texture 'id':2,'levels':[[0,100]]\n";
+    let back = "read-back 'texture':1,'level':0,'stage':1,'queue':0\n";
+    let fence = "fence-completed 'queue':0,'submission':1\n";
+    let hash = "hash 'start':0,'bytes':100,'hash':'a'\n";
+    let read = "read 'texture':2,'levels':[0,0],'queue':0\nsubmitted 'queue':0,'submission':2\n";
+    let written = "written-back 'stage':1\n";
+    let all = [
+        ONE, two, WRITE, back, SUBMIT, fence, written, hash, WRITE, hash, read,
+    ];
+    assert_ne!(lines(&all), [RIGHT]);
+}
+
+#[test]
+fn a_part_that_the_gpu_left_alone_can_be_newer_than_the_read() {
+    let fill = "filled 'texture':1,'levels':[0,0],'from':'memory','queue':0,'list':5\n";
+    let read = "read 'texture':1,'levels':[0,0],'queue':0,'list':5\n";
+    let some = "gpu-written 'texture':1,'levels':[0,0],'part':'some','queue':0\n";
+    let submit = "submitted 'queue':0,'submission':2,'list':5\n";
+    let found = lines(&[ONE, WRITE, fill, read, WRITE, some, SUBMIT, submit]);
+    assert!(matches!(found[..], [Outcome::Open(_)]), "{found:?}");
+}
+
+#[test]
+fn a_list_number_that_comes_again_is_not_certain_without_reads() {
+    let fill = "filled 'texture':1,'levels':[0,0],'from':'memory','queue':0,'list':5\n";
+    let again = |number: u32| format!("submitted 'queue':0,'submission':{number},'list':5\n");
+    let all = [
+        ONE,
+        WRITE,
+        fill,
+        &again(2),
+        WRITE,
+        FILL,
+        SUBMIT,
+        &again(3),
+        READ,
+    ];
+    let all = all.concat() + "submitted 'queue':0,'submission':4\n";
+    // The old upload runs once more, over the new state.
+    assert_eq!(outcomes(&all), [OVER]);
+    let head = format!("\"contains\":[{ALL}]").replace("\"reads\",", "");
+    let report = report(&with_head(&head, &all));
+    assert!(!report.is_broken());
+    assert!(
+        report.notes[0].contains("submits a list again"),
+        "{:?}",
+        report.notes
+    );
+}
+
+#[test]
+fn two_writes_that_are_only_possible_can_both_have_brought_zeros() {
+    let some = "written 'start':0,'bytes':100,'possible':true,'zeros':true\n";
+    let gpu = "gpu-written 'texture':1,'levels':[0,0],'queue':0\n";
+    let zeros = "gpu-written 'texture':1,'levels':[0,0],'part':'some','from':'zeros','queue':0\n";
+    let found = lines(&[ONE, some, gpu, zeros, FILL, READ, SUBMIT]);
+    assert!(matches!(found[..], [Outcome::Open(_)]), "{found:?}");
+}
+
+#[test]
+fn one_fence_at_the_end_does_not_finish_all_lists() {
+    let work = |list: u32| {
+        format!(
+            "filled 'texture':1,'levels':[0,0],'from':'memory-when-run','queue':0,'list':{list}\n"
+        )
+    };
+    let submit = |list: u32| format!("submitted 'queue':0,'submission':1,'list':{list}\n");
+    let fence = |number: u32| format!("fence-completed 'queue':0,'submission':{number}\n");
+    let submitted = |number: u32| format!("submitted 'queue':0,'submission':{number}\n");
+    let begin = [
+        ONE,
+        WRITE,
+        &work(1),
+        &work(2),
+        &submit(1),
+        &submit(2),
+        &fence(1),
+    ]
+    .concat();
+    // The second upload may still wait when the application writes again.
+    let short = [&begin, READ, WRITE, &submitted(2)].concat();
+    assert_eq!(outcomes(&short), [Outcome::Open(Why::WhileRead)]);
+    assert_eq!(outcomes(&(short + &fence(2))), [RIGHT]);
+}
+
+const SOME: &str = "written 'start':0,'bytes':100,'possible':true\n";
+const HASH: &str = "hash 'start':0,'bytes':100,'hash':'a'\n";
+const JOB: &str = "written 'start':0,'bytes':100,'possible':true,'queue':0\n";
+const LATER: &str = "submitted 'queue':0,'submission':2\n";
+
+#[test]
+fn the_same_bytes_again_can_be_newer_than_what_the_gpu_wrote() {
+    let gpu = "gpu-written 'texture':1,'levels':[0,0],'queue':0\n";
+    let all = [
+        ONE, WRITE, gpu, SUBMIT, HASH, SOME, HASH, FILL, SOME, READ, LATER,
+    ];
+    let found = lines(&all);
+    assert!(matches!(found[..], [Outcome::Open(_)]), "{found:?}");
+}
+
+#[test]
+fn a_copy_to_an_unknown_part_brings_no_new_bytes() {
+    let two = "texture 'id':2,'levels':[[200,100]]\n";
+    let gpu = "gpu-written 'texture':1,'levels':[0,0],'queue':0\n";
+    let there = "gpu-written 'texture':2,'levels':[0,0],'part':'some',\
+                 'from':{'texture':1,'level':0},'queue':0\n";
+    let back = "filled 'texture':1,'levels':[0,0],'from':{'texture':2,'level':0},'queue':0\n";
+    let found = lines(&[ONE, two, gpu, there, back, READ, SUBMIT]);
+    assert!(matches!(found[..], [RIGHT, Outcome::Open(_)]), "{found:?}");
+}
+
+#[test]
+fn a_job_can_write_after_the_processor_until_its_fence() {
+    let job = "written 'start':0,'bytes':100,'queue':0\n";
+    let fence = "fence-completed 'queue':0,'submission':1\n";
+    let found = lines(&[ONE, job, SUBMIT, WRITE, fence, SOME, FILL, READ, LATER]);
+    assert_eq!(found, [Outcome::Open(Why::Order)]);
+}
+
+#[test]
+fn bytes_that_came_back_stay_uncertain_after_a_possible_write() {
+    let all = [ONE, WRITE, FILL, HASH, JOB, WRITE, HASH, READ, SUBMIT].concat();
+    let head = format!("\"contains\":[{ALL}],\"moment\":\"submitted\"");
+    let report = report(&with_head(&head, &all));
+    assert!(!report.is_broken());
+}
+
+#[test]
+fn an_upload_after_a_gpu_write_is_open_without_write_backs() {
+    let all = [ONE, WRITE, DRAWN, SUBMIT, FILL, READ, LATER].concat();
+    assert_eq!(outcomes(&all), [OVER]);
+    let head = format!("\"contains\":[{ALL}]").replace("\"write-backs\",", "");
+    let found = outcomes_of(&with_head(&head, &all));
+    assert_eq!(found, [Outcome::Open(Why::WriteBacks)]);
+}
+
+#[test]
+fn a_copy_that_converts_brings_something_unknown() {
+    let two = "texture 'id':2,'levels':[[0,100]]\n";
+    let copy = |converts: &str| {
+        format!(
+            "filled 'texture':2,'levels':[0,0],'from':{{'texture':1,'level':0}}{converts},'queue':0\n"
+        )
+    };
+    let read = "read 'texture':2,'levels':[0,0],'queue':0\n";
+    let plain = lines(&[ONE, two, WRITE, FILL, &copy(""), read, SUBMIT]);
+    assert_eq!(plain, [RIGHT]);
+    let found = lines(&[
+        ONE,
+        two,
+        WRITE,
+        FILL,
+        &copy(",'converts':true"),
+        read,
+        SUBMIT,
+    ]);
+    assert_eq!(found, [Outcome::Open(Why::Converts)]);
+}
+
+#[test]
+fn lines_and_queues_can_contradict_each_other() {
+    let draw =
+        |list: u32| format!("gpu-written 'texture':1,'levels':[0,0],'queue':0,'list':{list}\n");
+    let submit = |list: u32| format!("submitted 'queue':0,'submission':{list},'list':{list}\n");
+    let read = [FILL, READ, "submitted 'queue':0,'submission':3\n"].concat();
+    // By their lines, the second draw is newer than the write, and the write is newer than the
+    // first draw. But the first draw runs after the second one.
+    let all = [
+        ONE,
+        &draw(1),
+        WRITE,
+        &draw(2),
+        &submit(2),
+        &submit(1),
+        &read,
+    ];
+    assert_eq!(lines(&all), [Outcome::Open(Why::Order)]);
+}
+
+#[test]
+fn bytes_that_came_back_are_known_at_another_address_too() {
+    // Texture 2 lies elsewhere and gets what texture 1 held, and should hold, at two moments.
+    let two = "texture 'id':2,'levels':[[200,100]]\n";
+    let copy = "gpu-written 'texture':2,'levels':[0,0],'from':{'texture':1,'level':0},'queue':0\n";
+    let read = "read 'texture':2,'levels':[0,0],'queue':0\n";
+    let job = "written 'start':0,'bytes':100,'queue':0,'list':9\n";
+    let all = [
+        ONE, two, job, WRITE, FILL, HASH, WRITE, HASH, copy, read, SUBMIT,
+    ];
+    let found = lines(&all);
+    assert!(
+        !found.iter().any(|one| matches!(one, Outcome::Wrong(_))),
+        "{found:?}"
+    );
+}
+
+#[test]
+fn a_possible_write_can_bring_what_was_written_back() {
+    let back = "read-back 'texture':1,'level':0,'stage':1,'queue':0\n";
+    let written = "written-back 'stage':1\n";
+    let fence = "fence-completed 'queue':0,'submission':1\n";
+    // Nobody filled the level. What it holds comes into the memory, and perhaps once more.
+    let begin = [ONE, WRITE, back, SUBMIT, fence, written].concat();
+    let all = [&begin, HASH, SOME, HASH, READ, LATER].concat();
+    let found = outcomes(&all);
+    assert!(matches!(found[..], [Outcome::Open(_)]), "{found:?}");
+    // Without the write, nothing asked for these bytes.
+    assert_eq!(outcomes(&[&begin, HASH, READ, LATER].concat()), [NEVER]);
+}
+
+#[test]
+fn a_hash_of_a_larger_range_can_bring_an_earlier_state_back() {
+    let hash = |bytes: u32, text: &str| format!("hash 'start':0,'bytes':{bytes},'hash':'{text}'\n");
+    let large = "written 'start':0,'bytes':200\n";
+    let job = "written 'start':0,'bytes':200,'queue':0,'list':9\n";
+    // The level has the hash "a", then "b". Then the larger range gets back its first bytes.
+    let all = [
+        ONE,
+        job,
+        large,
+        &hash(100, "a"),
+        &hash(200, "x"),
+        FILL,
+        WRITE,
+        &hash(100, "b"),
+        large,
+        &hash(200, "x"),
+        READ,
+        SUBMIT,
+    ];
+    let found = lines(&all);
+    assert!(!matches!(found[..], [Outcome::Wrong(_)]), "{found:?}");
+}

@@ -58,6 +58,12 @@ impl Order {
             *fences_of.entry((*queue, *submission)).or_default() += 1;
         }
         let whole = recording.has_an_end();
+        // The last unit on each queue that has a fence.
+        let mut newest = vec![0; queues];
+        for (_, queue, submission) in &recording.fences {
+            let group = &groups[&(*queue, *submission)];
+            newest[*queue] = newest[*queue].max(group[group.len() - 1]);
+        }
         // What each fence finished.
         let mut seen: HashMap<(usize, u64), usize> = HashMap::new();
         let mut finished = Vec::with_capacity(recording.fences.len());
@@ -65,7 +71,10 @@ impl Order {
             let group = &groups[&(*queue, *submission)];
             let there = group.partition_point(|unit| units[*unit as usize].line < *line);
             let number = seen.entry((*queue, *submission)).or_default();
-            let one_for_all = fences_of[&(*queue, *submission)] == 1 && whole;
+            // If nothing later has a fence, the recording can end before the fences of the others.
+            let has_a_later_one = group[group.len() - 1] < newest[*queue];
+            let is_alone = fences_of[&(*queue, *submission)] == 1;
+            let one_for_all = is_alone && whole && has_a_later_one;
             let last = if one_for_all {
                 there
             } else {

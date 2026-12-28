@@ -74,6 +74,7 @@ fn write(path: &Path) -> std::io::Result<()> {
 
 #[test]
 #[ignore = "takes long and writes 200 MB"]
+#[allow(clippy::disallowed_methods)] // This measures the program and is not a replay.
 fn a_long_recording_takes_seconds() {
     let path = Path::new(env!("CARGO_TARGET_TMPDIR")).join("contents-size.jsonl");
     write(&path).unwrap();

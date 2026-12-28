@@ -20,12 +20,28 @@ pub(crate) struct Cell {
     pub line: u32,
     /// The line of the last write that is only possible, if it is newer than `line`, or 0.
     pub maybe: u32,
+    /// The line of the last such write that a hash has undone. It can have written the same bytes
+    /// again, and they are newer than what the GPU had written before.
+    pub undone: u32,
+}
+
+impl Cell {
+    /// What a certain write in this line leaves.
+    pub fn new(val: Val, line: u32) -> Self {
+        Self {
+            val,
+            line,
+            maybe: 0,
+            undone: 0,
+        }
+    }
 }
 
 const EMPTY: Cell = Cell {
     val: NEVER,
     line: 0,
     maybe: 0,
+    undone: 0,
 };
 
 /// The application's memory.
@@ -141,8 +157,12 @@ mod tests {
     use crate::names::{NOTHING, ZEROS};
 
     fn cell(val: Val, line: u32) -> Cell {
-        let maybe = 0;
-        Cell { val, line, maybe }
+        Cell {
+            val,
+            line,
+            maybe: 0,
+            undone: 0,
+        }
     }
 
     #[test]
