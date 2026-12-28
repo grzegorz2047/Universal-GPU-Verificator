@@ -828,7 +828,9 @@ fn any_record_can_be_dropped() {
     for seed in seeds(300) {
         let m = cook(seed, ALL[usize::try_from(seed % 4).unwrap()], 60);
         let mut c = Rng(seed ^ 0xd409);
-        let gone: HashSet<usize> = (0..m.lines.len()).filter(|_| c.one_in(6)).collect();
+        // The first line always stays. If only that one is drawn, nothing is missing.
+        let lines = 0..m.lines.len();
+        let gone: HashSet<usize> = lines.filter(|i| c.one_in(6) && *i > 0).collect();
         let (text, numbers) = without(&m, &|i, _| gone.contains(&i), true);
         match try_verdicts(&text, &m.truth, &|line| numbers[line as usize]) {
             Ok(found) => {
