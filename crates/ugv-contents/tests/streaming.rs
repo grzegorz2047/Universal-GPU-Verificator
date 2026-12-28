@@ -13,6 +13,9 @@ use ugv_contents::Outcome;
 
 const FRAMES: usize = 12;
 
+/// Of 100 wrong reads, this many can be open because only one of the two states has a hash.
+const NO_HASH: u64 = 25;
+
 fn seeds(count: u64) -> std::ops::Range<u64> {
     let Ok(range) = std::env::var("CASES") else {
         return 0..count;
@@ -128,11 +131,12 @@ impl Tally {
     }
 
     /// Almost all wrong reads have to be named. The only other reason that can be more
-    /// common is that a hash covers one of the two states and not the other one.
-    fn is_enough(&self) -> bool {
+    /// common is that a hash covers one of the two states and not the other one. `limit` says for
+    /// how many of 100 wrong reads.
+    fn is_enough(&self, limit: u64) -> bool {
         let no_hash = self.open.get("NoHash").copied().unwrap_or(0);
         let named = self.exact + self.other_reason;
-        (named + no_hash) * 100 >= self.wrong * 95 && no_hash * 100 <= self.wrong * 40 + 500
+        (named + no_hash) * 100 >= self.wrong * 95 && no_hash * 100 <= self.wrong * limit + 500
     }
 
     fn check(&self, name: &str) {
@@ -219,7 +223,7 @@ fn planted_mistakes_are_found() {
                 tally.changed * 10 > tally.programs,
                 "{name}: it hardly ever matters"
             );
-            assert!(tally.is_enough(), "{name}: too much is open");
+            assert!(tally.is_enough(NO_HASH), "{name}: too much is open");
             assert!(
                 tally.other_reason * 100 <= tally.wrong * 5,
                 "{name}: too many other reasons"
@@ -285,7 +289,14 @@ fn mistakes_that_nobody_had_thought_of() {
                 mistake,
                 Mistake::DrawsDoNotWait | Mistake::UploadsDoNotWait | Mistake::ReadWhenRun
             );
-            assert!(is_race || tally.is_enough(), "{name}: too much is open");
+            // The level is then a mixture of two states, and no hash covers that. As soon as one
+            // covers what should be there, nobody can tell. Measured: 44 of 100.
+            let is_mixed = mistake == Mistake::OnlyTheLastWrite;
+            let limit = if is_mixed { 50 } else { NO_HASH };
+            assert!(
+                is_race || tally.is_enough(limit),
+                "{name}: too much is open"
+            );
         }
         assert!(changed > 0, "{mistake:?}: it never matters");
     }

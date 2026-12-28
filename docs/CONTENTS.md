@@ -332,6 +332,13 @@ changed because of the recordings below and of two reviews, which made more case
 | small levels are thought to stay when a texture is evicted | 15,790 / 11,330 | 15,790 / 11,330 | 0 / 0 | 0 / 0 | 0 / 0 | 0 / 0 |
 <!-- end of more mistakes -->
 
+If only the last of several writes is sent, many wrong reads are open: 44 % in 4,700 runs (1,155 of 2,628), and none of
+them was called right. The level then holds a mixture of an old state and a new one. No hash was ever computed of this
+mixture, and one covers what should be there, before or after the read. So the file does not show whether the old part
+has other bytes, and 2,385 right reads are open for the same reason. The exact judge below got the 125 such reads of the
+600 runs, each with the lines about its range, and leaves all of them open, too. With a hash of each part, one for the
+state that is sent and one for the state at the read, this can be decided.
+
 Three of them are hardly ever blamed. Without a wait between two queues, or if the GPU reads memory while it changes,
 the draw *can* get the right bytes, so the checker cannot call it wrong. The report counts these cases as "the
 order of the work is not known" and "the memory was written while the GPU could read it". **If a program that waits
