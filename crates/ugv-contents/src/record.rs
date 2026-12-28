@@ -2,7 +2,7 @@
 
 use crate::line::Moment;
 use crate::names::{Names, Val};
-use crate::space::{Cell, Piece};
+use crate::space::Snap;
 use std::collections::{BTreeMap, HashMap};
 
 /// A kind of record that a recording can contain completely.
@@ -52,7 +52,6 @@ pub(crate) struct Texture {
     pub name: Option<String>,
     /// Its first level in the list of all levels.
     pub first: u32,
-    pub loose: bool,
     pub older: bool,
 }
 
@@ -72,6 +71,8 @@ pub(crate) struct Level {
     pub texture: u32,
     /// The number of its range. Equal ranges have the same.
     pub range: u32,
+    /// The range is larger than the level.
+    pub loose: bool,
 }
 
 /// What a recorded piece of work does. The number points into the list with the details.
@@ -206,8 +207,6 @@ pub(crate) struct Fact {
     pub hash: Option<u32>,
     pub zeros: Option<bool>,
     pub snap: u32,
-    /// Whether this is also what the application's memory should hold.
-    pub should: bool,
 }
 
 /// Between two lines, a range came back to the bytes that it had. What happened to it in between
@@ -218,8 +217,8 @@ pub(crate) struct Loop {
     pub after: u32,
     pub until: u32,
     pub val: Val,
-    /// The GPU wrote there, too, so that even the name is not certain.
-    pub gpu: bool,
+    /// Any name from before the end can mean the same bytes, not only those from in between.
+    pub all: bool,
 }
 
 pub(crate) struct Decision {
@@ -256,7 +255,7 @@ pub struct Recording {
     pub(crate) ranges: Vec<(u64, u64)>,
     pub(crate) ops: Vec<Op>,
     pub(crate) parts: Vec<Part>,
-    pub(crate) snaps: Vec<Box<[Piece<Cell>]>>,
+    pub(crate) snaps: Vec<Snap>,
     /// The snapshots of the levels of all work, in a row.
     pub(crate) level_snaps: Vec<u32>,
     pub(crate) sources: Vec<Source>,

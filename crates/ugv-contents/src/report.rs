@@ -188,6 +188,8 @@ pub struct Report {
     pub rules: Vec<RuleReport>,
     /// What was found, the most frequent cause first.
     pub faults: Vec<Fault>,
+    /// The same for reads that are only possible. They are open cases.
+    pub possible: Vec<Fault>,
     /// How many reads were checked.
     pub reads: Reads,
     /// Those about which nobody can tell.
@@ -215,6 +217,24 @@ impl Fault {
             (Rule::UpToDate, None, _) => "old".to_owned(),
             (Rule::NotOverwritten, _, Some(line)) => format!("overwritten by line {line}"),
             (Rule::NotOverwritten, _, None) => "overwritten".to_owned(),
+        }
+    }
+
+    fn show(&self, number: usize, lines: &mut Vec<String>) {
+        let mut line = format!("  {number}. {}: {}", self.place, self.words());
+        line += &format!(". {}", count(self.reads, "read"));
+        line += &format!(" of {}", count(self.levels as u64, "level"));
+        if self.textures > 1 {
+            line += &format!(" in {} textures", self.textures);
+        }
+        lines.push(line);
+        for event in &self.events {
+            let frame = event.frame.map(|frame| format!("frame {frame}: "));
+            let frame = frame.unwrap_or_default();
+            lines.push(format!(
+                "       line {:>3}  {frame}{}",
+                event.line, event.text
+            ));
         }
     }
 }
@@ -247,29 +267,22 @@ impl Report {
             }
             lines.push(line);
         }
-        if !self.faults.is_empty() {
-            lines.push("\nFAULTS".to_owned());
-        }
-        for (i, fault) in self.faults.iter().take(SHOWN).enumerate() {
-            let mut line = format!("  {}. {}: {}", i + 1, fault.place, fault.words());
-            line += &format!(". {}", count(fault.reads, "read"));
-            line += &format!(" of {}", count(fault.levels as u64, "level"));
-            if fault.textures > 1 {
-                line += &format!(" in {} textures", fault.textures);
+        let faults = [
+            ("FAULTS", &self.faults),
+            (
+                "WRONG IF THEY ARE READ (only possible reads, no faults)",
+                &self.possible,
+            ),
+        ];
+        for (title, faults) in faults.iter().filter(|(_, faults)| !faults.is_empty()) {
+            lines.push(format!("\n{title}"));
+            for (i, fault) in faults.iter().take(SHOWN).enumerate() {
+                fault.show(i + 1, &mut lines);
             }
-            lines.push(line);
-            for event in &fault.events {
-                let frame = event.frame.map(|frame| format!("frame {frame}: "));
-                let frame = frame.unwrap_or_default();
-                lines.push(format!(
-                    "       line {:>3}  {frame}{}",
-                    event.line, event.text
-                ));
+            if faults.len() > SHOWN {
+                let rest = faults.len() - SHOWN;
+                lines.push(format!("  and {rest} more, see --json"));
             }
-        }
-        if self.faults.len() > SHOWN {
-            let rest = self.faults.len() - SHOWN;
-            lines.push(format!("  and {rest} more, see --json"));
         }
         let Reads {
             right,

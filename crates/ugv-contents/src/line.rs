@@ -60,9 +60,9 @@ macro_rules! line {
         }
 
         impl Line {
-            /// The first key that is there and not in the list.
+            /// The first key that is there and not in the list. A time can be everywhere.
             pub fn other_key(&self, allowed: &[&str]) -> Option<&'static str> {
-                $(if self.$name.is_some() && !allowed.contains(&$key) {
+                $(if $key != "t" && self.$name.is_some() && !allowed.contains(&$key) {
                     return Some($key);
                 })*
                 None
@@ -76,7 +76,7 @@ line! {
     name "name" String,
     levels "levels" Levels,
     level "level" u32,
-    loose "loose" bool,
+    loose "loose" LooseLine,
     older "older" bool,
     start "start" u64,
     bytes "bytes" u64,
@@ -172,6 +172,35 @@ impl<'de> Deserialize<'de> for Levels {
             }
         }
         input.deserialize_seq(Any)
+    }
+}
+
+/// Which levels are smaller than their ranges.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LooseLine {
+    /// All of them, or none.
+    All(bool),
+    /// The first and the last one.
+    Some([u64; 2]),
+}
+
+impl<'de> Deserialize<'de> for LooseLine {
+    fn deserialize<D: Deserializer<'de>>(input: D) -> Result<Self, D::Error> {
+        struct Any;
+        impl<'de> Visitor<'de> for Any {
+            type Value = LooseLine;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("`true`, or `[first,last]`")
+            }
+            fn visit_bool<E: Error>(self, all: bool) -> Result<LooseLine, E> {
+                Ok(LooseLine::All(all))
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<LooseLine, A::Error> {
+                let pair = serde::de::value::SeqAccessDeserializer::new(seq);
+                Ok(LooseLine::Some(Deserialize::deserialize(pair)?))
+            }
+        }
+        input.deserialize_any(Any)
     }
 }
 

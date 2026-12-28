@@ -29,6 +29,7 @@ struct Tally {
     changed: u64,
     /// In how many of these a fault was found.
     noticed: u64,
+    /// Certain reads.
     reads: u64,
     /// Certain reads that got wrong bytes, and what the checker said about them.
     wrong: u64,
@@ -36,32 +37,34 @@ struct Tally {
     other_reason: u64,
     open: BTreeMap<String, u64>,
     called_right: u64,
-    /// The same for reads that are only possible.
+    /// Reads that are only possible, and those of them that would have got wrong bytes.
+    all_possible: u64,
     possible: u64,
     possible_called_right: u64,
     /// Right reads that were called faults, and those that were left open.
     false_faults: u64,
     right_open: BTreeMap<String, u64>,
+    possible_right_open: u64,
 }
 
 impl Tally {
     fn add(&mut self, program: &Program) {
         let machine = &program.m;
-        let found = verdicts(&machine.text(), &machine.truth, &|line| line);
+        let found = verdicts(machine);
         assert!(found.report.notes.is_empty(), "{:?}", found.report.notes);
-        assert_eq!(
-            found.reads.len(),
-            machine.truth.len(),
-            "every read has a verdict"
-        );
         self.programs += 1;
         let (mut is_changed, mut is_noticed) = (false, false);
         for (read, is_right) in &found.reads {
-            self.reads += 1;
+            if read.possible {
+                self.all_possible += 1;
+            } else {
+                self.reads += 1;
+            }
             if *is_right {
                 match read.outcome {
                     Outcome::Right => {}
                     Outcome::Wrong(_) => self.false_faults += 1,
+                    Outcome::Open(_) if read.possible => self.possible_right_open += 1,
                     Outcome::Open(why) => {
                         *self.right_open.entry(format!("{why:?}")).or_default() += 1;
                     }
@@ -109,7 +112,19 @@ impl Tally {
             self.open.values().sum::<u64>(),
             self.called_right + self.possible_called_right,
             self.open,
-        ) + &format!("; only possible: {}", self.possible)
+        ) + &format!(
+            "; right, but open: {} {:?}; only possible: {}, wrong {}, right, but open {}",
+            self.right_open.values().sum::<u64>(),
+            self.right_open,
+            self.all_possible,
+            self.possible,
+            self.possible_right_open,
+        )
+    }
+
+    /// How many of 100 wrong reads were named.
+    fn named(&self) -> u64 {
+        (self.exact + self.other_reason) * 100 / self.wrong.max(1)
     }
 
     fn check(&self, name: &str) {
@@ -153,11 +168,7 @@ fn a_correct_program_has_no_faults() {
     for strategy in STRATEGIES {
         let tally = tally(strategy, None, seeds(300));
         let name = format!("{strategy:?}");
-        println!(
-            "{} right, but open: {:?}",
-            tally.row(&name),
-            tally.right_open
-        );
+        println!("{}", tally.row(&name));
         tally.check(&name);
         assert_eq!(
             tally.wrong, 0,
@@ -213,7 +224,7 @@ fn planted_mistakes_are_found() {
 #[test]
 fn a_mistake_is_named_together_with_the_decision() {
     let program = run(3, Strategy::Late, Some(Mistake::ReplacedByOverlap), FRAMES);
-    let found = verdicts(&program.m.text(), &program.m.truth, &|line| line);
+    let found = verdicts(&program.m);
     let faults = &found.report.faults;
     let why = "decided: ended, because another texture lies on it";
     let mut events = faults.iter().flat_map(|fault| &fault.events);
@@ -233,12 +244,12 @@ fn without_exact_writes_more_is_open_but_nothing_is_called_right() {
             let tally = tally_with(Strategy::Late, mistake, notice, seeds(20));
             let name = mistake.map_or("no mistake".to_owned(), |mistake| format!("{mistake:?}"));
             let name = format!("{name}, {notice:?}");
-            println!(
-                "{} right, but open: {:?}",
-                tally.row(&name),
-                tally.right_open
-            );
+            println!("{}", tally.row(&name));
             tally.check(&name);
+            if mistake.is_some() {
+                assert!(tally.changed > 0, "{name}: it never matters");
+                assert!(tally.named() >= 30, "{name}: too much is open");
+            }
         }
     }
 }
@@ -249,15 +260,23 @@ fn without_exact_writes_more_is_open_but_nothing_is_called_right() {
 fn mistakes_that_nobody_had_thought_of() {
     println!("{HEAD}");
     for mistake in MORE {
+        let mut changed = 0;
         for strategy in [Strategy::Needed, Strategy::Late] {
             let tally = tally(strategy, Some(mistake), seeds(30));
             let name = format!("{mistake:?}, {strategy:?}");
-            println!(
-                "{} right, but open: {:?}",
-                tally.row(&name),
-                tally.right_open
-            );
+            println!("{}", tally.row(&name));
             tally.check(&name);
+            changed += tally.changed;
+            // With a wait that is missing, the read can get the right bytes, too.
+            let is_race = matches!(
+                mistake,
+                Mistake::DrawsDoNotWait | Mistake::UploadsDoNotWait | Mistake::ReadWhenRun
+            );
+            assert!(
+                is_race || tally.wrong == 0 || tally.named() >= 95,
+                "{name}: too much is open"
+            );
         }
+        assert!(changed > 0, "{mistake:?}: it never matters");
     }
 }

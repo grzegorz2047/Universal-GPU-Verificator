@@ -6,8 +6,7 @@
 
 #![allow(dead_code)]
 
-use std::collections::{BTreeSet, HashSet};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use ugv_contents::{Outcome, ReadOf, Recording, Report, Rule, check_each};
 
 /// The size of a cell.
@@ -62,6 +61,8 @@ pub enum Work {
     /// Texture, level, first cell in it.
     FillCopy(usize, usize, usize, bool),
     GpuWrite,
+    /// The same record, but the bytes stay what they should be.
+    GpuSame,
     GpuZeros,
     GpuCopy(usize, usize, usize, bool),
     ReadBack(u64),
@@ -74,11 +75,31 @@ pub enum Work {
 pub enum Notice {
     /// Each write is recorded as it was.
     Exact,
-    /// Writes are only possible, and there is a hash of everything that is sent.
+    /// Only the blocks that were written are known, and there is a hash of everything that is sent.
     HashWhenSent,
     /// There is also a hash of everything that is read.
     HashWhenRead,
 }
+
+/// The size of a block, as a program without exact writes knows it: 4096 bytes.
+pub const BLOCK: usize = 16;
+
+/// The whole blocks around a range.
+pub fn blocks((from, to): (usize, usize)) -> (usize, usize) {
+    (from - from % BLOCK, to.next_multiple_of(BLOCK))
+}
+
+/// What a `hash` says.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Says {
+    Hash,
+    Both,
+    /// Only whether all is zero.
+    Zeros,
+}
+
+/// The line of a read, that of its submission, and the level.
+type Key = (u32, u32, u32);
 
 /// What was in the memory, and the line of the write.
 type Cells = Vec<(u64, u32)>;
@@ -151,17 +172,31 @@ pub struct Machine {
     pub moment_submitted: bool,
     pub notice: Notice,
     /// Whether each read got the right bytes, by line, line of the submission and level.
-    pub truth: HashMap<(u32, u32, u32), bool>,
+    pub truth: HashMap<Key, bool>,
+    /// Wrong reads whose level holds only what the application wrote later.
+    pub newer: HashSet<Key>,
     /// For wrong reads, the rules that the bytes say were broken, one or more.
-    pub reasons: HashMap<(u32, u32, u32), BTreeSet<Rule>>,
+    pub reasons: HashMap<Key, BTreeSet<Rule>>,
     /// All that each cell of the application's memory ever held, or should have held.
     was: HashSet<(usize, u64)>,
+    /// Bytes that work on the GPU wrote once more. Then they are as old as that work.
+    again: HashSet<(usize, u64)>,
+    /// What was in the memory before the recording.
+    first: Vec<u64>,
     /// All content that was in the application's memory anywhere.
     known: HashSet<u64>,
     /// The cells of levels that the application itself copied there.
     copied: HashSet<(usize, usize, usize)>,
     /// All that each cell of a level ever held.
     had: HashSet<(usize, usize, usize, u64)>,
+    /// The first line in which the processor wrote something to a cell that was never there before.
+    wrote: HashMap<(usize, u64), u32>,
+    /// Bytes from before the recording that were written to another place, too.
+    lent: HashSet<u64>,
+    /// Whether a write-back brought something else than the newest state.
+    pub is_older_back: bool,
+    /// How many writes are missing in the recording.
+    pub hidden: usize,
 }
 
 impl Machine {
@@ -182,7 +217,6 @@ impl Machine {
             rng,
             lines: vec![head],
             processor: real.iter().map(|val| (*val, 0)).collect(),
-            real,
             gpu: vec![(0, 0); cells],
             textures: Vec::new(),
             queues: (0..queues).map(|_| Queue::default()).collect(),
@@ -191,11 +225,19 @@ impl Machine {
             moment_submitted,
             notice: Notice::Exact,
             truth: HashMap::new(),
+            newer: HashSet::new(),
             reasons: HashMap::new(),
             was: HashSet::new(),
+            again: HashSet::new(),
+            first: real.clone(),
+            real,
             known: HashSet::new(),
             copied: HashSet::new(),
             had: HashSet::new(),
+            wrote: HashMap::new(),
+            lent: HashSet::new(),
+            is_older_back: false,
+            hidden: 0,
         }
     }
 
@@ -262,10 +304,14 @@ impl Machine {
 
     /// The processor writes new bytes, zeros, or the same bytes again.
     pub fn written(&mut self, (from, to): (usize, usize), zeros: bool, same: bool, possible: bool) {
+        let (first, end) = match self.notice {
+            Notice::Exact => (from, to),
+            _ => blocks((from, to)),
+        };
         let mut text = format!(
             "\"type\":\"written\",\"start\":{},\"bytes\":{}",
-            from as u64 * CELL,
-            (to - from) as u64 * CELL
+            first as u64 * CELL,
+            (end - first) as u64 * CELL
         );
         if possible || self.notice != Notice::Exact {
             text += ",\"possible\":true";
@@ -276,6 +322,8 @@ impl Machine {
         let line = self.say(text);
         let some = possible.then(|| self.rng.range(to - from));
         let none = possible && self.rng.one_in(3);
+        // Zeros are the only bytes that such a write brings twice, and nobody has to notice.
+        let quiet = possible && !zeros && !same && self.rng.one_in(3);
         for cell in from..to {
             let inside = some.is_none_or(|(a, b)| (a..b).contains(&(cell - from)));
             if none || !inside {
@@ -283,31 +331,111 @@ impl Machine {
             }
             let val = if same {
                 self.real[cell]
-            } else if zeros {
+            } else if zeros || (quiet && self.rng.one_in(2)) {
                 0
             } else {
                 self.rng.next()
             };
-            self.real[cell] = val;
-            self.processor[cell] = (val, line);
-            self.was.insert((cell, val));
-            self.known.insert(val);
+            self.set(cell, val, line);
         }
     }
 
-    pub fn hash(&mut self, (from, to): (usize, usize), with_zeros: bool) {
+    fn set(&mut self, cell: usize, val: u64, line: u32) {
+        self.real[cell] = val;
+        self.processor[cell] = (val, line);
+        self.known.insert(val);
+        // Bytes that were there before, also those from before the recording, are not newer.
+        if self.was.insert((cell, val)) && self.first[cell] != val {
+            self.wrote.insert((cell, val), line);
+        }
+    }
+
+    /// The processor writes these bytes, and the recording does not tell that they are not new.
+    pub fn written_bytes(&mut self, from: usize, bytes: &[u64]) {
+        let line = self.say(format!(
+            "\"type\":\"written\",\"start\":{},\"bytes\":{}",
+            from as u64 * CELL,
+            bytes.len() as u64 * CELL
+        ));
+        for (cell, val) in (from..).zip(bytes) {
+            self.set(cell, *val, line);
+        }
+    }
+
+    /// The processor writes what is at `source` since before the recording. Returns false if
+    /// something else is there, or if these bytes are in a third place already.
+    pub fn written_from_before(&mut self, (from, to): (usize, usize), source: usize) -> bool {
+        let end = source + (to - from);
+        if end > self.real.len() || (source < to && from < end) {
+            return false;
+        }
+        let is_old = |cell: usize| {
+            let untouched = self.processor[cell].1 == 0 && self.gpu[cell].1 == 0;
+            let val = self.processor[cell].0;
+            untouched && self.real[cell] == val && !self.lent.contains(&val)
+        };
+        if !(source..end).all(is_old) {
+            return false;
+        }
+        let bytes = self.real[source..end].to_vec();
+        if self.was_here(from, &bytes) {
+            return false;
+        }
+        self.lent.extend(&bytes);
+        self.written_bytes(from, &bytes);
+        true
+    }
+
+    /// The processor writes, and nobody records it. Only the hashes before and after it show it.
+    pub fn hidden_write(&mut self, (from, to): (usize, usize)) {
+        self.hash((from, to), false);
+        let line = self.line();
+        let (a, b) = self.rng.range(to - from);
+        for cell in from + a..from + b {
+            let val = self.rng.next();
+            self.set(cell, val, line);
+        }
+        self.hash((from, to), false);
+        self.hidden += 1;
+    }
+
+    /// Whether the application's memory holds what it should in a range, so that nothing is
+    /// waiting for a write-back.
+    pub fn is_written_back(&self, (from, to): (usize, usize)) -> bool {
+        let should = self.should(from, &self.processor[from..to].to_vec());
+        should == self.real[from..to]
+    }
+
+    /// Whether one of these bytes was in the memory at the same place before.
+    pub fn was_here(&self, from: usize, bytes: &[u64]) -> bool {
+        let mut cells = (from..).zip(bytes);
+        cells.any(|(cell, val)| self.was.contains(&(cell, *val)) || self.first[cell] == *val)
+    }
+
+    /// Whether all submitted work has run.
+    pub fn is_idle(&self) -> bool {
+        self.queues.iter().all(|queue| queue.units.is_empty())
+    }
+
+    pub fn hash(&mut self, range: (usize, usize), with_zeros: bool) {
+        self.hash_says(range, if with_zeros { Says::Both } else { Says::Hash });
+    }
+
+    pub fn hash_says(&mut self, (from, to): (usize, usize), says: Says) {
         let mut hash: u64 = 7;
         for val in &self.real[from..to] {
             hash = Rng(hash ^ val).next();
         }
         let zeros = self.real[from..to].iter().all(|val| *val == 0);
-        let zeros = if with_zeros {
-            format!(",\"zeros\":{zeros}")
-        } else {
-            String::new()
-        };
+        let mut text = String::new();
+        if says != Says::Zeros {
+            text += &format!(",\"hash\":\"{hash:x}\"");
+        }
+        if says != Says::Hash {
+            text += &format!(",\"zeros\":{zeros}");
+        }
         self.say(format!(
-            "\"type\":\"hash\",\"start\":{},\"bytes\":{},\"hash\":\"{hash:x}\"{zeros}",
+            "\"type\":\"hash\",\"start\":{},\"bytes\":{}{text}",
             from as u64 * CELL,
             (to - from) as u64 * CELL
         ));
@@ -365,7 +493,9 @@ impl Machine {
         let id = |texture: usize| self.textures[texture].id;
         let mut text = match work {
             Work::Read { .. } => "\"type\":\"read\"",
-            Work::GpuWrite | Work::GpuZeros | Work::GpuCopy(..) => "\"type\":\"gpu-written\"",
+            Work::GpuWrite | Work::GpuSame | Work::GpuZeros | Work::GpuCopy(..) => {
+                "\"type\":\"gpu-written\""
+            }
             Work::ReadBack(_) => "\"type\":\"read-back\"",
             Work::MemoryWrite(..) => "\"type\":\"written\"",
             _ => "\"type\":\"filled\"",
@@ -528,6 +658,7 @@ impl Machine {
                     op.work,
                     Work::Read { .. }
                         | Work::GpuWrite
+                        | Work::GpuSame
                         | Work::GpuZeros
                         | Work::GpuCopy(..)
                         | Work::MemoryWrite(..)
@@ -625,7 +756,11 @@ impl Machine {
         let Some(Some((from, content))) = self.copies.get(&stage) else {
             panic!("the copy is not finished");
         };
-        self.real[*from..from + content.len()].copy_from_slice(content);
+        let (from, to) = (*from, *from + content.len());
+        let should = self.should(from, &self.processor[from..to].to_vec());
+        self.is_older_back |= *content != should;
+        self.again.extend((from..to).zip(content.iter().copied()));
+        self.real[from..to].copy_from_slice(content);
     }
 
     pub fn is_copied(&self, stage: u64) -> bool {
@@ -657,7 +792,7 @@ impl Machine {
     /// Notes whether a read of these cells of a level gets the right bytes, and if not, why.
     fn note(
         &mut self,
-        key: (u32, u32, u32),
+        (key, line): (Key, u32),
         (texture, level): (usize, usize),
         (a, b): (usize, usize),
         should: &[u64],
@@ -674,6 +809,14 @@ impl Machine {
         self.truth.insert(key, wrong.is_empty());
         if wrong.is_empty() {
             return;
+        }
+        let is_later = |at: &usize| {
+            let wrote = self.wrote.get(&(from + *at, held[*at]));
+            let is_again = self.again.contains(&(from + *at, held[*at]));
+            held[*at] != 0 && !is_again && wrote.is_some_and(|wrote| *wrote > line)
+        };
+        if wrong.iter().all(is_later) {
+            self.newer.insert(key);
         }
         let rule = |at: usize| {
             if self.had.contains(&(texture, level, at, should[at])) {
@@ -699,9 +842,12 @@ impl Machine {
                 if none || some.is_some_and(|(a, b)| !(a..b).contains(&(cell - from))) {
                     continue;
                 }
-                let val = if zeros { 0 } else { self.rng.next() };
+                let quiet = possible && self.rng.one_in(4);
+                let val = if zeros || quiet { 0 } else { self.rng.next() };
                 self.real[cell] = val;
                 self.gpu[cell] = (val, op.at);
+                self.was.insert((cell, val));
+                self.known.insert(val);
             }
             return;
         }
@@ -720,7 +866,7 @@ impl Machine {
                 Work::Read { .. } => {
                     let should = self.should(from, &op.snaps[i]);
                     let key = (op.line, submitted, u32::try_from(level).unwrap());
-                    self.note(key, (op.texture, level), (a, b), &should);
+                    self.note((key, op.at), (op.texture, level), (a, b), &should);
                     continue;
                 }
                 Work::ReadBack(stage) => {
@@ -743,6 +889,12 @@ impl Machine {
                         news.push((val, val));
                     }
                 }
+                Work::GpuSame => {
+                    let should = self.should(from, &op.snaps[i]);
+                    news.extend(should[a..b].iter().map(|val| (*val, *val)));
+                    self.again
+                        .extend((from + a..).zip(should[a..b].iter().copied()));
+                }
                 Work::FillCopy(texture, level, at, converts)
                 | Work::GpuCopy(texture, level, at, converts) => {
                     let level = level + i;
@@ -757,7 +909,7 @@ impl Machine {
                         let (first, count) = op.source;
                         let end = first.saturating_add(count).min(held.len());
                         let key = (op.line, submitted, u32::try_from(level).unwrap());
-                        self.note(key, (texture, level), (first, end), &should);
+                        self.note((key, op.at), (texture, level), (first, end), &should);
                     }
                     let salt = if converts { u64::from(op.at) << 32 } else { 0 };
                     let change = |val: u64, cell: usize| {
@@ -776,7 +928,10 @@ impl Machine {
                 }
                 Work::MemoryWrite(..) => {}
             }
-            let is_gpu = matches!(op.work, Work::GpuWrite | Work::GpuZeros | Work::GpuCopy(..));
+            let is_gpu = matches!(
+                op.work,
+                Work::GpuWrite | Work::GpuSame | Work::GpuZeros | Work::GpuCopy(..)
+            );
             for (at, (should, holds)) in (a..b).zip(news) {
                 self.textures[op.texture].held[level][at] = holds;
                 self.had.insert((op.texture, level, at, holds));
@@ -809,26 +964,43 @@ pub struct Verdicts {
     pub report: Report,
     /// The read, and whether it really got the right bytes.
     pub reads: Vec<(ReadOf, bool)>,
+    /// Reads that never happened.
+    pub invented: Vec<ReadOf>,
 }
 
 /// Checks a recording and looks up the truth about each read. `line_of` gives the original number
 /// of a line, if some were removed.
-pub fn verdicts(
+pub fn try_verdicts(
     text: &str,
-    truth: &HashMap<(u32, u32, u32), bool>,
+    truth: &HashMap<Key, bool>,
     line_of: &dyn Fn(u32) -> u32,
-) -> Verdicts {
-    let recording =
-        Recording::read("test", text.as_bytes()).unwrap_or_else(|e| panic!("{e}\n{text}"));
+) -> Result<Verdicts, String> {
+    let recording = Recording::read("test", text.as_bytes())?;
     let mut reads = Vec::new();
+    let mut invented = Vec::new();
     let report = check_each(recording, &mut |read| {
         let key = (line_of(read.line), line_of(read.submitted), read.level);
-        // The implicit reads of copies have no entry.
-        if let Some(is_right) = truth.get(&key) {
-            reads.push((read, *is_right));
+        match truth.get(&key) {
+            Some(is_right) => reads.push((read, *is_right)),
+            None => invented.push(read),
         }
     });
-    Verdicts { report, reads }
+    Ok(Verdicts {
+        report,
+        reads,
+        invented,
+    })
+}
+
+/// The same for a whole recording, which has to be accepted.
+pub fn verdicts(m: &Machine) -> Verdicts {
+    let text = m.text();
+    let found = try_verdicts(&text, &m.truth, &|line| line);
+    let found = found.unwrap_or_else(|e| panic!("{e}\n{text}"));
+    assert!(found.invented.is_empty(), "{:?}\n{text}", found.invented);
+    let count = found.reads.len();
+    assert_eq!(count, m.truth.len(), "every read has a verdict\n{text}");
+    found
 }
 
 /// Whether the checker contradicts the truth.

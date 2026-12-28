@@ -2,6 +2,7 @@
 
 use crate::names::{NEVER, Val};
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 /// A range with one thing in all of it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -97,6 +98,79 @@ impl Space {
     }
 }
 
+/// What a range held at one moment, piece by piece. A large level can have many pieces, of which a
+/// frame changes only a few, so the snapshots share blocks of them.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Snap(Vec<Arc<[Piece<Cell>]>>);
+
+/// How many pieces a new block has at most.
+const BLOCK: usize = 64;
+
+impl Snap {
+    /// Keeps these pieces, and shares with `last` what is still the same.
+    pub fn new(pieces: &[Piece<Cell>], last: Option<&Self>) -> Self {
+        let mut blocks = Vec::with_capacity(pieces.len().div_ceil(BLOCK));
+        let (mut done, mut at) = (0, 0);
+        for block in last.into_iter().flat_map(|last| &last.0) {
+            while pieces.get(at).is_some_and(|p| p.from < block[0].from) {
+                at += 1;
+            }
+            if pieces[at..].starts_with(block) {
+                blocks.extend(pieces[done..at].chunks(BLOCK).map(Arc::from));
+                blocks.push(Arc::clone(block));
+                at += block.len();
+                done = at;
+            }
+        }
+        blocks.extend(pieces[done..].chunks(BLOCK).map(Arc::from));
+        Self(blocks)
+    }
+
+    pub fn pieces(&self) -> impl Iterator<Item = &Piece<Cell>> {
+        self.0.iter().flat_map(|block| block.iter())
+    }
+
+    /// The pieces of a range, whole.
+    pub fn within(&self, from: u64, to: u64) -> impl Iterator<Item = &Piece<Cell>> {
+        let first = self
+            .0
+            .partition_point(|block| block[block.len() - 1].to <= from);
+        let all = self.0[first..].iter().flat_map(|block| block.iter());
+        all.skip_while(move |piece| piece.to <= from)
+            .take_while(move |piece| piece.from < to)
+    }
+
+    pub fn is(&self, pieces: &[Piece<Cell>]) -> bool {
+        self.pieces().eq(pieces)
+    }
+}
+
+/// Addresses that something happened to.
+#[derive(Default)]
+pub(crate) struct Touched {
+    /// The end of each range, by its beginning. They neither overlap nor touch each other.
+    map: BTreeMap<u64, u64>,
+}
+
+impl Touched {
+    pub fn add(&mut self, from: u64, to: u64) {
+        let (mut from, mut to) = (from, to);
+        while let Some((a, b)) = self.map.range(..=to).next_back().map(|(a, b)| (*a, *b)) {
+            if b < from {
+                break;
+            }
+            self.map.remove(&a);
+            (from, to) = (from.min(a), to.max(b));
+        }
+        self.map.insert(from, to);
+    }
+
+    pub fn overlaps(&self, from: u64, to: u64) -> bool {
+        let last = self.map.range(..to).next_back();
+        last.is_some_and(|(_, end)| *end > from)
+    }
+}
+
 /// Finds all ranges that overlap another one.
 pub(crate) struct Overlaps {
     /// Start, end and number, sorted.
@@ -188,6 +262,47 @@ mod tests {
         assert_eq!(space.get(22, 25).len(), 1);
         space.set(15, 35, cell(ZEROS, 1));
         assert_eq!(space.get(10, 50).len(), 1);
+    }
+
+    #[test]
+    fn snapshots_share_what_did_not_change() {
+        let mut space = Space::default();
+        for line in 0..1000_u32 {
+            space.set(u64::from(line), u64::from(line) + 1, cell(ZEROS, line + 1));
+        }
+        let first = space.get(0, 1000);
+        let first = (Snap::new(&first, None), first);
+        // One piece changes, one goes away, and one is cut in two.
+        space.set(500, 501, cell(NOTHING, 5000));
+        space.set(700, 702, cell(NOTHING, 5001));
+        let pieces = space.get(0, 1000);
+        let second = Snap::new(&pieces, Some(&first.0));
+        assert!(second.is(&pieces) && first.0.is(&first.1) && !second.is(&first.1));
+        let is_shared = |block: &&Arc<_>| first.0.0.iter().any(|old| Arc::ptr_eq(old, block));
+        assert_eq!(
+            second.0.iter().filter(is_shared).count(),
+            first.0.0.len() - 2
+        );
+        let found: Vec<_> = second.within(499, 502).map(|piece| piece.from).collect();
+        assert_eq!(found, [499, 500, 501]);
+        assert_eq!(second.within(701, 702).count(), 1);
+    }
+
+    #[test]
+    fn touched_ranges_grow_together() {
+        let mut touched = Touched::default();
+        let mut all = [false; 60];
+        for (from, to) in [(10, 20), (40, 50), (20, 25), (5, 11), (30, 31), (24, 45)] {
+            touched.add(from, to);
+            all[from as usize..to as usize].fill(true);
+            for from in 0..59_u64 {
+                for to in from + 1..60 {
+                    let is_there = all[from as usize..to as usize].contains(&true);
+                    assert_eq!(touched.overlaps(from, to), is_there, "{from}..{to}");
+                }
+            }
+        }
+        assert_eq!(touched.map.len(), 1);
     }
 
     #[test]

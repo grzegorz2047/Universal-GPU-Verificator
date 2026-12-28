@@ -12,6 +12,8 @@ pub enum Why {
     Incomplete,
     /// The read is only possible.
     PossibleRead,
+    /// Two hashes of a range differ, and no write in between was recorded.
+    Contradiction,
     /// The order of two queues, or of a queue and the application, is not known.
     Order,
     /// A write is only possible.
@@ -38,9 +40,10 @@ pub enum Why {
 
 impl Why {
     /// All of them.
-    pub const ALL: [Self; 13] = [
+    pub const ALL: [Self; 14] = [
         Self::Incomplete,
         Self::PossibleRead,
+        Self::Contradiction,
         Self::Order,
         Self::PossibleWrite,
         Self::SomePart,
@@ -58,7 +61,10 @@ impl Why {
     pub fn words(self) -> &'static str {
         match self {
             Self::Incomplete => "wrong as far as the file shows, but it is not complete",
-            Self::PossibleRead => "the read is only possible",
+            Self::PossibleRead => "wrong if it is read, but the read is only possible",
+            Self::Contradiction => {
+                "a write is missing: two hashes differ, and nothing lies between"
+            }
             Self::Order => "the order of the work is not known",
             Self::PossibleWrite => "a write is only possible",
             Self::SomePart => "nobody knows which part was written or read",
@@ -117,7 +123,7 @@ struct Entry {
     base: Named,
     /// The line of the write, or 0.
     line: u32,
-    /// The write surely changed something, but nobody knows where.
+    /// The write went to a part that nobody knows.
     somewhere: bool,
     /// The write copied bytes, so they can be the same as those with another name.
     moving: bool,
@@ -162,7 +168,7 @@ impl Names {
         self.add(Kind::Plain, line)
     }
 
-    /// The name of a new write that changes at least one byte of its range.
+    /// The name of a new write to a part that nobody knows.
     pub fn somewhere(&mut self, line: u32) -> Val {
         let val = self.add(Kind::Plain, line);
         self.all[val.0 as usize].somewhere = true;
@@ -174,11 +180,6 @@ impl Names {
         let val = self.add(Kind::Plain, line);
         self.all[val.0 as usize].moving = true;
         val
-    }
-
-    /// The bytes of a write turned out to be the same as others.
-    pub fn is_no_news(&mut self, val: Val) {
-        self.all[val.0 as usize].moving = true;
     }
 
     pub fn back(&mut self, number: u32, line: u32) -> Val {
@@ -233,10 +234,10 @@ impl Names {
         })
     }
 
-    /// The newest write, if it surely changed something somewhere.
-    pub fn last_somewhere(&self, val: Val) -> Option<Val> {
-        let by = self.writes(val).next()?;
-        self.all[by.0 as usize].somewhere.then_some(by)
+    /// Whether nobody knows to which part the newest write went.
+    pub fn is_somewhere(&self, val: Val) -> bool {
+        let by = self.writes(val).next();
+        by.is_some_and(|by| self.all[by.0 as usize].somewhere)
     }
 
     /// Whether a copy perhaps brought bytes that have another name, too.

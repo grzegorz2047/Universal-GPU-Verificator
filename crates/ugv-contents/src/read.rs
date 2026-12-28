@@ -1,12 +1,14 @@
 //! Reads a recording.
 
-use crate::line::{From, Head, Levels, Line, Moment, PartLine, SourceLine, Type, one_line};
-use crate::names::{NOTHING, Names, Val, ZEROS};
+use crate::line::{
+    From, Head, Levels, Line, LooseLine, Moment, PartLine, SourceLine, Type, one_line,
+};
+use crate::names::{NOTHING, Names, Val, Why, ZEROS, unknown};
 use crate::record::{
     Back, Decision, Does, Fact, Fate, Kind, Level, Loop, MemoryWrite, Op, Part, Recording, Run,
     Source, Stage, Texture, Unit, Wait,
 };
-use crate::space::{Cell, Piece, Space};
+use crate::space::{Cell, Piece, Snap, Space, Touched};
 use serde_json::error::Category;
 use std::collections::{BTreeMap, HashMap};
 use std::io::BufRead;
@@ -38,7 +40,7 @@ struct Reader {
     real: Option<Space>,
     /// Counts the changes of both.
     changes: u64,
-    /// The last snapshots of each level, and how many changes there were: should, real.
+    /// The last snapshots of each range, and how many changes there were: should, real.
     last: Vec<[(u64, u32); 2]>,
     textures: HashMap<u64, u32>,
     ranges: HashMap<(u64, u64), u32>,
@@ -52,12 +54,21 @@ struct Reader {
     hashes: HashMap<String, u32>,
     /// The latest fact of each range with each hash, and the line of the first one.
     same: HashMap<(u64, u64, u32), (u32, u32)>,
-    /// What the GPU writes into memory, as far as it is recorded.
-    gpu_ranges: Vec<(u64, u64)>,
+    /// Where an equal hash made a loop already: from, to, after, the name.
+    loops: HashMap<(u64, u64, u32, Val), usize>,
+    /// The hash of so many zeros.
+    zero_hashes: HashMap<u64, u32>,
+    /// Where the memory was known to be all zeros, and the first line that said so.
+    zeros: Space,
+    /// Where the GPU writes into memory, as far as it is recorded.
+    gpu_ranges: Touched,
+    /// How many hashes show that a write is missing, and the lines of the first two that do.
+    contradictions: (u64, u32, u32),
     /// The first record that names something that is not there.
     missing: Option<String>,
-    /// The first line that submits a list again, although it could be a new one.
-    perhaps_again: Option<u32>,
+    /// The first line that submits a list again, although it could be a new one: any list, and one
+    /// that changes something.
+    perhaps_again: [Option<u32>; 2],
     records: u64,
     end: Option<(u64, u64)>,
 }
@@ -143,9 +154,13 @@ impl Reader {
             stages: HashMap::new(),
             hashes: HashMap::new(),
             same: HashMap::new(),
-            gpu_ranges: Vec::new(),
+            loops: HashMap::new(),
+            zero_hashes: HashMap::new(),
+            zeros: Space::default(),
+            gpu_ranges: Touched::default(),
+            contradictions: (0, 0, 0),
             missing: None,
-            perhaps_again: None,
+            perhaps_again: [None; 2],
             records: 0,
             end: None,
         }
@@ -164,11 +179,15 @@ impl Reader {
     fn texture(&mut self, id: u64) -> Option<u32> {
         let found = self.textures.get(&id).copied();
         if found.is_none() {
-            self.out.unknown += 1;
-            let what = format!("there is no texture {id} at this point");
-            self.is_missing(Kind::Textures, &what);
+            self.is_not_described(&format!("there is no texture {id} at this point"));
         }
         found
+    }
+
+    /// Counts a record that does not fit to what is known about its texture.
+    fn is_not_described(&mut self, what: &str) {
+        self.out.unknown += 1;
+        self.is_missing(Kind::Textures, what);
     }
 
     fn queue(&mut self, number: u32) -> Result<usize, String> {
@@ -191,34 +210,34 @@ impl Reader {
         let number = *self.ranges.entry((from, to)).or_insert(next);
         if number == next {
             self.out.ranges.push((from, to));
+            self.last.push([(0, 0); 2]);
         }
         number
     }
 
-    fn snap(&mut self, from: u64, to: u64, real: bool) -> u32 {
-        let space = self.real.as_ref().filter(|_| real).unwrap_or(&self.should);
-        let pieces = space.get(from, to);
-        self.out.snaps.push(pieces.into());
-        count(self.out.snaps.len() - 1)
-    }
-
-    /// The state of a level. Work that sees the same state gets the same number.
-    fn level_snap(&mut self, level: u32, real: bool) -> u32 {
+    /// The state of a range. Work that sees the same state gets the same number.
+    fn snap(&mut self, range: u32, real: bool) -> u32 {
         let real = real && self.real.is_some();
-        let (changes, snap) = self.last[level as usize][usize::from(real)];
+        let (changes, snap) = self.last[range as usize][usize::from(real)];
         if changes == self.changes {
             return snap;
         }
-        let Level { from, to, .. } = self.out.levels[level as usize];
+        let (from, to) = self.out.ranges[range as usize];
         let mut snap = snap;
         let space = self.real.as_ref().filter(|_| real).unwrap_or(&self.should);
         let pieces = space.get(from, to);
-        if changes == 0 || *self.out.snaps[snap as usize] != *pieces {
+        let last = (changes > 0).then(|| &self.out.snaps[snap as usize]);
+        if last.is_none_or(|last| !last.is(&pieces)) {
+            let new = Snap::new(&pieces, last);
             snap = count(self.out.snaps.len());
-            self.out.snaps.push(pieces.into());
+            self.out.snaps.push(new);
         }
-        self.last[level as usize][usize::from(real)] = (self.changes, snap);
+        self.last[range as usize][usize::from(real)] = (self.changes, snap);
         snap
+    }
+
+    fn level_snap(&mut self, level: u32, real: bool) -> u32 {
+        self.snap(self.out.levels[level as usize].range, real)
     }
 
     fn part(&mut self, part: Part) -> u32 {
@@ -256,8 +275,9 @@ impl Reader {
             }
             Does::MemoryWrite(number) => {
                 let MemoryWrite { from, to, .. } = self.out.memory_writes[number as usize];
+                let range = self.range_number(from, to);
                 for real in [false, true] {
-                    let snap = self.snap(from, to, real);
+                    let snap = self.snap(range, real);
                     self.out.level_snaps.push(snap);
                 }
             }
@@ -274,11 +294,7 @@ impl Reader {
         part: u32,
         line: &Line,
     ) -> Result<u32, String> {
-        let queue = need(line.queue, "queue")?;
-        let queue = self.queue(queue)?;
-        if line.list == Some(0) {
-            return Err("0 is not a number for a list".to_owned());
-        }
+        let list = self.list(line)?;
         let snaps = self.take_snaps(does, level, levels);
         let op = count(self.out.ops.len());
         self.out.ops.push(Op {
@@ -290,23 +306,41 @@ impl Reader {
             part,
             snaps,
         });
-        let list = self.lists.entry((queue, line.list)).or_default();
-        if list.submitted {
-            *list = List::default();
-        }
-        list.ops.push(op);
+        self.lists.entry(list).or_default().ops.push(op);
         Ok(op)
     }
 
-    /// The first level, how many there are, and the part.
-    fn levels(&mut self, texture: u32, line: &Line) -> Result<(u32, u32, u32), String> {
+    /// The list that a piece of work belongs to. If that one was submitted, a new one begins, also
+    /// if nothing else is known about the work.
+    fn list(&mut self, line: &Line) -> Result<(usize, Option<u64>), String> {
+        let queue = self.queue(need(line.queue, "queue")?)?;
+        if line.list == Some(0) {
+            return Err("0 is not a number for a list".to_owned());
+        }
+        let key = (queue, line.list);
+        let list = self.lists.entry(key).or_default();
+        if list.submitted {
+            *list = List::default();
+        }
+        Ok(key)
+    }
+
+    /// The first level, how many there are, and the part. Nothing, if the file does not describe
+    /// such a level.
+    fn levels(&mut self, line: &Line) -> Result<Option<(u32, u32, u32)>, String> {
         let Some(Levels::Some([first, last])) = line.levels else {
             return Err("`levels` has to be `[first,last]`".to_owned());
         };
         if first > last {
             return Err(format!("`levels` goes back from {first} to {last}"));
         }
-        let begin = self.level(texture, last)? - u32::try_from(last - first).unwrap_or(0);
+        let Some(texture) = self.texture(need(line.texture, "texture")?) else {
+            return Ok(None);
+        };
+        let Some(end) = self.level(texture, last) else {
+            return Ok(None);
+        };
+        let begin = end - u32::try_from(last - first).unwrap_or(0);
         let levels = u32::try_from(last - first + 1).unwrap_or(1);
         let part = match line.part {
             None => 0,
@@ -314,39 +348,46 @@ impl Reader {
             Some(PartLine::Range(_)) if levels > 1 => {
                 return Err("a `part` is for one level only".to_owned());
             }
-            Some(PartLine::Range([start, bytes])) => self.level_part(begin, start, bytes)?,
+            Some(PartLine::Range([start, bytes])) => {
+                let Some(part) = self.level_part(begin, start, bytes)? else {
+                    return Ok(None);
+                };
+                part
+            }
         };
-        Ok((begin, levels, part))
+        Ok(Some((begin, levels, part)))
     }
 
-    fn level_part(&mut self, level: u32, start: u64, bytes: u64) -> Result<u32, String> {
+    fn level_part(&mut self, level: u32, start: u64, bytes: u64) -> Result<Option<u32>, String> {
         let (from, to) = range(start, bytes)?;
         let level = self.out.levels[level as usize];
         let size = level.to - level.from;
         if to > size {
-            return Err(format!(
+            self.is_not_described(&format!(
                 "the part ends at {to}, but the level has {size} bytes"
             ));
+            return Ok(None);
         }
         if from == 0 && to == size {
-            return Ok(0);
+            return Ok(Some(0));
         }
-        Ok(self.part(Part::Range(from, to)))
+        Ok(Some(self.part(Part::Range(from, to))))
     }
 
     /// Finds a level in the list of all levels.
-    fn level(&self, texture: u32, level: u64) -> Result<u32, String> {
+    fn level(&mut self, texture: u32, level: u64) -> Option<u32> {
         let first = self.out.textures[texture as usize].first;
         let next = self.out.textures.get(texture as usize + 1);
         let end = next.map_or(self.out.levels.len(), |next| next.first as usize);
         let levels = end as u64 - u64::from(first);
         if level >= levels {
             let id = self.out.textures[texture as usize].id;
-            return Err(format!(
+            self.is_not_described(&format!(
                 "texture {id} has {levels} levels, and no level {level}"
             ));
+            return None;
         }
-        Ok(first + u32::try_from(level).unwrap_or(0))
+        Some(first + u32::try_from(level).unwrap_or(0))
     }
 
     /// The source of a copy into `levels` levels, and a read of it if the application asked for it.
@@ -360,15 +401,21 @@ impl Reader {
         let Some(texture) = self.texture(from.texture) else {
             return Ok(None);
         };
-        let first = self.level(texture, u64::from(from.level))?;
-        self.level(texture, u64::from(from.level) + u64::from(levels) - 1)?;
         if from.part.is_some() && levels > 1 {
             return Err("a `part` is for one level only".to_owned());
         }
+        let last = u64::from(from.level) + u64::from(levels) - 1;
+        let Some(last) = self.level(texture, last) else {
+            return Ok(None);
+        };
+        let first = last - (levels - 1);
         let mut start = 0;
         let mut source_part = 0;
         if let Some([at, bytes]) = from.part {
-            source_part = self.level_part(first, at, bytes)?;
+            let Some(part) = self.level_part(first, at, bytes)? else {
+                return Ok(None);
+            };
+            source_part = part;
             start = at;
         }
         let converts = line.converts == Some(true);
@@ -383,10 +430,11 @@ impl Reader {
             };
             let sizes = [size(source_part, first + i), size(part, level + i)];
             if known && !converts && sizes[0] != sizes[1] {
-                return Err(format!(
+                self.is_not_described(&format!(
                     "a copy of {} bytes does not fit into {} bytes; if it converts, say so",
                     sizes[0], sizes[1]
                 ));
+                return Ok(None);
             }
         }
         if is_read {
@@ -408,14 +456,22 @@ impl Reader {
         if levels.is_empty() {
             return Err("a texture needs a level".to_owned());
         }
+        let loose = match line.loose {
+            None => 0..0,
+            Some(LooseLine::All(all)) => 0..if all { levels.len() as u64 } else { 0 },
+            Some(LooseLine::Some([first, last])) if first <= last && last < levels.len() as u64 => {
+                first..last + 1
+            }
+            Some(_) => return Err("`loose` is `true`, or `[first,last]`".to_owned()),
+        };
         if self.textures.contains_key(&id) {
-            return Err(format!(
-                "there is a texture {id} already; write `released` first"
-            ));
+            // Without the record that is missing, the old one would live on.
+            let what = format!("there is a texture {id} already; write `released` first");
+            self.is_missing(Kind::Textures, &what);
         }
         let texture = count(self.out.textures.len());
         let first = count(self.out.levels.len());
-        for [start, bytes] in levels {
+        for (number, [start, bytes]) in (0..).zip(levels) {
             let (from, to) = range(start, bytes)?;
             let range = self.range_number(from, to);
             self.out.levels.push(Level {
@@ -423,15 +479,14 @@ impl Reader {
                 to,
                 texture,
                 range,
+                loose: loose.contains(&number),
             });
-            self.last.push([(0, 0); 2]);
         }
         self.textures.insert(id, texture);
         self.out.textures.push(Texture {
             id,
             name: line.name.map(one_line),
             first,
-            loose: line.loose == Some(true),
             older: line.older == Some(true),
         });
         Ok(())
@@ -447,7 +502,7 @@ impl Reader {
                 possible,
                 zeros,
             });
-            self.gpu_ranges.push((from, to));
+            self.gpu_ranges.add(from, to);
             self.range_number(from, to);
             let number = count(self.out.memory_writes.len() - 1);
             self.work(Does::MemoryWrite(number), 0, 0, 0, line)?;
@@ -459,6 +514,7 @@ impl Reader {
         let at = self.line;
         self.out.writes.push((at, from, to));
         let val = if zeros && !possible {
+            self.are_zeros(from, to);
             ZEROS
         } else {
             self.out.names.write(at)
@@ -481,9 +537,24 @@ impl Reader {
         Ok(())
     }
 
+    /// Notes since when a range is known to be zeros. Returns what was known before.
+    fn are_zeros(&mut self, from: u64, to: u64) -> Vec<(Piece<Val>, u32)> {
+        let mut known = Vec::new();
+        for Piece { from, to, what } in self.zeros.get(from, to) {
+            if what.val == ZEROS {
+                let since = what.line;
+                let what = ZEROS;
+                known.push((Piece { from, to, what }, since));
+            } else {
+                self.zeros.set(from, to, Cell::new(ZEROS, self.line));
+            }
+        }
+        known
+    }
+
     /// Notes what is known about a range. If it holds the bytes that it had before, it gets back
     /// the names that it had.
-    fn hash(&mut self, line: Line) -> Result<(), String> {
+    fn hash(&mut self, mut line: Line) -> Result<(), String> {
         let (from, to) = range(need(line.start, "start")?, need(line.bytes, "bytes")?)?;
         if line.hash.is_none() && line.zeros.is_none() {
             return Err("`hash` is missing".to_owned());
@@ -492,64 +563,61 @@ impl Reader {
         let hash = line
             .hash
             .map(|hash| *self.hashes.entry(hash).or_insert(next));
-        self.range_number(from, to);
-        let gpu = self.gpu_ranges.iter().any(|(a, b)| *a < to && from < *b);
-        let real = self.real.as_ref().unwrap_or(&self.should).get(from, to);
-        let zeros = line.zeros == Some(true);
-        let same = hash.and_then(|hash| self.same.get(&(from, to, hash)).copied());
-        if zeros && !gpu {
-            let zeros = [Piece {
-                from,
-                to,
-                what: ZEROS,
-            }];
-            self.come_back(&real, &zeros);
+        let number = self.range_number(from, to);
+        let gpu = self.gpu_ranges.overlaps(from, to);
+        // Zeros have the same hash everywhere.
+        let of_zeros = self.zero_hashes.get(&(to - from));
+        let is_zeros = hash.zip(of_zeros).map(|(hash, zeros)| hash == *zeros);
+        line.zeros = line.zeros.or(is_zeros);
+        if !gpu {
+            self.contradicts(number, hash, line.zeros);
         }
-        if let Some((latest, first)) = same {
+        let real = self.real.as_ref().unwrap_or(&self.should).get(from, to);
+        // The names of all earlier states that had the same bytes, and since when.
+        let mut same: Vec<(Piece<Val>, u32)> = Vec::new();
+        let earlier = hash.and_then(|hash| self.same.get(&(from, to, hash)).copied());
+        if let Some((latest, first)) = earlier {
             let snap = self.out.facts[&(from, to)][latest as usize].snap;
-            let old = self.out.snaps[snap as usize].clone();
-            let changed = gpu || *old != *real;
-            let old: Vec<_> = old
-                .iter()
-                .map(|piece| Piece {
-                    from: piece.from,
-                    to: piece.to,
-                    what: piece.what.val,
-                })
-                .collect();
-            for piece in old.iter().filter(|_| changed) {
-                self.out.loops.push(Loop {
-                    from: piece.from,
-                    to: piece.to,
-                    after: first,
-                    until: self.line,
-                    val: piece.what,
-                    gpu,
-                });
+            let old = self.out.snaps[snap as usize].pieces();
+            same.extend(old.map(|piece| {
+                let Piece { from, to, what } = *piece;
+                let what = what.val;
+                (Piece { from, to, what }, first)
+            }));
+        }
+        if !gpu && real.iter().all(|piece| piece.what.val == ZEROS) {
+            line.zeros = Some(true);
+        }
+        if let (Some(hash), Some(true)) = (hash, line.zeros) {
+            self.zero_hashes.entry(to - from).or_insert(hash);
+        }
+        let zeros = line.zeros == Some(true);
+        if zeros {
+            let known = self.are_zeros(from, to);
+            if !gpu {
+                let what = ZEROS;
+                self.come_back(&real, &[Piece { from, to, what }]);
             }
-            if !gpu && !zeros {
-                self.come_back(&real, &old);
+            same.extend(known);
+        } else if !gpu && !same.is_empty() {
+            let old: Vec<_> = same.iter().map(|(piece, _)| piece.clone()).collect();
+            self.come_back(&real, &old);
+        }
+        for (piece, after) in &same {
+            let mut now = real.iter();
+            let is_other = |now: &Piece<Cell>| {
+                now.from < piece.to && piece.from < now.to && now.what.val != piece.what
+            };
+            // Without the write-backs, work on the GPU can have brought the same bytes unseen.
+            let is_unseen = !self.out.has[Kind::WriteBacks as usize];
+            if gpu || is_unseen || now.any(is_other) {
+                self.add_loop(piece, *after, gpu);
             }
         }
-        if let Some((_, first)) = same {
-            // A write that is only possible has then brought bytes that were in memory before.
-            // Where those are not what should be there, they are still not new.
-            for piece in self.should.get(from, to) {
-                let writes: Vec<Val> = self.out.names.writes(piece.what.val).collect();
-                for by in writes {
-                    if self.out.names.line(by) > first {
-                        self.out.names.is_no_news(by);
-                    }
-                }
-            }
-        }
-        let real = self.real.as_ref().unwrap_or(&self.should).get(from, to);
-        let should = self.should.get(from, to) == real;
-        self.out.snaps.push(real.into());
-        let snap = count(self.out.snaps.len() - 1);
+        let snap = self.snap(number, true);
         let facts = self.out.facts.entry((from, to)).or_default();
         if let Some(hash) = hash {
-            let first = same.map_or(self.line, |(_, first)| first);
+            let first = earlier.map_or(self.line, |(_, first)| first);
             let latest = count(facts.len());
             self.same.insert((from, to, hash), (latest, first));
         }
@@ -558,28 +626,100 @@ impl Reader {
             hash,
             zeros: line.zeros,
             snap,
-            should,
         });
         Ok(())
+    }
+
+    /// Two different hashes without a write in between show that one is missing. Then nobody knows
+    /// what an upload in between got, and from here on something new is in the range.
+    fn contradicts(&mut self, number: u32, hash: Option<u32>, zeros: Option<bool>) {
+        let (from, to) = self.out.ranges[number as usize];
+        let real = self.real.as_ref().unwrap_or(&self.should).get(from, to);
+        let last = |piece: &Piece<Cell>| piece.what.line.max(piece.what.maybe);
+        let last = real.iter().map(last).max().unwrap_or(0);
+        let facts = self.out.facts.get(&(from, to)).into_iter().flatten();
+        let mut facts = facts.rev().take_while(|fact| fact.line >= last);
+        let differs = |fact: &&Fact| {
+            fact.hash.zip(hash).is_some_and(|(a, b)| a != b)
+                || fact.zeros.zip(zeros).is_some_and(|(a, b)| a != b)
+        };
+        let mut first = facts.find(differs).map(|fact| fact.line);
+        if zeros == Some(false) && real.iter().all(|piece| piece.what.val == ZEROS) {
+            first = first.or(Some(last));
+        }
+        let Some(first) = first else { return };
+        let line = self.line;
+        if self.contradictions.0 == 0 {
+            (self.contradictions.1, self.contradictions.2) = (first, line);
+        }
+        self.contradictions.0 += 1;
+        for piece in &real {
+            for (from, to, val) in self.oldest(piece.from, piece.to, piece.what.val) {
+                if self.out.names.why(val).is_none() {
+                    let aliases = self.out.aliases.entry(val).or_default();
+                    aliases.push((from, to, unknown(Why::Contradiction)));
+                }
+            }
+        }
+        let val = self.out.names.write(line);
+        let what = ZEROS;
+        // The new state can be any earlier one, too.
+        self.add_loop(&Piece { from, to, what }, line - 1, true);
+        self.changes += 1;
+        for space in [Some(&mut self.should), self.real.as_mut()]
+            .into_iter()
+            .flatten()
+        {
+            // Nobody knows which part it changed.
+            for Piece { from, to, what } in space.get(from, to) {
+                let val = self.out.names.after((what.val, 0), val);
+                let maybe = line;
+                space.set(from, to, Cell { val, maybe, ..what });
+            }
+        }
+    }
+
+    /// Notes that a range has the bytes again that it had in the line `after`.
+    fn add_loop(&mut self, piece: &Piece<Val>, after: u32, all: bool) {
+        let Piece { from, to, what } = *piece;
+        let next = self.out.loops.len();
+        let number = *self.loops.entry((from, to, after, what)).or_insert(next);
+        if number == next {
+            self.out.loops.push(Loop {
+                from,
+                to,
+                after,
+                until: self.line,
+                val: what,
+                all,
+            });
+        }
+        // If it came back before, the longer time contains the shorter one.
+        let found = &mut self.out.loops[number];
+        found.until = self.line;
+        found.all |= all;
     }
 
     /// Gives all pieces of a range the names `old` instead of the names in `now`.
     fn come_back(&mut self, now: &[Piece<Cell>], old: &[Piece<Val>]) {
         self.changes += 1;
+        let mut first = 0;
         for piece in now {
-            for before in old {
+            while old.get(first).is_some_and(|before| before.to <= piece.from) {
+                first += 1;
+            }
+            for before in old[first..].iter().take_while(|old| old.from < piece.to) {
                 let (from, to) = (piece.from.max(before.from), piece.to.min(before.to));
-                if from >= to {
-                    continue;
-                }
                 // Both can have an older name already. Without that, two names could point at each
                 // other.
                 for (from, to, new) in self.oldest(from, to, piece.what.val) {
                     for (from, to, val) in self.oldest(from, to, before.what) {
-                        if new != val {
-                            let aliases = self.out.aliases.entry(new).or_default();
-                            aliases.push((from, to, val));
+                        let names = &self.out.names;
+                        if new == val || names.why(new).or(names.why(val)).is_some() {
+                            continue;
                         }
+                        let aliases = self.out.aliases.entry(new).or_default();
+                        aliases.push((from, to, val));
                         self.rename(from, to, piece.what, val);
                     }
                 }
@@ -629,10 +769,10 @@ impl Reader {
         if line.converts.is_some() && !is_copy {
             return Err("only a copy from a texture `converts`".to_owned());
         }
-        let Some(texture) = self.texture(need(line.texture, "texture")?) else {
+        let Some((level, levels, part)) = self.levels(line)? else {
+            self.list(line)?;
             return Ok(());
         };
-        let (level, levels, part) = self.levels(texture, line)?;
         let does = match from {
             From::Memory => Does::FillMemory,
             From::MemoryWhenRun => Does::FillWhenRun,
@@ -641,10 +781,12 @@ impl Reader {
             From::Stage(stage) => match self.stages.get(&stage) {
                 Some(StageNow::Memory(stage)) => Does::FillStage(*stage),
                 Some(StageNow::ReadBack(_)) => {
-                    return Err(format!(
+                    let what = format!(
                         "stage {stage} holds what a `read-back` left there; write a copy between \
                          the textures instead"
-                    ));
+                    );
+                    self.is_missing(Kind::Fills, &what);
+                    Does::FillUnknown
                 }
                 Some(StageNow::Unknown) => Does::FillUnknown,
                 None => {
@@ -665,11 +807,11 @@ impl Reader {
     }
 
     fn gpu_written(&mut self, line: &Line) -> Result<(), String> {
-        let Some(texture) = self.texture(need(line.texture, "texture")?) else {
+        let Some((level, levels, part)) = self.levels(line)? else {
             self.out.unknown_write = true;
+            self.list(line)?;
             return Ok(());
         };
-        let (level, levels, part) = self.levels(texture, line)?;
         let does = match line.from {
             None => Does::GpuWrite,
             Some(From::Zeros) => Does::GpuZeros,
@@ -693,12 +835,13 @@ impl Reader {
 
     fn read_back(&mut self, line: &Line) -> Result<(), String> {
         let stage = need(line.stage, "stage")?;
-        let level = need(line.level, "level")?;
-        let Some(texture) = self.texture(need(line.texture, "texture")?) else {
+        let level = u64::from(need(line.level, "level")?);
+        let texture = self.texture(need(line.texture, "texture")?);
+        let Some(level) = texture.and_then(|texture| self.level(texture, level)) else {
             self.stages.insert(stage, StageNow::Unknown);
+            self.list(line)?;
             return Ok(());
         };
-        let level = self.level(texture, u64::from(level))?;
         let op = self.work(Does::ReadBack, level, 1, 0, line)?;
         self.stages.insert(stage, StageNow::ReadBack(op));
         Ok(())
@@ -709,7 +852,10 @@ impl Reader {
         let op = match self.stages.get(&stage) {
             Some(StageNow::ReadBack(op)) => *op,
             Some(StageNow::Memory(_)) => {
-                return Err(format!("stage {stage} was not filled by a `read-back`"));
+                let what = format!("stage {stage} was not filled by a `read-back`");
+                self.is_missing(Kind::WriteBacks, &what);
+                self.out.has[Kind::WriteBacks as usize] = false;
+                return Ok(());
             }
             // Nobody knows where this went.
             Some(StageNow::Unknown) => {
@@ -772,8 +918,11 @@ impl Reader {
             let does = self.out.ops[*number as usize].does;
             !does.is_read() && does != Does::ReadBack
         };
+        if again && !ops.is_empty() {
+            self.perhaps_again[0].get_or_insert(self.line);
+        }
         if again && ops.iter().any(changes) {
-            self.perhaps_again.get_or_insert(self.line);
+            self.perhaps_again[1].get_or_insert(self.line);
         }
         for number in &ops {
             self.out.ops[*number as usize].fate = Fate::Submitted;
@@ -852,10 +1001,9 @@ impl Reader {
     }
 
     fn decided(&mut self, line: Line) -> Result<(), String> {
-        let Some(texture) = self.texture(need(line.texture, "texture")?) else {
+        let Some((level, levels, _)) = self.levels(&line)? else {
             return Ok(());
         };
-        let (level, levels, _) = self.levels(texture, &line)?;
         let other = line
             .other
             .and_then(|other| self.textures.get(&other).copied());
@@ -891,8 +1039,7 @@ impl Reader {
             Type::Frame => &["frame"],
             Type::End => &["records", "dropped"],
         };
-        let key = line.other_key(allowed);
-        if let Some(key) = key.filter(|key| *key != "t") {
+        if let Some(key) = line.other_key(allowed) {
             return Err(format!("`{key}` does not belong to this type"));
         }
         if self.end.is_some() {
@@ -914,7 +1061,8 @@ impl Reader {
             Type::Staged => {
                 let stage = need(line.stage, "stage")?;
                 let (from, to) = range(need(line.start, "start")?, need(line.bytes, "bytes")?)?;
-                let snap = self.snap(from, to, true);
+                let range = self.range_number(from, to);
+                let snap = self.snap(range, true);
                 let number = count(self.out.stages.len());
                 self.out.stages.push(Stage {
                     from,
@@ -927,14 +1075,15 @@ impl Reader {
             Type::Filled => self.filled(&line)?,
             Type::GpuWritten => self.gpu_written(&line)?,
             Type::Read => {
-                if let Some(texture) = self.texture(need(line.texture, "texture")?) {
-                    let (level, levels, part) = self.levels(texture, &line)?;
+                if let Some((level, levels, part)) = self.levels(&line)? {
                     let does = if line.possible == Some(true) {
                         Does::PossibleRead
                     } else {
                         Does::Read
                     };
                     self.work(does, level, levels, part, &line)?;
+                } else {
+                    self.list(&line)?;
                 }
             }
             Type::ReadBack => self.read_back(&line)?,
@@ -995,13 +1144,26 @@ impl Reader {
         let lacks = [Kind::Reads, Kind::WriteBacks]
             .into_iter()
             .find(|kind| !self.out.has[*kind as usize]);
-        if let (Some(line), Some(kind)) = (self.perhaps_again, lacks) {
+        if let ([Some(line), _], Some(kind)) = (self.perhaps_again, lacks) {
             self.out.notes.push(format!(
                 "line {line} submits a list again, or it is a new one with the same number; \
                  `contains` lacks {}, so nobody can tell, and nothing is certain",
                 kind.name()
             ));
             self.out.has[Kind::Submissions as usize] = false;
+        } else if let [_, Some(line)] = self.perhaps_again {
+            self.out.notes.push(format!(
+                "line {line} submits a list again, and its uploads or writes run once more; if it \
+                 is a new list with the same number, a `discarded` is missing before it"
+            ));
+        }
+        let (count, first, second) = self.contradictions;
+        if count > 0 && self.out.has(Kind::Writes) && self.out.has(Kind::WriteBacks) {
+            self.out.notes.push(format!(
+                "{count} times a hash differs from the one before, although no write lies in \
+                 between, first in line {second} after line {first}; nothing is certain about what \
+                 these ranges held"
+            ));
         }
         if self.out.unknown_write {
             // Nobody knows where it wrote.

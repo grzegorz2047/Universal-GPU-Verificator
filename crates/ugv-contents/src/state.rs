@@ -419,7 +419,27 @@ impl State {
     }
 
     /// The names behind a cell of the application's memory.
-    fn cell(&self, val: Val, from: u64, to: u64, depth: usize) -> Sets {
+    pub fn cell(&self, val: Val, from: u64, to: u64, depth: usize) -> Sets {
+        let mut found = Vec::with_capacity(1);
+        self.add_cell(val, from, to, depth, &mut found);
+        found
+    }
+
+    fn add_cell(&self, val: Val, from: u64, to: u64, depth: usize, all: &mut Sets) {
+        let is_back = {
+            let names = self.names.borrow();
+            names.back_number(names.base((val, 0)).0).is_some()
+        };
+        if is_back || self.recording.aliases.contains_key(&val) {
+            all.extend(self.resolve(val, from, to, depth));
+        } else {
+            let what = vec![(val, 0)];
+            all.push(Piece { from, to, what });
+        }
+    }
+
+    /// The same for a name that stands for others.
+    fn resolve(&self, val: Val, from: u64, to: u64, depth: usize) -> Sets {
         let mut open = vec![(from, to, val)];
         let mut found: Sets = Vec::new();
         while let Some((from, to, val)) = open.pop() {
@@ -499,8 +519,7 @@ impl State {
         let cells = &self.recording.snaps[snap as usize];
         let mut result = Vec::new();
         for seen in seen {
-            let first = cells.partition_point(|cell| cell.to <= seen.from);
-            for cell in cells[first..].iter().take_while(|cell| cell.from < seen.to) {
+            for cell in cells.within(seen.from, seen.to) {
                 let (from, to) = (cell.from.max(seen.from), cell.to.min(seen.to));
                 self.merge_piece(&seen, cell.what, (from, to), real, depth, &mut result);
                 if self.tangled[range as usize] && !seen.sure.is_empty() {
@@ -539,22 +558,30 @@ impl State {
         depth: usize,
         result: &mut Sets,
     ) {
-        let mut all = Vec::with_capacity(1);
-        let mut processor = seen.sure.is_empty();
-        if seen.items.len() > MANY {
-            result.extend(one(from, to, (unknown(Why::TooMany), 0)));
+        if seen.items.is_empty() {
+            self.add_cell(cell.val, from, to, depth, result);
             return;
         }
+        let mut all = Vec::with_capacity(1);
+        let mut processor = seen.sure.is_empty();
+        let mut items = Vec::with_capacity(seen.items.len());
         for item in &seen.items {
             let line = self.recording.runs[item.run as usize].line;
             // Work that writes into the memory itself can still do so after the processor.
-            let last = cell.line.max(cell.maybe);
             let races = item.level == MEMORY
                 && self.first_after(cell, line) < self.order.finished(&self.recording, item.run);
             if cell.line > line && !races {
                 processor = true;
-                continue;
+            } else {
+                items.push((item, line, races));
             }
+        }
+        if items.len() > MANY {
+            result.extend(one(from, to, (unknown(Why::TooMany), 0)));
+            return;
+        }
+        let last = cell.line.max(cell.maybe);
+        for (item, line, races) in items {
             let mut sets = if real {
                 self.wrote_memory(*item, from, to, true, depth)
             } else {
@@ -608,9 +635,7 @@ impl State {
             _ => item.level - op.level,
         };
         let snap = self.recording.level_snaps[(run.snaps + number) as usize];
-        let cells = &self.recording.snaps[snap as usize];
-        let first = cells.partition_point(|cell| cell.to <= from);
-        let mut cells = cells[first..].iter().take_while(|cell| cell.from < to);
+        let mut cells = self.recording.snaps[snap as usize].within(from, to);
         cells.any(|cell| cell.what.line.max(cell.what.maybe) > last)
     }
 

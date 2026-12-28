@@ -7,7 +7,7 @@
 
 #![allow(dead_code)]
 
-use crate::machine::{Machine, Notice, Part, Rng, Work};
+use crate::machine::{Machine, Notice, Part, Rng, Work, blocks};
 use std::collections::BTreeSet;
 
 /// How a correct program can work.
@@ -128,6 +128,8 @@ pub struct Cached {
     pub levels: Vec<(usize, usize)>,
     /// For each level the state of the memory that it holds, if any.
     pub sent: Vec<Option<u64>>,
+    /// The bytes that the memory had then. A real program would keep a hash.
+    pub bytes: Vec<Option<Vec<u64>>>,
     /// The first level that a view needs, if there is a view.
     pub view: Option<usize>,
     /// The program thinks that nobody needs it any more.
@@ -279,6 +281,9 @@ impl Program {
     /// Notes that a level holds the newest state now.
     fn mark(&mut self, texture: usize, level: usize) {
         self.cached[texture].sent[level] = Some(self.now);
+        let (from, to) = self.cached[texture].levels[level];
+        let is_free = self.on_gpu[from..to].iter().all(Option::is_none);
+        self.cached[texture].bytes[level] = is_free.then(|| self.m.real[from..to].to_vec());
         if !self.has(Mistake::SharedChangeMark) {
             return;
         }
@@ -293,6 +298,22 @@ impl Program {
                 }
             }
         }
+    }
+
+    /// A write into the same block says little about a level. If its bytes are still those that were
+    /// sent, a program that knows only blocks finds out with a hash.
+    fn is_unchanged(&mut self, texture: usize, level: usize) -> bool {
+        let cached = &self.cached[texture];
+        let (from, to) = cached.levels[level];
+        let is_free = self.on_gpu[from..to].iter().all(Option::is_none);
+        let bytes = cached.bytes[level].as_deref();
+        let is_same = bytes == Some(&self.m.real[from..to]);
+        if self.m.notice == Notice::Exact || cached.sent[level].is_none() || !is_free || !is_same {
+            return false;
+        }
+        self.m.hash((from, to), false);
+        self.mark(texture, level);
+        true
     }
 
     /// The number for a new staged copy.
@@ -336,6 +357,9 @@ impl Program {
             let id = self.cached[texture].texture;
             self.m
                 .decided(id, (level, level), "left-out", "the texture has ended");
+            return;
+        }
+        if self.is_unchanged(texture, level) {
             return;
         }
         let range = self.cached[texture].levels[level];
@@ -481,6 +505,7 @@ impl Program {
             texture,
             levels: levels.to_vec(),
             sent: vec![None; levels.len()],
+            bytes: vec![None; levels.len()],
             view: None,
             ended: false,
             evicted: false,
@@ -517,13 +542,22 @@ impl Program {
         self.cached[texture].view = level;
     }
 
+    /// What the program knows about a write to this range.
+    pub fn noticed(&self, range: (usize, usize)) -> (usize, usize) {
+        match self.m.notice {
+            Notice::Exact => range,
+            _ => blocks(range),
+        }
+    }
+
     /// The application is about to write.
-    pub fn before_write(&mut self, (from, to): (usize, usize)) {
+    pub fn before_write(&mut self, range: (usize, usize)) {
+        let (from, to) = self.noticed(range);
         // What the GPU wrote around it must not be lost.
         let mut levels = self.on_gpu[from..to].iter().flatten();
         let inside = |(t, l): &(usize, usize)| {
             let (a, b) = self.cached[*t].levels[*l];
-            from <= a && b <= to
+            self.m.notice == Notice::Exact && from <= a && b <= to
         };
         if !levels.all(inside) {
             self.write_back((from, to));
@@ -531,7 +565,8 @@ impl Program {
     }
 
     /// The application wrote.
-    pub fn after_write(&mut self, (from, to): (usize, usize)) {
+    pub fn after_write(&mut self, range: (usize, usize)) {
+        let (from, to) = self.noticed(range);
         self.now += 1;
         let mut end = to;
         if self.has(Mistake::WriteRoundedDown) {
@@ -961,13 +996,18 @@ impl App {
                 // The same bytes again, which a hash shows.
                 let texture = self.big[i].texture;
                 let range = self.program.cached[texture].levels[2];
-                if self.program.on_gpu[range.0..range.1]
-                    .iter()
-                    .all(Option::is_none)
-                {
+                let is_exact = self.program.m.notice == Notice::Exact;
+                if !is_exact {
+                    self.program.before_write(range);
+                }
+                let mut on_gpu = self.program.on_gpu[range.0..range.1].iter();
+                if on_gpu.all(Option::is_none) {
                     self.program.m.hash(range, false);
                     self.program.m.written(range, false, true, false);
                     self.program.m.hash(range, false);
+                }
+                if !is_exact {
+                    self.program.after_write(range);
                 }
             }
             (_, Some(i)) => {

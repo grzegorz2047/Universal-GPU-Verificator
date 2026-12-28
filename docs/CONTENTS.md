@@ -34,7 +34,8 @@ Level 0 never arrived. So a program needs five types: `texture`, `written`, `fil
   program finds what never arrived, but an old level stays an open case. It is enough to record the hash
   that it computes anyway to decide whether to send a level again.
 * `gpu-written`, if the application's work on the GPU writes to textures.
-* `discarded`, if command lists are thrown away.
+* `discarded`, if command lists are thrown away. If your program resets a list and uses it again, write a
+  `discarded` at every reset. Without it, the old work in the list would run once more.
 
 List a kind in `contains` if you record all of it, **also if there is none in your program**. Without
 `gpu-writes`, for example, any level could have been drawn, and nothing is certain.
@@ -97,20 +98,20 @@ level is meant. `"part":"some"` means that nobody knows which part. `list` may b
 | Type | Keys | Meaning |
 |---|---|---|
 | `texture` | `id`, `levels`, `name`? | It exists and holds nothing yet. For each level `[start,bytes]` in the application's memory, in any order; ranges may overlap. Array layers count as further levels |
-| | `loose`? | `true`: the ranges are larger than the levels, for example because small levels share a block |
+| | `loose`? | The ranges are larger than the levels, for example because small levels share a block. `true` for all levels, or `[first,last]` |
 | | `older`? | `true`: it existed before the recording, so its content is not known |
 | `released` | `id` | It is gone. The `id` can be used again |
 | `written` | `start`, `bytes` | The application's processor wrote there |
 | | `zeros`?, `possible`? | It wrote only zeros. Perhaps nothing changed, or only a part: for example, only the page is known |
 | | `queue`?, `list`? | Not the processor wrote there, but work on the GPU, straight into the memory: [see below](#work-that-writes-into-the-memory-itself) |
-| `hash` | `start`, `bytes`, `hash`, `zeros`? | The bytes that are there now have this hash, and all of them are zero, or not: [see below](#hashes). With `zeros`, `hash` may be missing |
+| `hash` | `start`, `bytes`, `hash`, `zeros`? | The bytes that are there now have this hash, and all of them are zero, or not: [see below](#hashes). `hash` is any text. With `zeros`, it may be missing |
 | `staged` | `stage`, `start`, `bytes` | The program copied the application's memory into a buffer of its own, for a later upload. `stage` is any number that you give to this copy |
 | `filled` | `texture`, `levels`, `part`?, `queue`, `list`?, `from` | **The program** gives a level its content. `from` is `"memory"` (read at this line), `"memory-when-run"` (the GPU reads it itself), `{"stage":7}`, `"zeros"`, `"nothing"` (new memory, old content lost) or `{"texture":2,"level":0,"part":[0,4096]}` |
 | `gpu-written` | the same; `from`? | **The application's** work on the GPU writes a level. With `from`, it is a copy or a clear, and a copy is also a certain read of its source |
 | `read` | `texture`, `levels`, `part`?, `queue`, `list`? | Work that certainly uses these levels |
-| | `possible`? | `true`: it is only bound, or a view of it exists somewhere |
+| | `possible`? | `true`: it is only bound, or a view of it exists somewhere. It is never a fault |
 | `read-back`, `written-back` | `texture`, `level`, `queue`, `list`?, `stage`; `stage` | The GPU copies a level into a buffer; the program writes this buffer into the application's memory |
-| `submitted`, `discarded`, `fence-completed` | as in `FORMAT.md`; no `delay_ns` needed | A submission number is used once for each queue |
+| `submitted`, `discarded`, `fence-completed` | as in `FORMAT.md`; no `delay_ns` needed | A submission number is used once for each queue. There can be 64 queues |
 | `queue-waits` | `queue`, `for`, `submission` | What is submitted to `queue` from here on runs after this submission of queue `for` |
 | `decided` | `texture`, `levels`, `what`, `why`?, `other`? | A decision of the program, in its own words. It explains a fault and never makes or clears one |
 | `frame` | `frame` | A number for the report |
@@ -169,8 +170,16 @@ A write that is only `possible` makes a level that was sent before neither right
 * If a range had the same bytes twice and something else in between, a level that holds what was there
   in between is open, unless that state has a hash as well.
 
+A later write that is only possible makes such a level open again, since it can have brought the earlier bytes
+back, until there is a new hash. So a hash at each read settles more than one at each upload.
+
 Record the hash right after computing it. A hash of a larger range than the level says nothing if it
-differs. Hashes of two different ranges are compared, too, if a copy moved bytes from one to the other.
+differs. If a copy moved bytes from one range to another, their hashes are compared, too, but only an equal one
+counts. Two ranges with the same hash had the same bytes in each part, too. If a level holds only such a part, and
+the rest has changed since then, it is open and not old.
+
+If two hashes of a range differ, and no write lies in between, a write is missing in the recording. Nobody knows
+then when it happened. The report has a note with both lines, and what was sent before the second hash is open.
 
 ### Work that writes into the memory itself
 
@@ -211,23 +220,26 @@ same single name. A level is a **fault** if one piece is wrong, and **right** if
 "either both are new, or both are old" is open, although it is right in both cases. This can only turn a
 fault or a right level into an open case, never the other way round. The reasons:
 
-* the read is only `possible`, and the level would be wrong;
+* the read is only `possible`, and the level would be wrong. The report lists these reads like the faults, under
+  a title of their own, but they break no rule and do not change the exit status. If it is not even certain that
+  the level would be wrong, the reason is one of the others;
 * the order of two queues is not known, or the lines and the queues contradict each other about which of
   two writes came last, and it matters;
 * a write is only `possible`, and no `hash` settles it;
 * the level is `loose`, and not all pieces of its range are wrong. The others could be the level;
-* `"part":"some"`, if the wrong bytes could lie in this part or outside it. If an old upload replaces the
-  whole level after a write by the GPU, that is a fault, wherever the part was;
+* `"part":"some"`, if the wrong bytes could lie in this part or outside it. Work that writes to an unknown part may
+  also have changed nothing. So it is open, too, if an old upload replaces the whole level afterwards;
 * the GPU reads the application's memory itself, and it is written before the fence;
 * the level holds a **newer** state than the one in the line of the read;
 * the content comes from before the recording or from a copy that converts, or the application never
-  wrote to the range.
+  wrote to the range;
+* two hashes contradict each other, [as above](#hashes).
 
 `contains` is required and lists what is recorded **completely**. If a name is missing:
 
 | Missing | Then |
 |---|---|
-| `textures` | records with an unknown `id` are counted and not checked. Otherwise they are an error |
+| `textures` | records with an unknown `id`, a level that does not exist, or a size that does not fit are counted and not checked. Otherwise they are an error. A known `id` can belong to a new texture, so all three rules are `SKIPPED` |
 | `writes`, `fills`, `gpu-writes`, `submissions` | all three rules are `SKIPPED`, with this reason. What looks wrong is open |
 | `write-backs` | an upload from a range that the GPU wrote before is open |
 | `waits`, `fences` | with several queues, more orders stay unknown, and so more cases are open |
@@ -258,23 +270,23 @@ cargo test --release -p ugv-contents --test size -- --ignored --nocapture
 ```
 
 **Correct programs.** Four strategies (send everything, only what is read, as late as possible, share between
-textures) in 3000 runs each: 0 faults and 0 open cases in 1,465,336 certain reads.
+textures) in 3000 runs each: 0 faults and 0 open cases in 1,266,576 certain reads.
 
-**Mistakes.** Nine mistakes, one at a time, in 1000 runs each with 121,585 certain reads. The first number is
+**Mistakes.** Nine mistakes, one at a time, in 1000 runs each with 105,168 certain reads. The first number is
 for a program with a queue of its own for uploads, the second one for a single queue:
 
 <!-- mistakes -->
-| Mistake | Wrong reads | Named, with the right reason | With another reason | Open | Called right |
-|---|---|---|---|---|---|
-| replaced as soon as another texture overlaps the range, although only unread levels do | 18,484 / 18,509 | 18,475 / 18,500 | 9 / 9 | 0 / 0 | 0 / 0 |
-| a finer level was written before the view that needs it, and never sent | 5,797 / 6,412 | 5,797 / 6,412 | 0 / 0 | 0 / 0 | 0 / 0 |
-| of two textures in use, the older one wins | 15,938 / 15,938 | 15,938 / 15,938 | 0 / 0 | 0 / 0 | 0 / 0 |
-| the newer one wins, although only the older one is read | 14,065 / 14,067 | 14,065 / 14,067 | 0 / 0 | 0 / 0 | 0 / 0 |
-| comes back into use, marked as sent | 37,246 / 29,239 | 37,246 / 29,239 | 0 / 0 | 0 / 0 | 0 / 0 |
-| an upload taken off the list stays marked as done | 10,997 / 9,995 | 10,997 / 9,995 | 0 / 0 | 0 / 0 | 0 / 0 |
-| an upload has the old memory, and the new state is marked | 540 / 787 | 540 / 787 | 0 / 0 | 0 / 0 | 0 / 0 |
-| a copy reads a level that was never sent | 611 / 611 | 609 / 609 | 2 / 2 | 0 / 0 | 0 / 0 |
-| an old upload replaces what the GPU wrote | 11,330 / 11,330 | 11,330 / 11,330 | 0 / 0 | 0 / 0 | 0 / 0 |
+| Mistake | Wrong reads | Named, with the right reason | With another reason | Open | Called right | Right, but open |
+|---|---|---|---|---|---|---|
+| replaced as soon as another texture overlaps the range, although only unread levels do | 18,484 / 18,509 | 18,475 / 18,500 | 9 / 9 | 0 / 0 | 0 / 0 | 0 / 0 |
+| a finer level was written before the view that needs it, and never sent | 5,797 / 6,412 | 5,797 / 6,412 | 0 / 0 | 0 / 0 | 0 / 0 | 0 / 0 |
+| of two textures in use, the older one wins | 15,938 / 15,938 | 15,938 / 15,938 | 0 / 0 | 0 / 0 | 0 / 0 | 0 / 0 |
+| the newer one wins, although only the older one is read | 14,065 / 14,067 | 14,065 / 14,067 | 0 / 0 | 0 / 0 | 0 / 0 | 0 / 0 |
+| comes back into use, marked as sent | 37,246 / 29,239 | 37,246 / 29,239 | 0 / 0 | 0 / 0 | 0 / 0 | 0 / 0 |
+| an upload taken off the list stays marked as done | 10,997 / 9,995 | 10,997 / 9,995 | 0 / 0 | 0 / 0 | 0 / 0 | 0 / 0 |
+| an upload has the old memory, and the new state is marked | 540 / 787 | 540 / 787 | 0 / 0 | 0 / 0 | 0 / 0 | 0 / 0 |
+| a copy reads a level that was never sent | 611 / 611 | 609 / 609 | 2 / 2 | 0 / 0 | 0 / 0 | 0 / 0 |
+| an old upload replaces what the GPU wrote | 11,330 / 11,330 | 11,330 / 11,330 | 0 / 0 | 0 / 0 | 0 / 0 | 0 / 0 |
 <!-- end of mistakes -->
 
 A read with "another reason" is a fault, but the report names a rule that does not fit the mistake. In the cases
@@ -282,27 +294,27 @@ that were looked at, an older state had come into the range by a copy on the GPU
 then says "never arrived", although "old" would be right.
 
 **Mistakes that nobody had thought of.** Somebody who knew only the simulated program, and not the checker,
-made up fifteen more, in 600 runs each with 73,902 certain reads. The checker was finished before. Later it was
-changed only because of the random recordings below, and these numbers stayed the same:
+made up fifteen more, in 600 runs each with 63,902 certain reads. The checker was finished before. Later it was
+changed because of the random recordings below and of a review, and these numbers of faults stayed the same:
 
 <!-- more mistakes -->
-| Mistake | Wrong reads | Named, with the right reason | With another reason | Open | Called right |
-|---|---|---|---|---|---|
-| the draws do not wait for the queue of the uploads | 30,229 / 0 | 0 / 0 | 0 / 0 | 30,229 / 0 | 0 / 0 |
-| the uploads do not wait for the draws before them | 11,189 / 0 | 0 / 0 | 0 / 0 | 11,189 / 0 | 0 / 0 |
-| the upload takes the memory, although the GPU has a newer state | 3,483 / 3,483 | 3,483 / 3,483 | 0 / 0 | 0 / 0 | 0 / 0 |
-| the copy for a write-back is made before the draw | 2,569 / 3,078 | 2,569 / 3,078 | 0 / 0 | 0 / 0 | 0 / 0 |
-| a staged copy ends too early | 683 / 3,553 | 683 / 3,553 | 0 / 0 | 0 / 0 | 0 / 0 |
-| a staging buffer is used again too early | 216 / 3,292 | 216 / 3,292 | 0 / 0 | 0 / 0 | 0 / 0 |
-| the last level is forgotten | 26,339 / 26,339 | 26,339 / 26,339 | 0 / 0 | 0 / 0 | 0 / 0 |
-| a new texture takes over the content of an old one at its address | 2,420 / 2,392 | 2,420 / 2,392 | 0 / 0 | 0 / 0 | 0 / 0 |
-| the end of a write is rounded down | 6,150 / 6,297 | 6,150 / 6,297 | 0 / 0 | 0 / 0 | 0 / 0 |
-| only the last of several writes is sent | 162 / 165 | 161 / 164 | 1 / 1 | 0 / 0 | 0 / 0 |
-| the GPU reads the memory itself, too late | 7,211 / 4,992 | 4 / 4 | 0 / 0 | 7,207 / 4,988 | 0 / 0 |
-| new data is sent behind the draw | 4,111 / 4,544 | 3,922 / 4,485 | 189 / 59 | 0 / 0 | 0 / 0 |
-| all levels are marked as sent, not only the visible ones | 561 / 624 | 559 / 622 | 2 / 2 | 0 / 0 | 0 / 0 |
-| overlapping textures share one mark for changes | 195 / 61 | 195 / 61 | 0 / 0 | 0 / 0 | 0 / 0 |
-| small levels are thought to stay when a texture is evicted | 15,790 / 11,330 | 15,790 / 11,330 | 0 / 0 | 0 / 0 | 0 / 0 |
+| Mistake | Wrong reads | Named, with the right reason | With another reason | Open | Called right | Right, but open |
+|---|---|---|---|---|---|---|
+| the draws do not wait for the queue of the uploads | 30,229 / 0 | 0 / 0 | 0 / 0 | 30,229 / 0 | 0 / 0 | 12,727 / 0 |
+| the uploads do not wait for the draws before them | 11,189 / 0 | 0 / 0 | 0 / 0 | 11,189 / 0 | 0 / 0 | 14,511 / 0 |
+| the upload takes the memory, although the GPU has a newer state | 3,483 / 3,483 | 3,483 / 3,483 | 0 / 0 | 0 / 0 | 0 / 0 | 0 / 0 |
+| the copy for a write-back is made before the draw | 2,569 / 3,078 | 2,569 / 3,078 | 0 / 0 | 0 / 0 | 0 / 0 | 0 / 0 |
+| a staged copy ends too early | 683 / 3,553 | 683 / 3,553 | 0 / 0 | 0 / 0 | 0 / 0 | 0 / 0 |
+| a staging buffer is used again too early | 216 / 3,292 | 216 / 3,292 | 0 / 0 | 0 / 0 | 0 / 0 | 0 / 0 |
+| the last level is forgotten | 26,339 / 26,339 | 26,339 / 26,339 | 0 / 0 | 0 / 0 | 0 / 0 | 0 / 0 |
+| a new texture takes over the content of an old one at its address | 2,420 / 2,392 | 2,420 / 2,392 | 0 / 0 | 0 / 0 | 0 / 0 | 0 / 0 |
+| the end of a write is rounded down | 6,150 / 6,297 | 6,150 / 6,297 | 0 / 0 | 0 / 0 | 0 / 0 | 0 / 0 |
+| only the last of several writes is sent | 162 / 165 | 161 / 164 | 1 / 1 | 0 / 0 | 0 / 0 | 0 / 0 |
+| the GPU reads the memory itself, too late | 7,211 / 4,992 | 4 / 4 | 0 / 0 | 7,207 / 4,988 | 0 / 0 | 1,623 / 2,244 |
+| new data is sent behind the draw | 4,111 / 4,544 | 3,922 / 4,485 | 189 / 59 | 0 / 0 | 0 / 0 | 0 / 0 |
+| all levels are marked as sent, not only the visible ones | 561 / 624 | 559 / 622 | 2 / 2 | 0 / 0 | 0 / 0 | 0 / 0 |
+| overlapping textures share one mark for changes | 195 / 61 | 195 / 61 | 0 / 0 | 0 / 0 | 0 / 0 | 0 / 0 |
+| small levels are thought to stay when a texture is evicted | 15,790 / 11,330 | 15,790 / 11,330 | 0 / 0 | 0 / 0 | 0 / 0 | 0 / 0 |
 <!-- end of more mistakes -->
 
 Three of them are hardly ever blamed. Without a wait between two queues, or if the GPU reads memory while it changes,
@@ -313,35 +325,44 @@ correctly has many open cases with these two reasons, a wait is missing**, in th
 **Without exact writes.** Here a write is only known to be somewhere in a block, and a hash settles it, in 300 runs:
 
 <!-- hashes -->
-| Mistake | Wrong reads | Named, hash at each upload | Named, hash at each read | Called right |
-|---|---|---|---|---|
-| replaced as soon as another texture overlaps the range, although only unread levels do | 5,579 | 99.4 % | 99.8 % | 0 / 0 |
-| a finer level was written before the view that needs it, and never sent | 1,907 | 94.5 % | 100.0 % | 0 / 0 |
-| of two textures in use, the older one wins | 4,869 | 100.0 % | 100.0 % | 0 / 0 |
-| the newer one wins, although only the older one is read | 4,401 | 100.0 % | 100.0 % | 0 / 0 |
-| comes back into use, marked as sent | 8,849 | 100.0 % | 100.0 % | 0 / 0 |
-| an upload taken off the list stays marked as done | 3,009 | 100.0 % | 100.0 % | 0 / 0 |
-| an upload has the old memory, and the new state is marked | 251 | 42.2 % | 99.2 % | 0 / 0 |
-| a copy reads a level that was never sent | 169 | 91.7 % | 97.0 % | 0 / 0 |
-| an old upload replaces what the GPU wrote | 3,428 | 95.0 % | 95.0 % | 0 / 0 |
+| Mistake | Wrong reads | Named, hash at each upload | Named, hash at each read | Called right | Right, but open |
+|---|---|---|---|---|---|
+| replaced as soon as another texture overlaps the range, although only unread levels do | 5,579 / 5,579 | 99.1 % | 99.8 % | 0 / 0 | 78 / 0 |
+| a finer level was written before the view that needs it, and never sent | 1,516 / 1,516 | 94.6 % | 99.9 % | 0 / 0 | 2 / 0 |
+| of two textures in use, the older one wins | 4,869 / 4,869 | 100.0 % | 100.0 % | 0 / 0 | 0 / 0 |
+| the newer one wins, although only the older one is read | 4,401 / 4,401 | 100.0 % | 100.0 % | 0 / 0 | 0 / 0 |
+| comes back into use, marked as sent | 8,696 / 8,696 | 100.0 % | 100.0 % | 0 / 0 | 0 / 0 |
+| an upload taken off the list stays marked as done | 2,229 / 2,229 | 100.0 % | 100.0 % | 0 / 0 | 0 / 0 |
+| an upload has the old memory, and the new state is marked | 589 / 589 | 47.2 % | 99.7 % | 0 / 0 | 218 / 0 |
+| a copy reads a level that was never sent | 169 / 169 | 91.1 % | 95.9 % | 0 / 0 | 0 / 0 |
+| an old upload replaces what the GPU wrote | 2,537 / 2,537 | 95.2 % | 95.2 % | 0 / 0 | 0 / 0 |
 <!-- end of hashes -->
 
 The rest is open, because the state that was sent, or the one that was read, has no hash.
 
 **Random recordings.** The second test makes recordings without any sense, in which every kind of record meets every
-other one, and compares each answer with the bytes. In 300,000 seeds, each with four mixtures of records, no right
-read was blamed and no wrong one was called right. The same without one kind of record, or without half of it, gave
-no wrong fault either, with one exception: without `write-backs`, random bytes from a level that nobody filled can
-come into the memory unseen, and then this level seems to lack what the application wrote.
+other one, and compares each answer with the bytes: 200,000 seeds in five mixtures, with 2,192,428 reads. None of
+the wrong ones was called right, and none of the right ones wrong. 45 % are open, because these recordings are made
+to be unclear. The same is done without one kind of record, or without half of it, and with writes that are not in
+the file although it claims to be complete.
 
-This test found nearly all that was wrong with the checker before, and the last causes only about once in 100,000
-seeds. **So expect that some are left**, above all where hashes, partial writes, write-backs and jobs that write
-into the memory come together. Most of the causes that were found are now small
-files in [a test](../crates/ugv-contents/tests/files.rs).
+This test is only as good as its mixtures. An earlier version ran 300,000 seeds without a complaint, and a reader
+still found fourteen recordings with a wrong answer, because it never made such mixtures. **So expect that some are
+left**, above all where hashes, partial writes, write-backs and jobs that write into the memory come together. All
+causes that were found are now small files in [a test](../crates/ugv-contents/tests/files.rs). The last repairs were
+made after a failure in about 15,000 seeds, and 40,000 of the 200,000 were new after them.
 
-**Size.** 20,000 textures, 200,000 uploads and 2,000,000 reads (140 MB) take 2.3 seconds and 220 MB of memory.
+**Size.** Three large recordings, on an ordinary computer:
 
-**Rules switched off.** 41 parts of the checker were switched off, one at a time. Each time, at least one test failed.
+| Recording | File | Time | Memory |
+|---|---|---|---|
+| 20,000 textures, 200,000 uploads, 2,000,000 reads | 140 MB | 2.5 s | 240 MB |
+| 200,000 levels, writes only known by page and all of them possible, a hash for each, work on the GPU | 123 MB | 3.8 s | 600 MB |
+| one level of 16,384 pages, which change one by one in 3,600 frames, and a read in each | 1.6 MB | 10.7 s | 40 MB |
+
+The last one is the slowest kind: each read looks at all pages of its level.
+
+**Rules switched off.** 53 parts of the checker were switched off, one at a time. Each time, at least one test failed.
 
 ## What part 2 will add
 
@@ -362,6 +383,9 @@ right. No record of part 1 changes. If `bound` never occurs, nothing changes.
 * A write while another thread reads the same bytes. Record such a write twice, before its first byte and
   after its last one.
 * Two writes of the same bytes count as different, unless a hash shows that they are equal. If a program skips an
-  upload because the bytes have not changed, record a `hash`, or it is blamed.
+  upload because the bytes have not changed, record a `hash` of the **same range** before and after, or it is blamed.
+  Hashes of ranges that only overlap are not compared.
+* Without `write-backs` in the recording, nobody can tell that a write-back brought old content into the memory. A
+  level that holds what was there before it can then be called right.
 * If more than eight writes could be the last one, or copies form a chain that is too long to follow, the
   case is open ("too many writes could be the last one").

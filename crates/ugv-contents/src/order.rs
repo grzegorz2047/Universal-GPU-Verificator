@@ -1,6 +1,6 @@
 //! Which work on the GPU ran before which other work.
 
-use crate::record::Recording;
+use crate::record::{Kind, Recording};
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap};
 
@@ -57,7 +57,8 @@ impl Order {
         for (_, queue, submission) in &recording.fences {
             *fences_of.entry((*queue, *submission)).or_default() += 1;
         }
-        let whole = recording.has_an_end();
+        // A fence that is missing would look like one that stands for all lists.
+        let whole = recording.has_an_end() && recording.has(Kind::Fences);
         // The last unit on each queue that has a fence.
         let mut newest = vec![0; queues];
         for (_, queue, submission) in &recording.fences {
