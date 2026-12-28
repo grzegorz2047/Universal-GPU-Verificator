@@ -7,7 +7,7 @@ mod machine;
 
 use machine::{Machine, Part, Rng, Says, Work, is_mistake, try_verdicts, verdicts};
 use std::collections::{BTreeMap, HashSet};
-use ugv_contents::{Outcome, ReadOf, Rule, RuleReport, Status};
+use ugv_contents::{Outcome, ReadOf, RuleReport, Status};
 
 /// What may occur.
 #[derive(Clone, Copy)]
@@ -90,9 +90,6 @@ struct Cook {
     waits: Vec<(usize, u64)>,
     /// What a range held when it had a hash, and what that hash said.
     states: Vec<((usize, usize), Vec<u64>, Says)>,
-    /// Ranges that were written with bytes that they had before. They have to get a hash again, or
-    /// nobody could know.
-    owed: Vec<usize>,
 }
 
 fn says(c: &mut Rng) -> Says {
@@ -196,12 +193,19 @@ impl Cook {
                 self.hash(&places, first);
             }
             1 if !self.states.is_empty() => {
-                // An earlier state, but the hash comes only at the end.
+                // An earlier state, but the hash comes only after some work.
                 let state = self.c.below(self.states.len());
                 let ((from, _), bytes, says) = &self.states[state];
                 if *says != Says::Zeros || bytes.iter().all(|val| *val == 0) {
                     self.m.written_bytes(*from, bytes);
-                    self.owed.push(state);
+                    let (range, says) = (self.states[state].0, *says);
+                    // Before the bytes can change again, or nobody could know.
+                    for _ in 0..self.c.below(3) {
+                        if let live @ [_, ..] = &self.live()[..] {
+                            self.work(live);
+                        }
+                    }
+                    self.m.hash_says(range, says);
                 }
             }
             2 if !self.states.is_empty() => {
@@ -213,17 +217,11 @@ impl Cook {
                 let from = self.range();
                 let size = from.1 - from.0;
                 let to = self.c.below(self.taste.cells - size + 1);
-                // If they were at this place before, too, only a hash of just that part shows it.
-                let bytes = &self.m.real[from.0..from.1];
-                if to < from.1 && from.0 < to + size || self.m.was_here(to, bytes) {
+                if to == from.0 {
+                    // Then the state before has no hash, and nobody could know.
                     return;
                 }
-                // Zeros are the same as any others, so the recording has to tell where they are.
-                let zeros = bytes.iter().filter(|val| **val == 0).count();
-                if zeros > 0 && zeros < bytes.len() {
-                    return;
-                }
-                let says = [Says::Hash, Says::Both][usize::from(zeros > 0)];
+                let says = [Says::Hash, Says::Both][self.c.below(2)];
                 let pages = self.c.one_in(2);
                 for start in [from.0, to] {
                     if start == to {
@@ -357,6 +355,9 @@ impl Cook {
         if matches!(work, Work::Read { .. }) && c.one_in(2) {
             // Then most of these reads are right.
             m.work(place, Work::FillMemory, texture, levels, Part::All);
+        }
+        if !m.is_meant(work, texture, first, part) {
+            return;
         }
         m.work(place, work, texture, levels, part);
     }
@@ -524,14 +525,11 @@ fn cook(seed: u64, spice: Spice, steps: usize) -> Machine {
         read_backs: Vec::new(),
         waits: Vec::new(),
         states: Vec::new(),
-        owed: Vec::new(),
     };
     for _ in 0..steps {
         cook.step();
     }
-    for state in std::mem::take(&mut cook.owed) {
-        cook.come_back(state);
-    }
+
     // What is waited for has to come, or nobody knows what the wait meant.
     for (queue, number) in std::mem::take(&mut cook.waits) {
         while cook.submission[queue] < number {
@@ -618,8 +616,10 @@ fn seeds(standard: u64) -> std::ops::Range<u64> {
 }
 
 /// Seeds that showed a wrong answer once. They are tried each time.
-const FAILED_BEFORE: [u64; 12] = [
+const FAILED_BEFORE: [u64; 24] = [
     1256, 5208, 5497, 8017, 10_489, 11_243, 12_591, 13_959, 19_183, 22_586, 113_634, 140_935,
+    218_605, 222_229, 240_599, 290_805, 364_258, 364_590, 365_213, 398_759, 498_707, 569_434,
+    582_470, 583_290,
 ];
 
 /// All that may occur, a little more each time.
@@ -664,6 +664,7 @@ fn steps(seed: u64) -> usize {
 fn the_checker_never_contradicts_the_bytes() {
     let mut complaints = Complaints::default();
     let mut too_open = Vec::new();
+    let [mut hidden, mut not_noted] = [0, 0];
     for spice in ALL {
         let mut counts: BTreeMap<String, u64> = BTreeMap::new();
         for seed in seeds(1000).chain(FAILED_BEFORE) {
@@ -694,10 +695,8 @@ fn the_checker_never_contradicts_the_bytes() {
                 let more = || format!("seed {seed}\n{}", numbered(&m.text()));
                 complaints.add(seed, "a note, but no write is missing".into(), &more);
             }
-            if m.hidden > 0 && !is_noted {
-                let more = || format!("seed {seed}\n{}", numbered(&m.text()));
-                complaints.add(seed, "two hashes without a write, no note".into(), &more);
-            }
+            hidden += u32::from(m.hidden > 0);
+            not_noted += u32::from(m.hidden > 0 && !is_noted);
         }
         println!(
             "{} queues, {}, {}",
@@ -714,10 +713,16 @@ fn the_checker_never_contradicts_the_bytes() {
             let all = counts.iter().filter(|(what, _)| what.starts_with(truth));
             all.map(|(_, count)| count).sum::<u64>()
         };
-        let part = if spice.queues == 1 && !spice.memory_writes && !spice.hidden {
-            2
-        } else {
-            5
+        // Many hashes here say something about one of the two states only, and then it is open.
+        let part = match spice {
+            // After a missing write, all that a copy brought is open.
+            Spice { hidden: true, .. } => 8,
+            Spice {
+                queues: 1,
+                memory_writes: false,
+                ..
+            } => 3,
+            _ => 5,
         };
         for truth in ["wrong", "right"] {
             let said = counts.get(&format!("{truth}, said {truth}"));
@@ -728,6 +733,10 @@ fn the_checker_never_contradicts_the_bytes() {
     }
     complaints.finish();
     assert!(too_open.is_empty(), "too much is open: {too_open:?}");
+    // Two hashes in a row can differ where the checker does not know what the memory held. Then
+    // there is no note, but all answers above are still right.
+    println!("{not_noted} of {hidden} recordings with a hidden write have no note");
+    assert!(not_noted * 50 <= hidden, "{not_noted} of {hidden}");
 }
 
 #[test]
@@ -747,11 +756,15 @@ fn a_kind_of_record_that_is_missing_never_makes_a_wrong_answer() {
         ("fences", &["fence-completed"]),
     ];
     let mut complaints = Complaints::default();
-    let mut accidents = 0;
     let mut not_checked = 0;
     for seed in seeds(300) {
         let m = cook(seed, ALL[usize::try_from(seed % 4).unwrap()], 60);
         for (kind, types) in kinds {
+            if kind == "waits" && !m.is_idle() {
+                // Two queues wait for each other. Without the waits, this is the recording of
+                // another program, in which all of this work runs.
+                continue;
+            }
             // All of them, or only every second one.
             for half in [false, true] {
                 let is_gone = |i: usize, line: &str| {
@@ -780,24 +793,13 @@ fn a_kind_of_record_that_is_missing_never_makes_a_wrong_answer() {
                         continue;
                     }
                 };
-                // If two queues wait for each other, their work never runs, and only the waits show it.
-                let is_stuck = kind == "waits" && !m.is_idle();
-                for read in found.invented.iter().filter(|_| !is_stuck) {
+                for read in &found.invented {
                     if let Outcome::Wrong(rule) = read.outcome {
                         let kind = format!("{name}: no read, said wrong ({})", rule.name());
                         complaints.add(seed, kind, &|| more(format!("{read:?}")));
                     }
                 }
                 for read in found.reads.iter().filter(|read| is_mistake(read)) {
-                    if kind == "write-backs"
-                        && read.0.outcome == Outcome::Wrong(Rule::Arrived)
-                        && read.1
-                    {
-                        // What was in a level that nobody filled came into the memory, and the
-                        // application wrote the same bytes again. It is right by accident.
-                        accidents += 1;
-                        continue;
-                    }
                     // A write-back of something old changes the memory, and nothing shows it.
                     let is_unseen = kind == "write-backs" && m.is_older_back;
                     let is_skipped =
@@ -815,9 +817,7 @@ fn a_kind_of_record_that_is_missing_never_makes_a_wrong_answer() {
         }
     }
     println!("{not_checked} wrong reads called right, although a rule was skipped");
-    println!("{accidents} accidents without write-backs");
     complaints.finish();
-    assert!(accidents <= seeds(300).count() / 200 + 1, "{accidents}");
 }
 
 /// If the last line says that records were dropped, no other line can make the file an error, and

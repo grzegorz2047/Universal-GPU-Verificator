@@ -16,14 +16,10 @@ pub(crate) struct Piece<T> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Cell {
     pub val: Val,
-    /// The line of the last certain write, or 0. If a hash shows that this write changed nothing,
-    /// `val` is an older name and this stays.
+    /// The line of the last certain write, or 0.
     pub line: u32,
     /// The line of the last write that is only possible, if it is newer than `line`, or 0.
     pub maybe: u32,
-    /// The line of the last such write that a hash has undone. It can have written the same bytes
-    /// again, and they are newer than what the GPU had written before.
-    pub undone: u32,
 }
 
 impl Cell {
@@ -33,7 +29,6 @@ impl Cell {
             val,
             line,
             maybe: 0,
-            undone: 0,
         }
     }
 }
@@ -42,7 +37,6 @@ const EMPTY: Cell = Cell {
     val: NEVER,
     line: 0,
     maybe: 0,
-    undone: 0,
 };
 
 /// The application's memory.
@@ -165,6 +159,11 @@ impl Touched {
         self.map.insert(from, to);
     }
 
+    pub fn covers(&self, from: u64, to: u64) -> bool {
+        let last = self.map.range(..=from).next_back();
+        last.is_some_and(|(_, end)| *end >= to)
+    }
+
     pub fn overlaps(&self, from: u64, to: u64) -> bool {
         let last = self.map.range(..to).next_back();
         last.is_some_and(|(_, end)| *end > from)
@@ -235,7 +234,6 @@ mod tests {
             val,
             line,
             maybe: 0,
-            undone: 0,
         }
     }
 
@@ -299,6 +297,8 @@ mod tests {
                 for to in from + 1..60 {
                     let is_there = all[from as usize..to as usize].contains(&true);
                     assert_eq!(touched.overlaps(from, to), is_there, "{from}..{to}");
+                    let is_all = !all[from as usize..to as usize].contains(&false);
+                    assert_eq!(touched.covers(from, to), is_all, "{from}..{to}");
                 }
             }
         }

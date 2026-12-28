@@ -127,6 +127,14 @@ impl Tally {
         (self.exact + self.other_reason) * 100 / self.wrong.max(1)
     }
 
+    /// Almost all wrong reads have to be named. The only other reason that can be more
+    /// common is that a hash covers one of the two states and not the other one.
+    fn is_enough(&self) -> bool {
+        let no_hash = self.open.get("NoHash").copied().unwrap_or(0);
+        let named = self.exact + self.other_reason;
+        (named + no_hash) * 100 >= self.wrong * 95 && no_hash * 100 <= self.wrong * 40 + 500
+    }
+
     fn check(&self, name: &str) {
         assert_eq!(
             self.false_faults, 0,
@@ -211,12 +219,11 @@ fn planted_mistakes_are_found() {
                 tally.changed * 10 > tally.programs,
                 "{name}: it hardly ever matters"
             );
-            let is_enough = |part: u64| part * 100 >= tally.wrong * 95;
+            assert!(tally.is_enough(), "{name}: too much is open");
             assert!(
-                is_enough(tally.exact + tally.other_reason),
-                "{name}: too much is open"
+                tally.other_reason * 100 <= tally.wrong * 5,
+                "{name}: too many other reasons"
             );
-            assert!(is_enough(tally.exact), "{name}: too many other reasons");
         }
     }
 }
@@ -248,6 +255,12 @@ fn without_exact_writes_more_is_open_but_nothing_is_called_right() {
             tally.check(&name);
             if mistake.is_some() {
                 assert!(tally.changed > 0, "{name}: it never matters");
+            }
+            if mistake == Some(Mistake::OldOverGpuWrite) {
+                // The old state has a hash, and what the GPU wrote has none. So nothing shows that
+                // the bytes differ.
+                assert_eq!(tally.named(), 0, "{name}");
+            } else if mistake.is_some() {
                 assert!(tally.named() >= 30, "{name}: too much is open");
             }
         }
@@ -272,10 +285,7 @@ fn mistakes_that_nobody_had_thought_of() {
                 mistake,
                 Mistake::DrawsDoNotWait | Mistake::UploadsDoNotWait | Mistake::ReadWhenRun
             );
-            assert!(
-                is_race || tally.wrong == 0 || tally.named() >= 95,
-                "{name}: too much is open"
-            );
+            assert!(is_race || tally.is_enough(), "{name}: too much is open");
         }
         assert!(changed > 0, "{mistake:?}: it never matters");
     }

@@ -3,7 +3,7 @@
 use crate::names::{NOTHING, Named, Names, Val, Why, ZEROS, unknown};
 use crate::order::{Order, View};
 use crate::record::{Does, Kind, Recording, Run, Source};
-use crate::space::{Cell, Overlaps, Piece};
+use crate::space::{Cell, Overlaps, Piece, Touched};
 use std::cell::{Cell as Counter, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -107,6 +107,10 @@ pub(crate) struct State {
     /// What work has left in a level, and what it should have left there, if that depends on what
     /// was there before.
     left: HashMap<(u32, u32), [Rc<Sets>; 2]>,
+    /// The same for a loose level, as every other level sees it.
+    left_around: HashMap<(u32, u32), Rc<Sets>>,
+    /// Where the GPU can have written before the recording, if a `written-back` can be missing.
+    unseen: Touched,
     /// What each `written-back` brought.
     brought: HashMap<u32, Rc<Sets>>,
     spent: Counter<u32>,
@@ -165,23 +169,6 @@ fn within(sets: &Sets, from: u64, to: u64) -> Sets {
     cut.collect()
 }
 
-/// Moves the answer about the source of a copy to where the copy went. `shift` leads from there to
-/// the source.
-fn moved(sets: Sets, shift: i64) -> Sets {
-    let mut sets = sets;
-    for piece in &mut sets {
-        piece.from = piece.from.wrapping_add_signed(-shift);
-        piece.to = piece.to.wrapping_add_signed(-shift);
-        for name in &mut piece.what {
-            // Zeros belong everywhere.
-            if name.0 != ZEROS {
-                name.1 += shift;
-            }
-        }
-    }
-    sets
-}
-
 impl State {
     pub fn new(mut recording: Recording) -> Self {
         let order = Order::new(&recording);
@@ -233,13 +220,22 @@ impl State {
                 }
             }
         }
+        let mut unseen = Touched::default();
+        if !recording.has(Kind::WriteBacks) {
+            let levels = recording.levels.iter();
+            for level in levels.filter(|level| recording.textures[level.texture as usize].older) {
+                unseen.add(level.from, level.to);
+            }
+        }
         let content = Lists::new(recording.levels.len(), content);
         let written = Lists::new(recording.ranges.len(), written);
         let tangled = (0..recording.ranges.len()).map(|range| {
             let mut all: Vec<_> = written.of(u32::try_from(range).unwrap_or(0)).to_vec();
             let run = |item: &Item| recording.runs[item.run as usize];
             all.sort_by_key(|item| (place[run(item).unit as usize], item.run));
-            !all.is_sorted_by_key(|item| run(item).line)
+            // Work on several queues, or in the memory itself, can come in many orders.
+            let is_simple = |item: &Item| item.level != MEMORY && item.queue == all[0].queue;
+            !all.iter().all(is_simple) || !all.is_sorted_by_key(|item| run(item).line)
         });
         let tangled = tangled.collect();
         let writes = Overlaps::new(recording.writes.iter().map(|(_, from, to)| (*from, *to)));
@@ -256,6 +252,8 @@ impl State {
             read_backs,
             runs,
             left: HashMap::new(),
+            left_around: HashMap::new(),
+            unseen,
             brought: HashMap::new(),
             spent: Counter::new(0),
         };
@@ -272,6 +270,7 @@ impl State {
                 let run = self.recording.runs[number as usize];
                 let op = self.recording.ops[run.op as usize];
                 let is_copy = matches!(op.does, Does::FillCopy(_) | Does::GpuCopy(_));
+                let is_gpu = op.does.is_gpu_write();
                 let write = match op.does {
                     Does::MemoryWrite(i) => Some(&self.recording.memory_writes[i as usize]),
                     _ => None,
@@ -291,18 +290,23 @@ impl State {
                 }
                 for level in op.level..op.level + op.levels {
                     let (from, to, some) = self.recording.extent(&op, level);
-                    if !(is_copy || some && (op.does.is_gpu_write() || op.does.is_fill())) {
-                        continue;
-                    }
-                    self.spent.set(0);
                     let item = Item {
                         queue: 0,
                         run: number,
                         level,
                     };
+                    if is_gpu && self.recording.levels[level as usize].loose {
+                        self.spent.set(0);
+                        let around = self.wrote_around(item, from, to, 0);
+                        self.left_around.insert((number, level), Rc::new(around));
+                    }
+                    if !(is_copy || some && (is_gpu || op.does.is_fill())) {
+                        continue;
+                    }
+                    self.spent.set(0);
                     let holds = self.put(item, from, to, 0);
-                    let should = if op.does.is_gpu_write() {
-                        self.wrote(item, from, to, 0)
+                    let should = if is_gpu {
+                        self.wrote(item, level, from, to, 0)
                     } else {
                         Vec::new()
                     };
@@ -426,48 +430,20 @@ impl State {
     }
 
     fn add_cell(&self, val: Val, from: u64, to: u64, depth: usize, all: &mut Sets) {
-        let is_back = {
+        let back = {
             let names = self.names.borrow();
-            names.back_number(names.base((val, 0)).0).is_some()
+            names.back_number(names.base((val, 0)).0)
         };
-        if is_back || self.recording.aliases.contains_key(&val) {
-            all.extend(self.resolve(val, from, to, depth));
-        } else {
+        let Some(back) = back else {
             let what = vec![(val, 0)];
             all.push(Piece { from, to, what });
-        }
-    }
-
-    /// The same for a name that stands for others.
-    fn resolve(&self, val: Val, from: u64, to: u64, depth: usize) -> Sets {
-        let mut open = vec![(from, to, val)];
-        let mut found: Sets = Vec::new();
-        while let Some((from, to, val)) = open.pop() {
-            let mut aliases = self.recording.aliases.get(&val).into_iter().flatten();
-            if let Some((a, b, other)) = aliases.find(|(a, b, _)| *a < to && from < *b) {
-                if from < *a {
-                    open.push((from, *a, val));
-                }
-                if *b < to {
-                    open.push((*b, to, val));
-                }
-                open.push((from.max(*a), to.min(*b), *other));
-                continue;
-            }
-            let base = self.names.borrow().base((val, 0)).0;
-            let back = self.names.borrow().back_number(base);
-            let Some(back) = back else {
-                found.extend(one(from, to, (val, 0)));
-                continue;
-            };
-            let mut writes: Vec<Val> = self.names.borrow().writes(val).collect();
-            writes.reverse();
-            let mut names = self.read_back(back, from, to, depth);
-            self.apply(&mut names, &writes);
-            found.extend(names);
-        }
-        found.sort_unstable_by_key(|piece| piece.from);
-        found
+            return;
+        };
+        let mut writes: Vec<Val> = self.names.borrow().writes(val).collect();
+        writes.reverse();
+        let mut names = self.read_back(back, from, to, depth);
+        self.apply(&mut names, &writes);
+        all.extend(names);
     }
 
     /// Lets writes that perhaps changed something happen to all names.
@@ -504,13 +480,13 @@ impl State {
     }
 
     /// Brings together what the processor wrote and what the GPU wrote into a range. Their lines
-    /// tell which one came later.
+    /// tell which one came later. `asker` is the level that this is for, or `MEMORY`.
     fn merge(
         &self,
+        asker: u32,
         range: u32,
         (from, to): (u64, u64),
-        snap: u32,
-        view: &View,
+        (snap, view): (u32, &View),
         real: bool,
         depth: usize,
     ) -> Sets {
@@ -521,27 +497,21 @@ impl State {
         for seen in seen {
             for cell in cells.within(seen.from, seen.to) {
                 let (from, to) = (cell.from.max(seen.from), cell.to.min(seen.to));
-                self.merge_piece(&seen, cell.what, (from, to), real, depth, &mut result);
-                if self.tangled[range as usize] && !seen.sure.is_empty() {
-                    let hidden = |item: &Item| {
-                        let (a, b) = self.extent_of(*item);
-                        let line = self.recording.runs[item.run as usize].line;
-                        let queue = item.queue as usize;
-                        item.run < view.before[queue]
-                            && a < to
-                            && from < b
-                            && cell.what.line.max(cell.what.maybe) > 0
-                            && line > cell.what.line
-                            && !seen.items.contains(item)
-                    };
-                    let line = |item: &Item| self.recording.runs[item.run as usize].line;
-                    let last = cell.what.line.max(cell.what.maybe);
-                    let newer = seen.items.iter().any(|item| line(item) < last);
-                    let mut others = self.written.of(range).iter();
-                    if newer && others.any(|item| wanted(*item) && hidden(item)) {
-                        for piece in result.iter_mut().filter(|piece| piece.from >= from) {
-                            piece.what.push((unknown(Why::Order), 0));
-                        }
+                self.merge_piece(
+                    asker,
+                    &seen,
+                    cell.what,
+                    (from, to),
+                    real,
+                    depth,
+                    &mut result,
+                );
+                if !real && self.tangled[range as usize] {
+                    let is_tangled = |old: &Item| self.is_tangled(*old, range, cell.what, view);
+                    if seen.items.iter().any(is_tangled) {
+                        let name = (unknown(Why::Order), 0);
+                        let new = result.iter_mut().filter(|piece| piece.from >= from);
+                        new.for_each(|piece| piece.what.push(name));
                     }
                 }
             }
@@ -549,8 +519,10 @@ impl State {
         result
     }
 
+    #[allow(clippy::too_many_arguments)] // Only `merge` calls it.
     fn merge_piece(
         &self,
+        asker: u32,
         seen: &Seen,
         cell: Cell,
         (from, to): (u64, u64),
@@ -585,9 +557,9 @@ impl State {
             let mut sets = if real {
                 self.wrote_memory(*item, from, to, true, depth)
             } else {
-                self.wrote(*item, from, to, depth)
+                self.wrote(*item, asker, from, to, depth)
             };
-            if self.saw_newer(*item, (from, to), last, real) {
+            if self.saw_newer(*item, asker, (from, to), last, real) {
                 sets = union(vec![sets, one(from, to, (unknown(Why::Newer), 0))]);
             }
             if races {
@@ -596,11 +568,13 @@ impl State {
                 sets = union(vec![sets, one(from, to, name)]);
             } else if cell.maybe > line {
                 let names = self.names.borrow();
-                let later = names.writes(cell.val).filter(|by| names.line(*by) > line);
+                let later = names
+                    .writes(cell.val)
+                    .take_while(|by| names.line(*by) > line);
                 let mut later: Vec<Val> = later.collect();
                 drop(names);
                 later.reverse();
-                processor |= later.is_empty() || cell.undone > line;
+                processor |= later.is_empty();
                 self.apply(&mut sets, &later);
             }
             all.push(sets);
@@ -611,18 +585,49 @@ impl State {
         result.extend(union(all));
     }
 
+    /// Whether the lines and the queues can contradict each other: the processor wrote after `old`,
+    /// and other work came after that, but ran before `old`.
+    fn is_tangled(&self, old: Item, range: u32, cell: Cell, view: &View) -> bool {
+        let run = |item: &Item| self.recording.runs[item.run as usize];
+        let after = self.first_after(cell, run(&old).line);
+        if after == u32::MAX {
+            return false;
+        }
+        let (from, to) = self.extent_of(old);
+        self.written.of(range).iter().any(|item| {
+            let (a, b) = self.extent_of(*item);
+            let last = match item.level {
+                MEMORY => self.order.finished(&self.recording, item.run),
+                _ => run(item).line,
+            };
+            after < last
+                && a < to
+                && from < b
+                && item.run != old.run
+                && item.run < view.until[item.queue as usize]
+                && !self.order.is_before(&self.recording, old.run, item.run)
+        })
+    }
+
     /// The first line after this one in which the processor surely or perhaps wrote to a cell, as
     /// far as the cell still shows it.
     fn first_after(&self, cell: Cell, line: u32) -> u32 {
         let names = self.names.borrow();
         let possible = names.writes(cell.val).map(|by| names.line(by));
-        let all = possible.chain([cell.line, cell.maybe, cell.undone]);
+        let all = possible.chain([cell.line, cell.maybe]);
         all.filter(|at| *at > line).min().unwrap_or(u32::MAX)
     }
 
     /// Whether work that leaves a part as it was began with a newer state of the processor than
     /// the one that is asked for. Then what it left is newer, too. `last` is the line of that one.
-    fn saw_newer(&self, item: Item, (from, to): (u64, u64), last: u32, real: bool) -> bool {
+    fn saw_newer(
+        &self,
+        item: Item,
+        asker: u32,
+        (from, to): (u64, u64),
+        last: u32,
+        real: bool,
+    ) -> bool {
         let run = self.recording.runs[item.run as usize];
         let op = &self.recording.ops[run.op as usize];
         let number = match op.does {
@@ -630,7 +635,9 @@ impl State {
                 u32::from(real)
             }
             Does::MemoryWrite(_) => return false,
-            _ if !self.recording.extent(op, item.level).2 => return false,
+            _ if !self.recording.extent(op, item.level).2 && !self.is_around(item, asker) => {
+                return false;
+            }
             Does::GpuCopy(_) => op.levels + item.level - op.level,
             _ => item.level - op.level,
         };
@@ -639,11 +646,23 @@ impl State {
         cells.any(|cell| cell.what.line.max(cell.what.maybe) > last)
     }
 
+    /// Whether work wrote into a loose level, and this is for another one. The range is larger than
+    /// the level, so nobody knows which part of it changed for the others.
+    fn is_around(&self, item: Item, asker: u32) -> bool {
+        item.level != asker && self.recording.levels[item.level as usize].loose
+    }
+
     /// What work on the GPU wrote into a piece of the application's memory, seen from the
-    /// application: what every texture there should hold.
-    fn wrote(&self, item: Item, from: u64, to: u64, depth: usize) -> Sets {
+    /// application: what a texture there should hold.
+    fn wrote(&self, item: Item, asker: u32, from: u64, to: u64, depth: usize) -> Sets {
         if item.level == MEMORY {
             return self.wrote_memory(item, from, to, false, depth);
+        }
+        if self.is_around(item, asker) {
+            return match self.left_around.get(&(item.run, item.level)) {
+                Some(sets) => within(sets, from, to),
+                None => self.wrote_around(item, from, to, depth),
+            };
         }
         if let Some([_, should]) = self.left.get(&(item.run, item.level)) {
             return within(should, from, to);
@@ -654,22 +673,12 @@ impl State {
         let run = self.recording.runs[item.run as usize];
         let op = &self.recording.ops[run.op as usize];
         let snap = |level: u32| self.recording.level_snaps[(run.snaps + level) as usize];
-        let (_, _, some) = self.recording.extent(op, item.level);
         let number = item.level - op.level;
         let val = run.val.later(number);
-        let view = || self.order.view(&self.recording, item.run);
-        if some {
-            let range = self.recording.levels[item.level as usize].range;
-            let number = match op.does {
-                Does::GpuCopy(_) => op.levels + number,
-                _ => number,
-            };
-            let mut sets = self.merge(range, (from, to), snap(number), &view(), false, depth + 1);
-            self.apply(&mut sets, &[val]);
-            return sets;
+        if self.recording.extent(op, item.level).2 {
+            return self.wrote_somewhere(item, asker, from, to, depth);
         }
         match op.does {
-            Does::GpuZeros => one(from, to, (ZEROS, 0)),
             Does::GpuCopy(source) => {
                 let source = self.recording.sources[source as usize];
                 if source.converts {
@@ -678,11 +687,55 @@ impl State {
                 let (level, shift) = self.shift(source, item, op.level);
                 let range = self.recording.levels[level as usize].range;
                 let [a, b] = [from, to].map(|at| at.wrapping_add_signed(shift));
-                let sets = self.merge(range, (a, b), snap(number), &view(), false, depth + 1);
-                moved(sets, shift)
+                let view = self.order.view(&self.recording, item.run);
+                let snap = snap(number);
+                let sets = self.merge(level, range, (a, b), (snap, &view), false, depth + 1);
+                Self::moved(sets, shift)
             }
             _ => one(from, to, (val, 0)),
         }
+    }
+
+    /// The same for work that changed a part of the range that nobody knows: what was there before,
+    /// or something new.
+    fn wrote_somewhere(&self, item: Item, asker: u32, from: u64, to: u64, depth: usize) -> Sets {
+        let run = self.recording.runs[item.run as usize];
+        let op = &self.recording.ops[run.op as usize];
+        let number = item.level - op.level;
+        let range = self.recording.levels[item.level as usize].range;
+        let before = match op.does {
+            Does::GpuCopy(_) => op.levels + number,
+            _ => number,
+        };
+        let snap = self.recording.level_snaps[(run.snaps + before) as usize];
+        let view = self.order.view(&self.recording, item.run);
+        let mut sets = self.merge(asker, range, (from, to), (snap, &view), false, depth + 1);
+        self.apply(&mut sets, &[run.val.later(number)]);
+        sets
+    }
+
+    /// What a loose level leaves for all others on its range. A copy or zeros can also have brought
+    /// bytes that are known under another name.
+    fn wrote_around(&self, item: Item, from: u64, to: u64, depth: usize) -> Sets {
+        if self.is_too_long(depth) {
+            return one(from, to, (unknown(Why::TooMany), 0));
+        }
+        let sets = self.wrote_somewhere(item, MEMORY, from, to, depth);
+        union(vec![sets, one(from, to, (unknown(Why::Loose), 0))])
+    }
+
+    /// Moves the answer about the source of a copy to where the copy went. `shift` leads from there
+    /// to the source.
+    fn moved(mut sets: Sets, shift: i64) -> Sets {
+        for piece in &mut sets {
+            piece.from = piece.from.wrapping_add_signed(-shift);
+            piece.to = piece.to.wrapping_add_signed(-shift);
+            // These zeros belong nowhere.
+            for name in piece.what.iter_mut().filter(|name| name.0 != ZEROS) {
+                name.1 += shift;
+            }
+        }
+        sets
     }
 
     /// The level that a copy reads, and the way from each address to its source.
@@ -704,11 +757,10 @@ impl State {
             return one(from, to, (run.val, 0));
         };
         let write = &self.recording.memory_writes[i as usize];
-        match (write.possible, write.zeros) {
-            (true, _) if self.is_too_long(depth) => one(from, to, (unknown(Why::TooMany), 0)),
-            (true, _) => self.after_memory(item, run, from, to, real, depth),
-            (_, true) => one(from, to, (ZEROS, 0)),
-            _ => one(from, to, (run.val, 0)),
+        match write.possible {
+            true if self.is_too_long(depth) => one(from, to, (unknown(Why::TooMany), 0)),
+            true => self.after_memory(item, run, from, to, real, depth),
+            false => one(from, to, (run.val, 0)),
         }
     }
 
@@ -725,7 +777,7 @@ impl State {
         let range = self.range_numbers[&(a, b)];
         let snap = self.recording.level_snaps[run.snaps as usize + usize::from(real)];
         let view = self.order.view(&self.recording, item.run);
-        let mut sets = self.merge(range, (from, to), snap, &view, real, depth + 1);
+        let mut sets = self.merge(MEMORY, range, (from, to), (snap, &view), real, depth + 1);
         self.apply(&mut sets, &[run.val]);
         sets
     }
@@ -791,16 +843,28 @@ impl State {
         let sets = match op.does {
             Does::FillMemory => {
                 let view = self.order.view_of_line(run.line);
-                self.memory(item.level, (from, to), snap(), &view, depth)
+                self.memory(
+                    self.recording.levels[item.level as usize].range,
+                    (from, to),
+                    snap(),
+                    &view,
+                    depth,
+                )
             }
             Does::FillStage(stage) => self.staged(item, stage, from, to, depth),
             Does::FillWhenRun => {
                 let view = self.order.view(&self.recording, item.run);
-                let mut sets = self.memory(item.level, (from, to), snap(), &view, depth);
+                let mut sets = self.memory(
+                    self.recording.levels[item.level as usize].range,
+                    (from, to),
+                    snap(),
+                    &view,
+                    depth,
+                );
                 self.while_read(&mut sets, item.run);
                 sets
             }
-            Does::FillZeros | Does::GpuZeros => one(from, to, (ZEROS, 0)),
+            Does::FillZeros => one(from, to, (ZEROS, 0)),
             Does::FillNothing => one(from, to, (NOTHING, 0)),
             Does::FillCopy(source) | Does::GpuCopy(source) => {
                 let source = self.recording.sources[source as usize];
@@ -808,7 +872,7 @@ impl State {
                 let [a, b] = [from, to].map(|at| at.wrapping_add_signed(shift));
                 let view = self.order.view(&self.recording, item.run);
                 if !source.converts {
-                    moved(self.holds(level, (a, b), &view, depth + 1), shift)
+                    Self::moved(self.holds(level, (a, b), &view, depth + 1), shift)
                 } else if op.does.is_gpu_write() && self.is_right(run, item, op.level, &view, depth)
                 {
                     one(from, to, (val, 0))
@@ -843,7 +907,7 @@ impl State {
         let range = (part.from, part.to);
         let snap = self.recording.level_snaps[(run.snaps + item.level - first) as usize];
         let holds = self.holds(level, range, view, depth + 1);
-        let should = self.merge(part.range, range, snap, view, false, depth + 1);
+        let should = self.merge(level, part.range, range, (snap, view), false, depth + 1);
         let certain = |sets: &Sets| {
             let mut names = sets.iter().flat_map(|piece| &piece.what);
             sets.iter().all(|piece| piece.what.len() == 1)
@@ -852,8 +916,10 @@ impl State {
         let cuts = |sets: &Sets| {
             let mut all: Vec<(u64, Named)> = Vec::new();
             for piece in sets {
-                if all.last().is_none_or(|(_, name)| *name != piece.what[0]) {
-                    all.push((piece.from, piece.what[0]));
+                let is_zeros = self.names.borrow().is_zeros(piece.what[0].0);
+                let name = if is_zeros { (ZEROS, 0) } else { piece.what[0] };
+                if all.last().is_none_or(|(_, last)| *last != name) {
+                    all.push((piece.from, name));
                 }
             }
             all
@@ -872,45 +938,52 @@ impl State {
             sets.extend(one(from, a, (NOTHING, 0)));
         }
         let view = self.order.view_of_line(stage.line);
-        sets.extend(self.memory(item.level, (a, b), stage.snap, &view, depth));
+        sets.extend(self.memory(
+            self.recording.levels[item.level as usize].range,
+            (a, b),
+            stage.snap,
+            &view,
+            depth,
+        ));
         if b < to {
             sets.extend(one(b, to, (NOTHING, 0)));
         }
         sets
     }
 
-    /// What the application's memory really holds in a part of the range of a level.
+    /// What the application's memory really holds in a part of a range.
     fn memory(
         &self,
-        level: u32,
+        range: u32,
         (from, to): (u64, u64),
         snap: u32,
         view: &View,
         depth: usize,
     ) -> Sets {
-        let range = self.recording.levels[level as usize].range;
-        let mut sets = self.merge(range, (from, to), snap, view, true, depth);
+        let mut sets = self.merge(MEMORY, range, (from, to), (snap, view), true, depth);
         if !self.recording.has(Kind::WriteBacks) {
-            let seen = self.visible(&self.written, range, view, (from, to), &|_| true);
+            // An old copy of what the GPU drew can come into the memory at any time after that.
+            let is_level = |item: Item| item.level != MEMORY;
+            let seen = self.visible(&self.written, range, view, (from, to), &is_level);
             for seen in seen {
-                if seen.items.iter().any(|item| item.level != MEMORY) {
+                if !seen.items.is_empty() {
                     let name = (unknown(Why::WriteBacks), 0);
                     sets = union(vec![sets, one(seen.from, seen.to, name)]);
+                }
+            }
+            for piece in &mut sets {
+                if self.unseen.overlaps(piece.from, piece.to) {
+                    piece.what.push((unknown(Why::WriteBacks), 0));
                 }
             }
         }
         sets
     }
 
-    /// The names that the memory in a range had in a line, if they are certain.
-    pub fn names_in(&self, range: (u64, u64), snap: u32, line: u32) -> Option<Sets> {
-        let number = *self.range_numbers.get(&range)?;
+    /// The names that the memory in a range had in a line.
+    pub fn names_in(&self, range: (u64, u64), snap: u32, line: u32) -> Sets {
         let view = self.order.view_of_line(line);
-        let sets = self.merge(number, range, snap, &view, true, 0);
-        let certain = |piece: &Piece<Vec<Named>>| {
-            piece.what.len() == 1 && self.names.borrow().why(piece.what[0].0).is_none()
-        };
-        sets.iter().all(certain).then_some(sets)
+        self.memory(self.range_numbers[&range], range, snap, &view, 0)
     }
 
     /// Notes which pieces were written while the GPU could read them.
@@ -947,7 +1020,7 @@ impl State {
     /// What a level should hold.
     pub fn should(&self, level: u32, (from, to): (u64, u64), snap: u32, view: &View) -> Sets {
         let range = self.recording.levels[level as usize].range;
-        self.merge(range, (from, to), snap, view, false, 0)
+        self.merge(level, range, (from, to), (snap, view), false, 0)
     }
 
     /// The first line after `line` in which something was written to an address.

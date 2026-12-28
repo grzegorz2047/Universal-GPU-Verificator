@@ -172,7 +172,7 @@ fn a_hash_settles_a_write_that_is_only_possible() {
     );
     // It holds what was there in between.
     let between = [ONE, WRITE, &a, WRITE, FILL, WRITE, &a, READ, SUBMIT];
-    assert_eq!(lines(&between), [Outcome::Open(Why::PossibleWrite)]);
+    assert_eq!(lines(&between), [Outcome::Open(Why::NoHash)]);
     let between = [ONE, WRITE, &a, WRITE, &b, FILL, WRITE, &a, READ, SUBMIT];
     assert_eq!(lines(&between), [OLD]);
     // Where the GPU has written once, names do not come back, but the hashes still show it.
@@ -180,34 +180,6 @@ fn a_hash_settles_a_write_that_is_only_possible() {
     assert_eq!(lines(&drawn), [RIGHT]);
     let drawn = [ONE, DRAWN, SUBMIT, WRITE, &a, FILL, WRITE, &b, READ, SECOND];
     assert_eq!(lines(&drawn), [OLD]);
-}
-
-/// The upload took the memory before the draw was written back. Only the hashes show that the draw
-/// brought the same bytes again.
-#[test]
-fn a_draw_can_bring_the_same_bytes_again() {
-    let with = |last: &str| {
-        let text = format!(
-            "texture 'id':1,'levels':[[100,100],[0,100]],'loose':true,'older':true
-             texture 'id':2,'levels':[[100,100]],'older':true
-             hash 'start':100,'bytes':100,'hash':'a'
-             filled 'texture':2,'levels':[0,0],'from':'memory','queue':1,'list':3
-             read 'texture':2,'levels':[0,0],'queue':1,'list':3
-             written 'start':50,'bytes':150,'possible':true,'queue':2,'list':4
-             gpu-written 'texture':1,'levels':[0,0],'queue':0
-             read-back 'texture':1,'level':0,'stage':5,'queue':0
-             submitted 'queue':0,'submission':9
-             fence-completed 'queue':0,'submission':9
-             written-back 'stage':5
-             {last}
-             submitted 'queue':1,'submission':7,'list':3\n"
-        );
-        let head = format!("\"moment\":\"submitted\",\"contains\":[{ALL}]");
-        outcomes_of(&with_head(&head, &text))
-    };
-    assert_eq!(with("hash 'start':100,'bytes':100,'hash':'a'"), [RIGHT]);
-    assert_eq!(with("hash 'start':100,'bytes':100,'hash':'b'"), [OLD]);
-    assert_eq!(with(""), [OLD]);
 }
 
 #[test]
@@ -447,11 +419,11 @@ fn copies_are_followed() {
         lines(&[ONE, two, WRITE, copy, read, SUBMIT]),
         [NEVER, NEVER]
     );
-    // The same hash means the same bytes, wherever they are.
+    // These could be the same bytes, but only a hash of the read's own range would show it.
     let hashes = "hash 'start':0,'bytes':100,'hash':'x'\nhash 'start':200,'bytes':100,'hash':'x'\n";
     assert_eq!(
         lines(&[ONE, two, WRITE, hashes, FILL, wrong, read, SUBMIT]),
-        [RIGHT]
+        [Outcome::Open(Why::NoHash)]
     );
 }
 
@@ -541,16 +513,8 @@ fn a_cut_off_line_is_a_warning_and_all_else_an_error() {
         ("texture 'id':1,'levels':[0,1]", "`levels` has to be a list"),
         ("texture 'id':1,'levels':[[0,1],3]", "are mixed in `levels`"),
         (
-            "fence-completed 'queue':0,'submission':4",
-            "queue 0 has no submission 4 yet",
-        ),
-        (
             "queue-waits 'queue':0,'for':0,'submission':4",
             "cannot wait for itself",
-        ),
-        (
-            "written-back 'stage':4",
-            "there was no `read-back` into stage 4",
         ),
         ("hash 'start':0,'bytes':1", "`hash` is missing"),
     ];
@@ -608,18 +572,6 @@ fn a_cut_off_line_is_a_warning_and_all_else_an_error() {
     assert!(error(&file(&twice)).contains("line 4: submission 1 was used before"));
     let more = whole.clone() + "{\"type\":\"frame\",\"frame\":1}\n";
     assert!(error(&more).contains("line 8: there is something after the `end`"));
-}
-
-#[test]
-fn hashes_that_lead_back_and_forth_come_to_an_end() {
-    let hash = |start: u32, bytes: u32, text: &str| {
-        format!("hash 'start':{start},'bytes':{bytes},'hash':'{text}'\n")
-    };
-    let (p, q) = (hash(0, 60, "p"), hash(40, 60, "q"));
-    let some = "written 'start':40,'bytes':20,'possible':true\n";
-    // The first name leads to the second one, and later the second one to the first.
-    let found = lines(&[ONE, WRITE, &p, some, &q, &p, &q, FILL, READ, SUBMIT]);
-    assert_eq!(found, [RIGHT]);
 }
 
 #[test]
@@ -830,8 +782,10 @@ fn a_possible_write_can_bring_what_was_written_back() {
     let all = [&begin, HASH, SOME, HASH, READ, LATER].concat();
     let found = outcomes(&all);
     assert!(matches!(found[..], [Outcome::Open(_)]), "{found:?}");
-    // Without the write, nothing asked for these bytes.
-    assert_eq!(outcomes(&[&begin, HASH, READ, LATER].concat()), [NEVER]);
+    // Nobody knows what it was, so the hash can say something about it.
+    let found = outcomes(&[&begin, HASH, READ, LATER].concat());
+    assert_eq!(found, [Outcome::Open(Why::NoHash)]);
+    assert_eq!(outcomes(&[&begin, READ, LATER].concat()), [NEVER]);
 }
 
 #[test]
@@ -879,15 +833,75 @@ fn hash(start: u32, bytes: u32, text: &str) -> String {
     format!("hash 'start':{start},'bytes':{bytes},'hash':'{text}'\n")
 }
 
+/// Only hashes of the range itself, of the state that it holds and of the one that it should hold,
+/// prove something.
 #[test]
-fn hashes_of_all_pages_together_show_that_a_level_is_right() {
-    let (a, b) = (hash(0, 50, "x"), hash(50, 50, "y"));
-    let (c, d) = (hash(200, 50, "x"), hash(250, 50, "y"));
-    let begin = [ONE, FAR, WRITE, FAR_WRITE, &a, &b, &c].concat();
-    let end = [FILL, FAR_COPY, FAR_READ, SUBMIT].concat();
-    assert_eq!(outcomes(&[&begin, d.as_str(), &end].concat()), [RIGHT]);
-    // One page is not enough.
-    assert_eq!(outcomes(&[&begin, end.as_str()].concat()), [NEVER]);
+fn hashes_of_other_ranges_prove_nothing() {
+    let open = [Outcome::Open(Why::NoHash)];
+    let (a, b) = (hash(0, 100, "x"), hash(200, 100, "x"));
+    // The bytes of another place, with the same hash.
+    let copied = [
+        ONE, FAR, WRITE, &a, FAR_WRITE, &b, FILL, FAR_COPY, FAR_READ, SUBMIT,
+    ];
+    assert_eq!(lines(&copied), open);
+    // The same in steps: the first state equals the second one, and that equals the third one.
+    let (one, two) = (hash(0, 100, "a"), hash(0, 200, "b"));
+    let begin = [ONE, WRITE, &one, FILL, WRITE, &one, &two].concat();
+    assert_eq!(outcomes(&[&begin, READ, SUBMIT].concat()), [RIGHT]);
+    assert_eq!(
+        outcomes(&[&begin, WRITE, &two, READ, SUBMIT].concat()),
+        open
+    );
+    // A larger range.
+    let large = [ONE, WRITE, &two, FILL, WRITE, &two, READ, SUBMIT];
+    assert_eq!(lines(&large), open);
+    let other = hash(0, 200, "c");
+    let large = [ONE, WRITE, &two, FILL, WRITE, &other, READ, SUBMIT];
+    assert_eq!(lines(&large), open);
+    // All zeros have the same hash, but that is not followed.
+    let cleared = "written 'start':200,'bytes':100,'zeros':true\n";
+    let zeros = "filled 'texture':1,'levels':[0,0],'from':'zeros','queue':0\n";
+    let all = [ONE, cleared, &b, WRITE, &a, zeros, READ, SUBMIT];
+    assert_eq!(lines(&all), open);
+    // Smaller ranges: each half for itself.
+    let half = |start: u32, text: &str| hash(start, 50, text);
+    let halves = |a: &str, b: &str| {
+        let first = [half(0, "p"), half(50, "q")].concat();
+        let second = [half(0, a), half(50, b)].concat();
+        outcomes(&[ONE, WRITE, &first, FILL, WRITE, &second, READ, SUBMIT].concat())
+    };
+    assert_eq!(halves("p", "q"), [RIGHT]);
+    assert_eq!(halves("p", "z"), [OLD]);
+    let missing = [
+        ONE,
+        WRITE,
+        &half(0, "p"),
+        FILL,
+        WRITE,
+        &half(0, "p"),
+        READ,
+        SUBMIT,
+    ];
+    assert_eq!(lines(&missing), open);
+}
+
+/// One hash of the two states is not enough, and without any, two writes count as different.
+#[test]
+fn a_fault_needs_both_hashes_or_none() {
+    let (a, b) = (hash(0, 100, "a"), hash(0, 100, "b"));
+    let with = |first: &str, second: &str| {
+        outcomes(&[ONE, WRITE, first, FILL, WRITE, second, READ, SUBMIT].concat())
+    };
+    assert_eq!(with("", ""), [OLD]);
+    assert_eq!(with(&a, &b), [OLD]);
+    assert_eq!(with(&a, &a), [RIGHT]);
+    for (first, second) in [(&*a, ""), ("", &*a)] {
+        assert_eq!(with(first, second), [Outcome::Open(Why::NoHash)]);
+    }
+    // Zeros are known without a hash.
+    let zeros = "written 'start':0,'bytes':100,'zeros':true\n";
+    let not = "hash 'start':0,'bytes':100,'zeros':false\n";
+    assert_eq!(lines(&[ONE, zeros, FILL, WRITE, not, READ, SUBMIT]), [OLD]);
 }
 
 #[test]
@@ -900,8 +914,7 @@ fn a_hash_can_show_that_an_unknown_part_did_not_change() {
     let all = [
         ONE, two, WRITE, HASH, FILL, fill, some, back, SUBMIT, fence, HASH, FAR_READ, LATER,
     ];
-    let found = lines(&all);
-    assert!(matches!(found[..], [Outcome::Open(_)]), "{found:?}");
+    assert_eq!(lines(&all), [RIGHT]);
     // The unknown part of a copy can be the whole level.
     let there = "gpu-written 'texture':2,'levels':[0,0],'part':'some',\
                  'from':{'texture':1,'level':0},'queue':0\n";
@@ -937,17 +950,14 @@ fn hashes_of_another_place_say_nothing_about_the_order_here() {
 #[test]
 fn zeros_can_come_back_without_a_hash() {
     let zeros = "hash 'start':0,'bytes':100,'zeros':true\n";
-    let open = [Outcome::Open(Why::PossibleWrite)];
+    let open = [Outcome::Open(Why::NoHash)];
     let all = [ONE, zeros, WRITE, FILL, WRITE, zeros, READ, SUBMIT];
     assert_eq!(lines(&all), open);
     let cleared = "written 'start':0,'bytes':100,'zeros':true\n";
     let all = [ONE, cleared, WRITE, FILL, WRITE, zeros, READ, SUBMIT];
     assert_eq!(lines(&all), open);
-    // It was never zeros before.
-    assert_eq!(
-        lines(&[ONE, WRITE, FILL, WRITE, zeros, READ, SUBMIT]),
-        [OLD]
-    );
+    // One hash is not enough, also if it was never zeros before.
+    assert_eq!(lines(&[ONE, WRITE, FILL, WRITE, zeros, READ, SUBMIT]), open);
 }
 
 #[test]
@@ -971,7 +981,7 @@ fn levels_that_nobody_filled_stay_unequal_after_a_draw() {
     let all = [
         ONE, two, WRITE, back, SUBMIT, fence, HASH, WRITE, HASH, some, FAR_READ, LATER,
     ];
-    assert_eq!(lines(&all), [Outcome::Open(Why::NeverWritten)]);
+    assert_eq!(lines(&all), [Outcome::Open(Why::SomePart)]);
 }
 
 #[test]
@@ -1061,9 +1071,8 @@ fn two_hashes_without_a_write_in_between_contradict_each_other() {
     let (a, b) = (hash(0, 100, "a"), hash(0, 100, "b"));
     let open = [Outcome::Open(Why::Contradiction)];
     for (all, expected) in [
-        // The upload took what was there after the write that is missing.
-        ([ONE, PERHAPS, &a, &b, FILL, READ, SUBMIT].concat(), RIGHT),
-        // Before it, or after it: nobody knows.
+        // Even if the upload comes after both, somebody writes there without a record.
+        ([ONE, PERHAPS, &a, &b, FILL, READ, SUBMIT].concat(), open[0]),
         ([ONE, PERHAPS, &a, FILL, &b, READ, SUBMIT].concat(), open[0]),
         ([ONE, PERHAPS, FILL, &a, &b, READ, SUBMIT].concat(), open[0]),
     ] {
@@ -1076,10 +1085,12 @@ fn two_hashes_without_a_write_in_between_contradict_each_other() {
         assert_eq!(outcomes(&all), [expected]);
     }
     let found = lines(&[ONE, PERHAPS, &a, &b, FILL, PERHAPS, READ, SUBMIT]);
-    assert_eq!(found, [Outcome::Open(Why::PossibleWrite)]);
-    // The next write ends it.
+    assert_eq!(found, open);
+    // The next write and upload end it.
     let found = lines(&[ONE, PERHAPS, &a, &b, FILL, WRITE, READ, SUBMIT]);
-    assert_eq!(found, [OLD]);
+    assert_eq!(found, open);
+    let found = lines(&[ONE, PERHAPS, &a, &b, WRITE, FILL, READ, SUBMIT]);
+    assert_eq!(found, [RIGHT]);
     let zeros = "written 'start':0,'bytes':100,'zeros':true\n";
     let not = "hash 'start':0,'bytes':100,'zeros':false\n";
     assert_eq!(lines(&[ONE, zeros, FILL, not, READ, SUBMIT]), open);
@@ -1231,86 +1242,72 @@ fn a_time_does_not_hide_another_key() {
 }
 
 #[test]
-fn a_hash_counts_for_each_state_that_the_range_can_be_in() {
-    let (x, y) = (hash(0, 100, "x"), hash(200, 100, "x"));
-    let copy = "gpu-written 'texture':2,'levels':[0,0],'from':{'texture':1,'level':0},'queue':0\n";
-    let fill = "filled 'texture':2,'levels':[0,0],'from':'memory','queue':0\n";
-    // Another queue writes there, and nothing tells when.
-    let other = "gpu-written 'texture':3,'levels':[0,0],'queue':1\n\
-                 submitted 'queue':1,'submission':1\n";
-    let third = "texture 'id':3,'levels':[[200,100]]\n";
-    let begin = [ONE, FAR, third, WRITE, &x, FAR_WRITE].concat();
-    let end = [FILL, copy, fill, FAR_READ, SUBMIT, other].concat();
-    let found = |hash: &str| outcomes(&[&begin, hash, &end].concat());
-    assert_eq!(found(&y)[1..], [Outcome::Open(Why::PossibleWrite)]);
-    assert_eq!(found("")[1..], [OVER]);
-}
-
-#[test]
-fn a_hash_counts_for_bytes_that_a_copy_should_have_brought() {
-    let copy = "gpu-written 'texture':2,'levels':[0,0],'from':{'texture':1,'level':0},'queue':0\n";
-    let fill = "filled 'texture':2,'levels':[0,0],'from':'memory','queue':0\n";
-    let found = |here: &str, there: &str| {
-        let (here, there) = (hash(200, 100, here), hash(0, 100, there));
-        let begin = [ONE, FAR, WRITE, &there, FAR_WRITE, &here].concat();
-        outcomes(&[&begin, FILL, copy, fill, FAR_READ, SUBMIT].concat())
-    };
-    // The upload replaces what the copy left, but with the same bytes.
-    assert_eq!(found("x", "x")[1..], [RIGHT]);
-    // A difference says nothing yet, but then the order does.
-    assert_eq!(found("x", "y")[1..], [OVER]);
-}
-
-#[test]
-fn zeros_have_the_same_hash_everywhere() {
-    let cleared = "written 'start':200,'bytes':100,'zeros':true\n";
-    let zeros = "filled 'texture':1,'levels':[0,0],'from':'zeros','queue':0\n";
-    let found = |there: &str| {
-        let (here, there) = (hash(0, 100, "z"), hash(200, 100, there));
-        outcomes(&[ONE, cleared, &there, WRITE, &here, zeros, READ, SUBMIT].concat())
-    };
-    assert_eq!(found("z"), [RIGHT]);
-    assert_eq!(found("y"), [NEVER]);
-}
-
-#[test]
-fn bytes_can_come_back_in_several_steps() {
-    let (one, two, three) = (hash(0, 100, "a"), hash(0, 200, "b"), hash(0, 300, "c"));
-    // Hashes of ever larger ranges say that each write brought the state before it. No range has
-    // a hash of both the first state and the last one.
-    let back = [WRITE, &three, &two, WRITE, &three, READ, SUBMIT].concat();
-    let found = lines(&[ONE, WRITE, &one, FILL, WRITE, &two, &one, &back]);
-    assert_eq!(found, [RIGHT]);
-    assert_eq!(lines(&[ONE, WRITE, FILL, WRITE, &two, &back]), [OLD]);
-}
-
-#[test]
-fn a_hash_counts_for_a_part_of_its_range() {
-    let (here, there) = (hash(0, 100, "x"), hash(200, 100, "x"));
-    let begin = [ONE, FAR, FAR_WRITE, &there, WRITE, &here].concat();
-    let fill = "filled 'texture':2,'levels':[0,0],'from':'memory','queue':0\n";
-    let copy = "filled 'texture':1,'levels':[0,0],'from':{'texture':2,'level':0},'queue':0\n";
-    assert_eq!(
-        outcomes(&[&begin, fill, copy, READ, SUBMIT].concat()),
-        [RIGHT]
-    );
-    // Then the GPU draws half of it, and the hash does not fit what the level holds any more.
-    let half = "gpu-written 'texture':1,'levels':[0,0],'part':[50,50],'queue':0\n";
-    let found = outcomes(&[&begin, fill, copy, half, READ, SUBMIT].concat());
-    assert_eq!(found, [Outcome::Open(Why::PossibleWrite)]);
-    // The same if a job of the GPU perhaps changed that half in the memory.
-    let some = "gpu-written 'texture':1,'levels':[0,0],'part':'some','queue':0\n";
-    let found = outcomes(&[&begin, some, fill, copy, half, READ, SUBMIT].concat());
-    assert!(matches!(found[..], [Outcome::Open(_)]), "{found:?}");
-    let other = hash(0, 100, "y");
-    let begin = [ONE, FAR, FAR_WRITE, &there, WRITE, &other].concat();
-    let found = outcomes(&[&begin, fill, copy, half, READ, SUBMIT].concat());
-    assert_eq!(found, [NEVER]);
-}
-
-#[test]
 fn the_same_bytes_after_an_upload_are_right_although_the_gpu_wrote_there_before() {
     let x = hash(0, 100, "x");
     let begin = [ONE, DRAWN, SUBMIT, WRITE, &x, FILL, WRITE, &x].concat();
     assert_eq!(outcomes(&[&begin, READ, LATER].concat()), [RIGHT]);
+}
+
+/// The range of a loose level is larger than the level, so nobody knows which part its work wrote.
+#[test]
+fn work_on_a_loose_level_can_be_anywhere_for_all_others() {
+    let loose = "texture 'id':2,'levels':[[0,100]],'loose':true\n";
+    let draw = "gpu-written 'texture':2,'levels':[0,0],'queue':0\n";
+    let found = lines(&[ONE, loose, WRITE, FILL, draw, READ, SUBMIT]);
+    assert!(matches!(found[..], [Outcome::Open(_)]), "{found:?}");
+    assert_eq!(lines(&[ONE, loose, WRITE, FILL, READ, SUBMIT]), [RIGHT]);
+}
+
+/// Work that waits for something that the file never shows can come at any time.
+#[test]
+fn a_wait_for_an_unknown_submission_leaves_all_open_that_depends_on_it() {
+    let draw = "gpu-written 'texture':1,'levels':[0,0],'queue':1\n\
+                queue-waits 'queue':1,'for':2,'submission':7\n\
+                submitted 'queue':1,'submission':1\n";
+    let wait = "queue-waits 'queue':0,'for':1,'submission':1\n";
+    let all = [ONE, WRITE, FILL, SUBMIT, draw, wait, READ, SECOND];
+    let found = lines(&all);
+    assert!(matches!(found[..], [Outcome::Open(_)]), "{found:?}");
+}
+
+/// A program can start to record while the GPU works.
+#[test]
+fn fences_and_write_backs_of_earlier_work_are_no_errors() {
+    let begin = "fence-completed 'queue':0,'submission':4\nwritten-back 'stage':4\n";
+    let later = "submitted 'queue':0,'submission':5\n";
+    assert_eq!(lines(&[begin, ONE, WRITE, FILL, READ, later]), [RIGHT]);
+}
+
+/// Without all `written-back`, the memory can change after each draw.
+#[test]
+fn without_write_backs_whatever_the_gpu_wrote_is_open() {
+    let kinds = ALL.replace("\"write-backs\",", "");
+    let head = format!("\"contains\":[{kinds}]");
+    let found = |all: &[&str]| outcomes_of(&with_head(&head, &all.concat()));
+    let (a, b) = (hash(0, 100, "a"), hash(0, 100, "b"));
+    assert_eq!(found(&[ONE, WRITE, FILL, WRITE, READ, SUBMIT]), [OLD]);
+    let two = "texture 'id':2,'levels':[[0,100]]\n";
+    let fill = "filled 'texture':2,'levels':[0,0],'from':'memory','queue':0\n";
+    let begin = [ONE, two, DRAWN, SUBMIT].concat();
+    let read = "read 'texture':2,'levels':[0,0],'queue':0\n";
+    for all in [
+        [&begin, WRITE, "", fill, WRITE, "", read, SECOND],
+        [&begin, WRITE, &a, fill, WRITE, &b, read, SECOND],
+        [&begin, WRITE, &a, fill, WRITE, &a, read, SECOND],
+    ] {
+        let found = found(&all);
+        assert!(matches!(found[..], [Outcome::Open(_)]), "{found:?}");
+    }
+}
+
+/// A finished job of the GPU does not hide that two hashes contradict each other.
+#[test]
+fn hashes_contradict_each_other_also_after_a_job() {
+    let job = "written 'start':0,'bytes':100,'queue':0\n";
+    let fence = "fence-completed 'queue':0,'submission':1\n";
+    let (a, b) = (hash(0, 100, "a"), hash(0, 100, "b"));
+    let all = [ONE, job, SUBMIT, fence, &a, &b, FILL, READ, SECOND];
+    let report = report(&file(&all.concat()));
+    assert!(!report.notes.is_empty());
+    assert_eq!(lines(&all), [Outcome::Open(Why::Contradiction)]);
 }

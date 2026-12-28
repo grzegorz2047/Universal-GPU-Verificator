@@ -5,6 +5,7 @@
 //! explains the method.
 
 mod check;
+mod facts;
 mod line;
 mod names;
 mod order;

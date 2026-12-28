@@ -3,12 +3,12 @@
 use crate::line::{
     From, Head, Levels, Line, LooseLine, Moment, PartLine, SourceLine, Type, one_line,
 };
-use crate::names::{NOTHING, Names, Val, Why, ZEROS, unknown};
+use crate::names::{NOTHING, Names, Why, unknown};
 use crate::record::{
-    Back, Decision, Does, Fact, Fate, Kind, Level, Loop, MemoryWrite, Op, Part, Recording, Run,
-    Source, Stage, Texture, Unit, Wait,
+    Back, Decision, Does, Fact, Fate, Kind, Level, MemoryWrite, Op, Part, Recording, Run, Source,
+    Stage, Texture, Unit, Wait,
 };
-use crate::space::{Cell, Piece, Snap, Space, Touched};
+use crate::space::{Cell, Piece, Snap, Space};
 use serde_json::error::Category;
 use std::collections::{BTreeMap, HashMap};
 use std::io::BufRead;
@@ -52,18 +52,6 @@ struct Reader {
     waits: Vec<Vec<(usize, u64)>>,
     stages: HashMap<u64, StageNow>,
     hashes: HashMap<String, u32>,
-    /// The latest fact of each range with each hash, and the line of the first one.
-    same: HashMap<(u64, u64, u32), (u32, u32)>,
-    /// Where an equal hash made a loop already: from, to, after, the name.
-    loops: HashMap<(u64, u64, u32, Val), usize>,
-    /// The hash of so many zeros.
-    zero_hashes: HashMap<u64, u32>,
-    /// Where the memory was known to be all zeros, and the first line that said so.
-    zeros: Space,
-    /// Where the GPU writes into memory, as far as it is recorded.
-    gpu_ranges: Touched,
-    /// How many hashes show that a write is missing, and the lines of the first two that do.
-    contradictions: (u64, u32, u32),
     /// The first record that names something that is not there.
     missing: Option<String>,
     /// The first line that submits a list again, although it could be a new one: any list, and one
@@ -130,12 +118,12 @@ impl Reader {
             fences: Vec::new(),
             writes: Vec::new(),
             facts: BTreeMap::new(),
-            aliases: HashMap::new(),
-            loops: Vec::new(),
             decisions: Vec::new(),
             frames: Vec::new(),
             unknown: 0,
             unknown_write: false,
+            unknown_list: None,
+            unknown_fences: 0,
         };
         Self {
             out,
@@ -153,12 +141,6 @@ impl Reader {
             waits: Vec::new(),
             stages: HashMap::new(),
             hashes: HashMap::new(),
-            same: HashMap::new(),
-            loops: HashMap::new(),
-            zero_hashes: HashMap::new(),
-            zeros: Space::default(),
-            gpu_ranges: Touched::default(),
-            contradictions: (0, 0, 0),
             missing: None,
             perhaps_again: [None; 2],
             records: 0,
@@ -502,7 +484,6 @@ impl Reader {
                 possible,
                 zeros,
             });
-            self.gpu_ranges.add(from, to);
             self.range_number(from, to);
             let number = count(self.out.memory_writes.len() - 1);
             self.work(Does::MemoryWrite(number), 0, 0, 0, line)?;
@@ -514,8 +495,7 @@ impl Reader {
         let at = self.line;
         self.out.writes.push((at, from, to));
         let val = if zeros && !possible {
-            self.are_zeros(from, to);
-            ZEROS
+            self.out.names.zeros(at)
         } else {
             self.out.names.write(at)
         };
@@ -537,230 +517,24 @@ impl Reader {
         Ok(())
     }
 
-    /// Notes since when a range is known to be zeros. Returns what was known before.
-    fn are_zeros(&mut self, from: u64, to: u64) -> Vec<(Piece<Val>, u32)> {
-        let mut known = Vec::new();
-        for Piece { from, to, what } in self.zeros.get(from, to) {
-            if what.val == ZEROS {
-                let since = what.line;
-                let what = ZEROS;
-                known.push((Piece { from, to, what }, since));
-            } else {
-                self.zeros.set(from, to, Cell::new(ZEROS, self.line));
-            }
-        }
-        known
-    }
-
-    /// Notes what is known about a range. If it holds the bytes that it had before, it gets back
-    /// the names that it had.
-    fn hash(&mut self, mut line: Line) -> Result<(), String> {
+    /// Notes what is known about a range.
+    fn hash(&mut self, line: Line) -> Result<(), String> {
         let (from, to) = range(need(line.start, "start")?, need(line.bytes, "bytes")?)?;
         if line.hash.is_none() && line.zeros.is_none() {
             return Err("`hash` is missing".to_owned());
         }
         let next = count(self.hashes.len());
-        let hash = line
-            .hash
-            .map(|hash| *self.hashes.entry(hash).or_insert(next));
+        let hash = line.hash;
+        let hash = hash.map(|hash| *self.hashes.entry(hash).or_insert(next));
         let number = self.range_number(from, to);
-        let gpu = self.gpu_ranges.overlaps(from, to);
-        // Zeros have the same hash everywhere.
-        let of_zeros = self.zero_hashes.get(&(to - from));
-        let is_zeros = hash.zip(of_zeros).map(|(hash, zeros)| hash == *zeros);
-        line.zeros = line.zeros.or(is_zeros);
-        if !gpu {
-            self.contradicts(number, hash, line.zeros);
-        }
-        let real = self.real.as_ref().unwrap_or(&self.should).get(from, to);
-        // The names of all earlier states that had the same bytes, and since when.
-        let mut same: Vec<(Piece<Val>, u32)> = Vec::new();
-        let earlier = hash.and_then(|hash| self.same.get(&(from, to, hash)).copied());
-        if let Some((latest, first)) = earlier {
-            let snap = self.out.facts[&(from, to)][latest as usize].snap;
-            let old = self.out.snaps[snap as usize].pieces();
-            same.extend(old.map(|piece| {
-                let Piece { from, to, what } = *piece;
-                let what = what.val;
-                (Piece { from, to, what }, first)
-            }));
-        }
-        if !gpu && real.iter().all(|piece| piece.what.val == ZEROS) {
-            line.zeros = Some(true);
-        }
-        if let (Some(hash), Some(true)) = (hash, line.zeros) {
-            self.zero_hashes.entry(to - from).or_insert(hash);
-        }
-        let zeros = line.zeros == Some(true);
-        if zeros {
-            let known = self.are_zeros(from, to);
-            if !gpu {
-                let what = ZEROS;
-                self.come_back(&real, &[Piece { from, to, what }]);
-            }
-            same.extend(known);
-        } else if !gpu && !same.is_empty() {
-            let old: Vec<_> = same.iter().map(|(piece, _)| piece.clone()).collect();
-            self.come_back(&real, &old);
-        }
-        for (piece, after) in &same {
-            let mut now = real.iter();
-            let is_other = |now: &Piece<Cell>| {
-                now.from < piece.to && piece.from < now.to && now.what.val != piece.what
-            };
-            // Without the write-backs, work on the GPU can have brought the same bytes unseen.
-            let is_unseen = !self.out.has[Kind::WriteBacks as usize];
-            if gpu || is_unseen || now.any(is_other) {
-                self.add_loop(piece, *after, gpu);
-            }
-        }
         let snap = self.snap(number, true);
-        let facts = self.out.facts.entry((from, to)).or_default();
-        if let Some(hash) = hash {
-            let first = earlier.map_or(self.line, |(_, first)| first);
-            let latest = count(facts.len());
-            self.same.insert((from, to, hash), (latest, first));
-        }
-        facts.push(Fact {
+        self.out.facts.entry((from, to)).or_default().push(Fact {
             line: self.line,
             hash,
             zeros: line.zeros,
             snap,
         });
         Ok(())
-    }
-
-    /// Two different hashes without a write in between show that one is missing. Then nobody knows
-    /// what an upload in between got, and from here on something new is in the range.
-    fn contradicts(&mut self, number: u32, hash: Option<u32>, zeros: Option<bool>) {
-        let (from, to) = self.out.ranges[number as usize];
-        let real = self.real.as_ref().unwrap_or(&self.should).get(from, to);
-        let last = |piece: &Piece<Cell>| piece.what.line.max(piece.what.maybe);
-        let last = real.iter().map(last).max().unwrap_or(0);
-        let facts = self.out.facts.get(&(from, to)).into_iter().flatten();
-        let mut facts = facts.rev().take_while(|fact| fact.line >= last);
-        let differs = |fact: &&Fact| {
-            fact.hash.zip(hash).is_some_and(|(a, b)| a != b)
-                || fact.zeros.zip(zeros).is_some_and(|(a, b)| a != b)
-        };
-        let mut first = facts.find(differs).map(|fact| fact.line);
-        if zeros == Some(false) && real.iter().all(|piece| piece.what.val == ZEROS) {
-            first = first.or(Some(last));
-        }
-        let Some(first) = first else { return };
-        let line = self.line;
-        if self.contradictions.0 == 0 {
-            (self.contradictions.1, self.contradictions.2) = (first, line);
-        }
-        self.contradictions.0 += 1;
-        for piece in &real {
-            for (from, to, val) in self.oldest(piece.from, piece.to, piece.what.val) {
-                if self.out.names.why(val).is_none() {
-                    let aliases = self.out.aliases.entry(val).or_default();
-                    aliases.push((from, to, unknown(Why::Contradiction)));
-                }
-            }
-        }
-        let val = self.out.names.write(line);
-        let what = ZEROS;
-        // The new state can be any earlier one, too.
-        self.add_loop(&Piece { from, to, what }, line - 1, true);
-        self.changes += 1;
-        for space in [Some(&mut self.should), self.real.as_mut()]
-            .into_iter()
-            .flatten()
-        {
-            // Nobody knows which part it changed.
-            for Piece { from, to, what } in space.get(from, to) {
-                let val = self.out.names.after((what.val, 0), val);
-                let maybe = line;
-                space.set(from, to, Cell { val, maybe, ..what });
-            }
-        }
-    }
-
-    /// Notes that a range has the bytes again that it had in the line `after`.
-    fn add_loop(&mut self, piece: &Piece<Val>, after: u32, all: bool) {
-        let Piece { from, to, what } = *piece;
-        let next = self.out.loops.len();
-        let number = *self.loops.entry((from, to, after, what)).or_insert(next);
-        if number == next {
-            self.out.loops.push(Loop {
-                from,
-                to,
-                after,
-                until: self.line,
-                val: what,
-                all,
-            });
-        }
-        // If it came back before, the longer time contains the shorter one.
-        let found = &mut self.out.loops[number];
-        found.until = self.line;
-        found.all |= all;
-    }
-
-    /// Gives all pieces of a range the names `old` instead of the names in `now`.
-    fn come_back(&mut self, now: &[Piece<Cell>], old: &[Piece<Val>]) {
-        self.changes += 1;
-        let mut first = 0;
-        for piece in now {
-            while old.get(first).is_some_and(|before| before.to <= piece.from) {
-                first += 1;
-            }
-            for before in old[first..].iter().take_while(|old| old.from < piece.to) {
-                let (from, to) = (piece.from.max(before.from), piece.to.min(before.to));
-                // Both can have an older name already. Without that, two names could point at each
-                // other.
-                for (from, to, new) in self.oldest(from, to, piece.what.val) {
-                    for (from, to, val) in self.oldest(from, to, before.what) {
-                        let names = &self.out.names;
-                        if new == val || names.why(new).or(names.why(val)).is_some() {
-                            continue;
-                        }
-                        let aliases = self.out.aliases.entry(new).or_default();
-                        aliases.push((from, to, val));
-                        self.rename(from, to, piece.what, val);
-                    }
-                }
-            }
-        }
-    }
-
-    /// The oldest name of the bytes that have this name, for each piece of a range.
-    fn oldest(&self, from: u64, to: u64, val: Val) -> Vec<(u64, u64, Val)> {
-        let mut open = vec![(from, to, val)];
-        let mut found = Vec::new();
-        while let Some((from, to, val)) = open.pop() {
-            let mut aliases = self.out.aliases.get(&val).into_iter().flatten();
-            let Some((a, b, other)) = aliases.find(|(a, b, _)| *a < to && from < *b) else {
-                found.push((from, to, val));
-                continue;
-            };
-            if from < *a {
-                open.push((from, *a, val));
-            }
-            if *b < to {
-                open.push((*b, to, val));
-            }
-            open.push((from.max(*a), to.min(*b), *other));
-        }
-        found
-    }
-
-    /// Gives a content another name where it is still in memory.
-    fn rename(&mut self, from: u64, to: u64, now: Cell, val: Val) {
-        for space in [Some(&mut self.should), self.real.as_mut()]
-            .into_iter()
-            .flatten()
-        {
-            for found in space.get(from, to) {
-                if found.what == now {
-                    let undone = now.maybe;
-                    space.set(found.from, found.to, Cell { val, undone, ..now });
-                }
-            }
-        }
     }
 
     fn filled(&mut self, line: &Line) -> Result<(), String> {
@@ -857,14 +631,9 @@ impl Reader {
                 self.out.has[Kind::WriteBacks as usize] = false;
                 return Ok(());
             }
-            // Nobody knows where this went.
-            Some(StageNow::Unknown) => {
+            // Nobody knows where this went. It can also have been read back before the recording.
+            Some(StageNow::Unknown) | None => {
                 self.out.has[Kind::WriteBacks as usize] = false;
-                return Ok(());
-            }
-            None => {
-                let what = format!("there was no `read-back` into stage {stage} yet");
-                self.is_missing(Kind::WriteBacks, &what);
                 return Ok(());
             }
         };
@@ -872,16 +641,25 @@ impl Reader {
         let number = count(self.out.backs.len());
         let at = self.line;
         self.out.backs.push(Back { op, line: at });
-        let val = self.out.names.back(number, at);
-        let real = self.real.get_or_insert_with(|| self.should.clone());
-        real.set(level.from, level.to, Cell::new(val, at));
-        self.changes += 1;
-        // Until now, both states of a level were the same.
-        for last in &mut self.last {
-            if last[1].0 == 0 {
+        let val = if !self.out.has[Kind::WriteBacks as usize] {
+            // Another `read-back` with this number can be missing.
+            unknown(Why::WriteBacks)
+        } else if level.loose {
+            unknown(Why::Loose)
+        } else {
+            self.out.names.back(number, at)
+        };
+        if self.real.is_none() {
+            self.real = Some(self.should.clone());
+            // Until now, both states of a level were the same.
+            for last in &mut self.last {
                 last[1] = last[0];
             }
         }
+        if let Some(real) = &mut self.real {
+            real.set(level.from, level.to, Cell::new(val, at));
+        }
+        self.changes += 1;
         Ok(())
     }
 
@@ -944,7 +722,16 @@ impl Reader {
                     let names = &mut self.out.names;
                     let is_somewhere = some && op.does == Does::GpuWrite;
                     let is_moving = some && matches!(op.does, Does::GpuCopy(_));
+                    let is_zeros = match op.does {
+                        Does::GpuZeros => true,
+                        Does::MemoryWrite(i) => {
+                            let write = &self.out.memory_writes[i as usize];
+                            write.zeros && !write.possible
+                        }
+                        _ => false,
+                    };
                     let mut new = || match (is_somewhere, is_moving) {
+                        _ if is_zeros => names.zeros(at),
                         (true, _) => names.somewhere(at),
                         (_, true) => names.moving(at),
                         _ => names.write(at),
@@ -993,9 +780,8 @@ impl Reader {
         if self.submissions[queue].lists.contains_key(&submission) {
             self.out.fences.push((self.line, queue, submission));
         } else {
-            let number = self.out.queues[queue];
-            let what = format!("queue {number} has no submission {submission} yet");
-            self.is_missing(Kind::Submissions, &what);
+            // It can have been submitted before the recording began.
+            self.out.unknown_fences += 1;
         }
         Ok(())
     }
@@ -1150,19 +936,11 @@ impl Reader {
                  `contains` lacks {}, so nobody can tell, and nothing is certain",
                 kind.name()
             ));
-            self.out.has[Kind::Submissions as usize] = false;
+            self.out.unknown_list = Some((line, kind));
         } else if let [_, Some(line)] = self.perhaps_again {
             self.out.notes.push(format!(
                 "line {line} submits a list again, and its uploads or writes run once more; if it \
                  is a new list with the same number, a `discarded` is missing before it"
-            ));
-        }
-        let (count, first, second) = self.contradictions;
-        if count > 0 && self.out.has(Kind::Writes) && self.out.has(Kind::WriteBacks) {
-            self.out.notes.push(format!(
-                "{count} times a hash differs from the one before, although no write lies in \
-                 between, first in line {second} after line {first}; nothing is certain about what \
-                 these ranges held"
             ));
         }
         if self.out.unknown_write {

@@ -1,12 +1,12 @@
 //! Applies the rules to every read.
 
-use crate::names::{NEVER, NOTHING, Named, Val, Why, ZEROS};
+use crate::facts::Facts;
+use crate::names::{NEVER, NOTHING, Named, Val, Why};
 use crate::order::View;
 use crate::record::{Does, Fate, Kind, Recording};
 use crate::report::{Event, Fault, Missed, Open, Place, Reads, Report, Rule, RuleReport, Status};
-use crate::space::{Overlaps, Piece};
+use crate::space::Piece;
 use crate::state::{Sets, State};
-use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 /// What a read got from one level.
@@ -43,18 +43,6 @@ enum Relation {
     Same,
     Other,
     Open(Why),
-}
-
-/// The names in a range, as offsets from its beginning.
-type Signature = Vec<(u64, Named)>;
-
-/// What is known about the bytes that belong to a signature.
-#[derive(Clone, Copy, Default)]
-struct Known {
-    hash: Option<u32>,
-    zeros: Option<bool>,
-    /// Two facts contradict each other, so nothing is known.
-    is_unclear: bool,
 }
 
 /// A wrong level, and what the report needs to explain it.
@@ -106,30 +94,11 @@ struct Entry {
 
 struct Checker {
     state: State,
-    /// The ranges with a hash that lies on addresses that nobody wrote to, without overlaps.
-    hashed: Vec<(u64, u64)>,
-    /// For each range with facts, what is known about its signatures.
-    known: RefCell<HashMap<(u64, u64), HashMap<Signature, Known>>>,
+    facts: Facts,
     /// The recorded fills of each level.
     fills: HashMap<u32, Vec<u32>>,
     /// The decisions about each texture.
     decisions: HashMap<u32, Vec<u32>>,
-    /// The loops by their range.
-    loops: Overlaps,
-    /// The hashes that ranges at several addresses have, and where to find them.
-    twins: Vec<Twin>,
-    twin_ranges: Overlaps,
-    /// The names in the range of a twin.
-    twin_names: RefCell<HashMap<u32, Sets>>,
-}
-
-/// A state of a range that has the same hash as another range of the same size.
-struct Twin {
-    from: u64,
-    to: u64,
-    hash: u32,
-    snap: u32,
-    line: u32,
 }
 
 /// A piece with what it holds and what it should hold.
@@ -174,30 +143,8 @@ fn pair(holds: Sets, should: Sets) -> Vec<Both> {
     result
 }
 
-/// The names in a range, if each piece has only one.
-fn signature<'a>(
-    names: impl Iterator<Item = (u64, &'a Vec<Named>)>,
-    start: u64,
-) -> Option<Signature> {
-    let mut result: Signature = Vec::new();
-    for (from, names) in names {
-        let [name] = names[..] else { return None };
-        if result.last().is_none_or(|(_, last)| *last != name) {
-            result.push((from - start, name));
-        }
-    }
-    Some(result)
-}
-
 impl Checker {
     fn new(recording: Recording) -> Self {
-        let mut hashed: Vec<(u64, u64)> = Vec::new();
-        for (from, to) in recording.facts.keys() {
-            match hashed.last_mut() {
-                Some((_, end)) if *from <= *end => *end = (*end).max(*to),
-                _ => hashed.push((*from, *to)),
-            }
-        }
         let mut fills: HashMap<u32, Vec<u32>> = HashMap::new();
         for (i, op) in (0..).zip(&recording.ops) {
             if matches!(op.does, Does::FillMemory | Does::FillStage(_)) {
@@ -211,178 +158,17 @@ impl Checker {
             let texture = recording.levels[decision.levels[0] as usize].texture;
             decisions.entry(texture).or_default().push(i);
         }
-        let loops = Overlaps::new(recording.loops.iter().map(|l| (l.from, l.to)));
-        let twins = Self::twins(&recording);
+        let state = State::new(recording);
         Self {
-            loops,
-            twin_ranges: Overlaps::new(twins.iter().map(|twin| (twin.from, twin.to))),
-            twins,
-            twin_names: RefCell::new(HashMap::new()),
-            state: State::new(recording),
-            hashed,
-            known: RefCell::new(HashMap::new()),
+            facts: Facts::new(&state),
+            state,
             fills,
             decisions,
         }
     }
 
-    fn twins(recording: &Recording) -> Vec<Twin> {
-        // The first place with each hash, or none if there are several.
-        let mut places: HashMap<(u64, u32), Option<u64>> = HashMap::new();
-        let mut all = Vec::new();
-        for ((from, to), facts) in &recording.facts {
-            for fact in facts {
-                let Some(hash) = fact.hash else { continue };
-                let place = places.entry((to - from, hash)).or_insert(Some(*from));
-                *place = place.filter(|place| place == from);
-                all.push(Twin {
-                    from: *from,
-                    to: *to,
-                    hash,
-                    snap: fact.snap,
-                    line: fact.line,
-                });
-            }
-        }
-        all.retain(|twin| places[&(twin.to - twin.from, twin.hash)].is_none());
-        // The same state again says nothing new.
-        all.dedup_by_key(|twin| (twin.from, twin.to, twin.hash, twin.snap));
-        all
-    }
-
     fn recording(&self) -> &Recording {
         &self.state.recording
-    }
-
-    fn has_a_hash(&self, from: u64, to: u64) -> bool {
-        let next = self.hashed.partition_point(|(_, end)| *end <= from);
-        self.hashed.get(next).is_some_and(|(start, _)| *start < to)
-    }
-
-    /// Whether two ranges with the same hash have these bytes in the same place inside them. The
-    /// hashes alone do not show it if something else has replaced the rest of a range since then.
-    fn is_equal_inside(&self, held: Named, should: Named, from: u64, to: u64) -> bool {
-        if self.twins.is_empty() {
-            return false;
-        }
-        let [held, should] = [held, should].map(|name| self.hashes_around(name, from, to));
-        let mut at = from;
-        while at < to {
-            let is_here = |(_, a, b): &&(_, u64, u64)| *a <= at && at < *b;
-            let ends = held.iter().filter(is_here).filter_map(|(key, _, end)| {
-                let mut others = should.iter().filter(is_here);
-                let other = others.find(|(other, _, _)| other == key)?;
-                Some(other.2.min(*end))
-            });
-            match ends.max() {
-                Some(end) => at = end,
-                None => return false,
-            }
-        }
-        true
-    }
-
-    /// Where bytes with this name lay in ranges with a hash: the hash, the size and the distance
-    /// from the beginning of the range, and for which part of `from..to` this holds.
-    fn hashes_around(&self, name: Named, from: u64, to: u64) -> Vec<((u32, u64, i64), u64, u64)> {
-        let home = |at: u64| at.wrapping_add_signed(name.1);
-        let (first, end) = (home(from), home(to));
-        let mut found = Vec::new();
-        self.twin_ranges.each(first, end, &mut |i| {
-            let twin = &self.twins[i as usize];
-            let mut all = self.twin_names.borrow_mut();
-            let names = all.entry(i).or_insert_with(|| {
-                self.state.begin();
-                let range = (twin.from, twin.to);
-                let names = self.state.names_in(range, twin.snap, twin.line);
-                names.unwrap_or_default()
-            });
-            let key = (twin.hash, twin.to - twin.from);
-            let key = (key.0, key.1, first.wrapping_sub(twin.from).cast_signed());
-            // A write that is only possible perhaps left these bytes.
-            let base = |name: Named| self.state.names.borrow().base(name);
-            let wanted = base((name.0, 0));
-            for piece in names
-                .iter()
-                .filter(|p| p.what.iter().all(|n| base(*n) == wanted))
-            {
-                let (a, b) = (piece.from.max(first), piece.to.min(end));
-                if a < b {
-                    found.push((key, a - first + from, b - first + from));
-                }
-            }
-        });
-        found
-    }
-
-    /// Whether both names can mean the same bytes, because a range came back to earlier ones.
-    fn came_back(&self, held: Named, should: Named, from: u64, to: u64) -> bool {
-        if self.recording().loops.is_empty() {
-            return false;
-        }
-        let [(held, all), (should, all_too)] =
-            [held, should].map(|name| self.also_names(name, from, to));
-        let is_before = |names: &Vec<Val>, until: u32| {
-            let mut lines = names.iter().map(|val| self.state.names.borrow().line(*val));
-            until > 0 && lines.any(|line| line <= until)
-        };
-        // Zeros are a value, and any write that is only possible can have written them.
-        let maybe_zeros = |val: &Val| {
-            let names = self.state.names.borrow();
-            [ZEROS, NEVER].contains(val) || names.writes(*val).next().is_some()
-        };
-        let is_unknown = |val: &Val| self.state.names.borrow().why(*val).is_some();
-        held.iter().chain(&should).any(is_unknown)
-            || held.iter().any(|val| should.contains(val))
-            || held.iter().any(maybe_zeros) && should.iter().any(maybe_zeros)
-            || is_before(&should, all)
-            || is_before(&held, all_too)
-    }
-
-    /// All names that can mean the same bytes as this one: between two states of a range with the
-    /// same hash, anything can have brought these bytes, too. Also gives the line before which each
-    /// name can mean them, or 0.
-    fn also_names(&self, name: Named, from: u64, to: u64) -> (Vec<Val>, u32) {
-        let loops = &self.recording().loops;
-        let names = || self.state.names.borrow();
-        let base = names().base(name);
-        // Copies move bytes, and then a loop at the place where they belong counts.
-        let mut shifts = vec![0, name.1, base.1];
-        shifts.sort_unstable();
-        shifts.dedup();
-        let mut found = vec![name.0, base.0];
-        let mut before = 0;
-        let mut next = 0;
-        while let Some(val) = found.get(next).copied() {
-            next += 1;
-            if names().why(val).is_some() {
-                break;
-            }
-            let line = names().line(val);
-            for shift in &shifts {
-                let [from, to] = [from, to].map(|at| at.wrapping_add_signed(*shift));
-                let mut same = Vec::new();
-                self.loops.each(from, to, &mut |i| {
-                    let l = &loops[i as usize];
-                    if l.after < line && line <= l.until {
-                        same.push(l.val);
-                        before = before.max(if l.all { l.until } else { 0 });
-                    }
-                });
-                for val in same.into_iter() {
-                    // What a write-back brought is what a level held then.
-                    let held = self.state.cell(val, from, to, 0);
-                    for (val, _) in held.into_iter().flat_map(|piece| piece.what) {
-                        for val in [val, names().base((val, 0)).0] {
-                            if !found.contains(&val) {
-                                found.push(val);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        (found, before)
     }
 
     /// Compares two names of the bytes at the same place. `line` is that of the read.
@@ -397,7 +183,19 @@ impl Checker {
             // The memory got what some level held that nobody had filled. That was perhaps this one.
             return Relation::Open(Why::NeverWritten);
         }
-        if held == should {
+        let is_newer = |name: Named| {
+            let is_cpu = |val: &Val| !self.state.runs.contains_key(val);
+            let mut writes = names.writes(name.0).chain([names.base(name).0]);
+            writes.any(|val| is_cpu(&val) && names.line(val) > line)
+        };
+        if !names.is_same(held, should) && is_newer(held) {
+            return Relation::Open(Why::Newer);
+        }
+        let mut both = [held, should].into_iter();
+        if both.any(|name| self.facts.is_doubtful(&names, name, from, to)) {
+            return Relation::Open(Why::Contradiction);
+        }
+        if names.is_same(held, should) {
             return Relation::Same;
         }
         let possible = if names.is_somewhere(held.0) || names.is_somewhere(should.0) {
@@ -405,55 +203,43 @@ impl Checker {
         } else {
             Why::PossibleWrite
         };
-        let is_newer = |name: Named| {
-            let is_cpu = |val: &Val| !self.state.runs.contains_key(val);
-            let mut writes = names.writes(name.0).chain([names.base(name).0]);
-            writes.any(|val| is_cpu(&val) && names.line(val) > line)
-        };
-        if is_newer(held) {
-            return Relation::Open(Why::Newer);
+        let is_never = should.0 == NEVER;
+        if held.0 == NOTHING {
+            // Nobody sent anything, and a hash or a write shows that something should be there. But
+            // what was in the level by chance can have come into the memory.
+            return if self.facts.is_touched(&names, held, from, to) {
+                Relation::Open(Why::NoHash)
+            } else if is_never && !self.facts.has_a_hash(should.1, from, to) {
+                Relation::Open(Why::NeverWritten)
+            } else {
+                Relation::Other
+            };
         }
-        if bases[0].0 == NOTHING {
-            // Nobody sent anything, and a hash or a write shows that something should be there.
-            if should.0 == NEVER && !self.has_a_hash(from, to) {
-                return Relation::Open(Why::NeverWritten);
-            }
-        } else {
-            // Bytes from before the recording can be the same as any others, except for those that
-            // were in the same place before.
-            let is_unknown = bases.iter().any(|(val, _)| *val == NEVER);
-            if should.0 == NEVER || is_unknown && bases[0].1 != bases[1].1 {
-                return Relation::Open(Why::NeverWritten);
-            }
-        }
-        if bases[0].0 == bases[1].0 && (bases[0].1 == bases[1].1 || bases[0].0 == ZEROS) {
-            return Relation::Open(possible);
-        }
-        if names.share_a_write(held.0, should.0) {
-            return Relation::Open(possible);
+        // Bytes from before the recording can be the same as any others, except for those that were
+        // in the same place before.
+        let is_unknown = bases.iter().any(|(val, _)| *val == NEVER);
+        if is_never || is_unknown && bases[0].1 != bases[1].1 {
+            return Relation::Open(Why::NeverWritten);
         }
         // Zeros are a value, and any write that is only possible can have written them.
         let never = |name: Named| name.0 == NEVER;
-        let maybe_zeros = |name: Named| never(name) || names.writes(name.0).next().is_some();
-        if (bases[0].0 == ZEROS && maybe_zeros(should))
-            || (bases[1].0 == ZEROS && maybe_zeros(held))
-            || (maybe_zeros(held) && maybe_zeros(should))
-        {
-            return Relation::Open(if never(held) {
-                Why::NeverWritten
-            } else {
-                possible
-            });
+        let changed = |name: Named| names.writes(name.0).next().is_some();
+        let maybe_zeros = |name: Named| never(name) || changed(name) || names.is_zeros(name.0);
+        let is_touched = |name: Named| self.facts.is_touched(&names, name, from, to);
+        if is_touched(held) || is_touched(should) {
+            // Only two hashes can tell, and they were compared if there are any.
+            let is_changed = changed(held) || changed(should);
+            return Relation::Open(if is_changed { possible } else { Why::NoHash });
+        }
+        if bases[0] == bases[1] || names.share_a_write(held.0, should.0) {
+            return Relation::Open(possible);
+        }
+        if maybe_zeros(held) && maybe_zeros(should) {
+            let is_new = never(held);
+            return Relation::Open(if is_new { Why::NeverWritten } else { possible });
         }
         if names.is_moved(held.0) || names.is_moved(should.0) {
             return Relation::Open(Why::SomePart);
-        }
-        drop(names);
-        if self.is_equal_inside(held, should, from, to) {
-            return Relation::Open(Why::PossibleWrite);
-        }
-        if self.came_back(held, should, from, to) {
-            return Relation::Open(Why::PossibleWrite);
         }
         Relation::Other
     }
@@ -477,64 +263,18 @@ impl Checker {
             }
             mixed |= relation != first;
         }
-        if first == Relation::Other && !mixed {
-            return Relation::Other;
+        if mixed || !matches!(first, Relation::Same | Relation::Other) {
+            return Relation::Open(why.unwrap_or(Why::Order));
         }
-        let single = piece.holds.len() == 1 && piece.should.len() == 1;
-        match first {
-            Relation::Same if single => Relation::Same,
-            _ => Relation::Open(why.unwrap_or(Why::Order)),
-        }
+        first
     }
 
-    /// What is known about the bytes that belong to these names.
-    fn look_up(&self, range: (u64, u64), wanted: &Signature) -> Option<Known> {
-        let facts = self.recording().facts.get(&range)?;
-        if let Some(known) = self.known.borrow().get(&range) {
-            return known.get(wanted).copied();
-        }
-        let mut known: HashMap<Signature, Known> = HashMap::new();
-        for fact in facts {
-            self.state.begin();
-            let names = self.state.names_in(range, fact.snap, fact.line);
-            let pieces = names
-                .iter()
-                .flatten()
-                .map(|piece| (piece.from, &piece.what));
-            let Some(signature) = names.as_ref().and_then(|_| signature(pieces, range.0)) else {
-                continue;
-            };
-            // Two levels without any content share this name, but not their bytes.
-            let has_nothing =
-                |(_, name): &(u64, Named)| self.state.names.borrow().base(*name).0 == NOTHING;
-            if signature.iter().any(has_nothing) {
-                continue;
-            }
-            let new = Known {
-                hash: fact.hash,
-                zeros: fact.zeros,
-                is_unclear: false,
-            };
-            let found = known.entry(signature).or_insert(new);
-            found.is_unclear |= found.hash.zip(fact.hash).is_some_and(|(a, b)| a != b)
-                || found.zeros.zip(fact.zeros).is_some_and(|(a, b)| a != b);
-            found.hash = found.hash.or(fact.hash);
-            found.zeros = found.zeros.or(fact.zeros);
-        }
-        for found in known.values_mut().filter(|known| known.is_unclear) {
-            (found.hash, found.zeros) = (None, None);
-        }
-        let found = known.get(wanted).copied();
-        self.known.borrow_mut().insert(range, known);
-        found
-    }
-
-    /// Compares hashes. Where two are equal, the bytes are right. Returns a range inside the level
-    /// that surely has other bytes.
+    /// Compares hashes of ranges inside the level. Where two are equal, the bytes are right. Returns
+    /// a range that surely has other bytes.
     fn use_hashes(&self, pieces: &mut Vec<Both>) -> Option<(u64, u64)> {
         let (from, to) = (pieces.first()?.from, pieces.last()?.to);
         let mut equal = Vec::new();
-        let mut other = None;
+        let mut other = Vec::new();
         let facts = self.recording().facts.range((from, 0)..(to, 0));
         for (range, _) in facts.filter(|((_, end), _)| *end <= to) {
             let first = pieces.partition_point(|piece| piece.to <= range.0);
@@ -543,42 +283,25 @@ impl Checker {
             if inside.iter().all(|piece| piece.relation == Relation::Same) {
                 continue;
             }
-            let start = |piece: &Both| piece.from.max(range.0);
-            let holds = signature(inside.iter().map(|p| (start(p), &p.holds)), range.0);
-            let should = signature(inside.iter().map(|p| (start(p), &p.should)), range.0);
-            let (Some(holds), Some(should)) = (holds, should) else {
-                continue;
+            let names = |of: fn(&Both) -> &Vec<Named>| -> Sets {
+                let cut = |piece: &Both| Piece {
+                    from: piece.from.max(range.0),
+                    to: piece.to.min(range.1),
+                    what: of(piece).clone(),
+                };
+                inside.iter().map(cut).collect()
             };
-            let moved = self.look_up_elsewhere(*range, &should);
-            let should = self.look_up(*range, &should);
-            let here = self.look_up(*range, &holds).unwrap_or(Known {
-                zeros: (holds.len() == 1 && holds[0].1.0 == ZEROS).then_some(true),
-                ..Known::default()
-            });
-            let known = should.unwrap_or_default();
-            let hashes = here.hash.zip(known.hash).map(|(a, b)| a == b);
-            let is_same = hashes.or_else(|| {
-                let zeros = here.zeros.zip(known.zeros)?;
-                (zeros != (false, false)).then_some(zeros.0 == zeros.1)
-            });
+            let both = [names(|piece| &piece.holds), names(|piece| &piece.should)];
             // What is newer than the read asked for is not wrong, only because it differs.
             let is_newer = |piece: &Both| piece.relation == Relation::Open(Why::Newer);
-            let is_newer = inside.iter().any(is_newer);
-            match is_same {
+            match self.facts.compare(&self.state, *range, both.each_ref()) {
                 Some(true) => equal.push(*range),
-                Some(false) if !is_newer => other = other.or(Some(*range)),
-                None if {
-                    let held = here.hash.or_else(|| self.look_up_elsewhere(*range, &holds));
-                    held.is_some() && held == known.hash.or(moved)
-                } =>
-                {
-                    equal.push(*range);
-                }
+                Some(false) if !inside.iter().any(is_newer) => other.push(*range),
                 _ => {}
             }
         }
-        for (from, to) in equal {
-            for at in [from, to] {
+        for (from, to) in &equal {
+            for at in [*from, *to] {
                 let i = pieces.partition_point(|piece| piece.to <= at);
                 if let Some(piece) = pieces.get_mut(i).filter(|piece| piece.from < at) {
                     let mut rest = piece.clone();
@@ -586,26 +309,21 @@ impl Checker {
                     pieces.insert(i + 1, rest);
                 }
             }
-            let first = pieces.partition_point(|piece| piece.to <= from);
+            // If a smaller range differs, the hashes contradict each other.
+            let is_inside = |(a, b): &(u64, u64)| from <= a && b <= to;
+            let relation = if other.iter().any(is_inside) {
+                Relation::Open(Why::Contradiction)
+            } else {
+                Relation::Same
+            };
+            let first = pieces.partition_point(|piece| piece.to <= *from);
             let inside = pieces[first..].iter_mut();
-            for piece in inside.take_while(|piece| piece.from < to) {
-                piece.relation = Relation::Same;
+            for piece in inside.take_while(|piece| piece.from < *to) {
+                piece.relation = relation;
             }
         }
-        other
-    }
-
-    /// The hash of bytes that a copy brought here, at the place where they come from.
-    fn look_up_elsewhere(&self, range: (u64, u64), names: &Signature) -> Option<u32> {
-        let shift = names[0].1.1;
-        let away = |at: u64| at.checked_add_signed(shift);
-        let (from, to) = (away(range.0)?, away(range.1)?);
-        if shift == 0 {
-            return None;
-        }
-        let names = names.iter();
-        let names = names.map(|(at, (val, own))| (*at, (*val, own - shift)));
-        self.look_up((from, to), &names.collect())?.hash
+        let is_apart = |(a, b): &(u64, u64)| !equal.iter().any(|(from, to)| from <= a && b <= to);
+        other.into_iter().find(is_apart)
     }
 
     /// Finds out whether a level is right, and whether it held something newer than the read asked
@@ -634,7 +352,7 @@ impl Checker {
         let is_newer = pieces.iter().any(is_newer);
         let loose = recording.levels[level as usize].loose;
         let mut differs = None;
-        if !recording.facts.is_empty() {
+        if !self.facts.is_empty() {
             differs = self.use_hashes(&mut pieces);
             if pieces.iter().all(is_same) {
                 return (Answer::Right, is_newer);
@@ -642,7 +360,14 @@ impl Checker {
         }
         let is_other = |piece: &&Both| piece.relation == Relation::Other;
         let wrong = if loose || some {
-            pieces.iter().all(|piece| is_other(&piece))
+            // Where nobody wrote, only a hash shows that something should be there.
+            pieces.iter().all(|piece| {
+                let is_there = |(val, shift): &Named| {
+                    let facts = &self.facts;
+                    *val != NEVER || facts.has_all_hashes(*shift, piece.from, piece.to)
+                };
+                is_other(&piece) && piece.should.iter().all(is_there)
+            })
         } else {
             differs.is_some() || pieces.iter().any(|p| is_other(&p))
         };
@@ -679,14 +404,23 @@ impl Checker {
         let recording = self.recording();
         let read = recording.runs[run as usize];
         let range = (piece.from, piece.to);
+        let should = vec![Piece {
+            from: piece.from,
+            to: piece.to,
+            what: piece.should.clone(),
+        }];
         let is_right = |sets: &Sets| {
-            sets.iter().all(|piece_of: &Piece<Vec<Named>>| {
-                let [name] = piece_of.what[..] else {
-                    return false;
-                };
-                let mut should = piece.should.iter();
-                should.any(|should| self.relate(name, *should, range, read.line) == Relation::Same)
-            })
+            let is_equal = self.facts.compare(&self.state, range, [sets, &should]);
+            is_equal == Some(true)
+                || sets.iter().all(|piece_of: &Piece<Vec<Named>>| {
+                    let [name] = piece_of.what[..] else {
+                        return false;
+                    };
+                    let mut should = piece.should.iter();
+                    should.any(|should| {
+                        self.relate(name, *should, range, read.line) == Relation::Same
+                    })
+                })
         };
         let items = self.state.last_items(level, piece.from, view);
         let held = items.iter().map(|item| item.run).max();
@@ -713,7 +447,7 @@ impl Checker {
         let nothing = |name: &Named| names.base(*name).0 == NOTHING;
         let filler = held.map(|run| recording.ops[recording.runs[run as usize].op as usize].does);
         let own_zeros = matches!(filler, Some(Does::FillZeros | Does::FillCopy(_)))
-            && piece.holds.iter().all(|(val, _)| *val == ZEROS);
+            && piece.holds.iter().all(|(val, _)| names.is_zeros(*val));
         let foreign = matches!(filler, Some(Does::FillCopy(_)))
             && piece.holds.iter().all(|(_, shift)| *shift != 0);
         let rule = if right.is_some() {
@@ -832,7 +566,11 @@ impl Reading<'_> {
             let is_later = read.line > last.line && !last.is_newer;
             last.key == key && (is_later || read.line == last.line)
         });
-        let number = if let Some(last) = last {
+        let unit = read.unit as usize;
+        let number = if state.order.strange[unit] {
+            self.answers.push(Answer::Open(Why::UnknownWait));
+            self.answers.len() - 1
+        } else if let Some(last) = last {
             last.answer
         } else {
             let (new, is_newer) = self.checker.judge(run, level, view);
@@ -1074,7 +812,7 @@ pub fn check(recording: Recording) -> Report {
 pub fn check_each(recording: Recording, each: &mut dyn FnMut(ReadOf)) -> Report {
     let checker = Checker::new(recording);
     let recording = checker.recording();
-    let lacking: Vec<&str> = [
+    let mut lacking: Vec<String> = [
         Kind::Textures,
         Kind::Writes,
         Kind::Fills,
@@ -1083,8 +821,14 @@ pub fn check_each(recording: Recording, each: &mut dyn FnMut(ReadOf)) -> Report 
     ]
     .into_iter()
     .filter(|kind| !recording.has(*kind))
-    .map(Kind::name)
+    .map(|kind| format!("`contains` lacks {}", kind.name()))
     .collect();
+    if let Some((line, kind)) = recording.unknown_list {
+        let kind = kind.name();
+        lacking.push(format!(
+            "line {line} can submit a new list, and `contains` lacks {kind}"
+        ));
+    }
     let mut reading = Reading {
         checker: &checker,
         answers: Vec::new(),
@@ -1129,7 +873,7 @@ pub fn check_each(recording: Recording, each: &mut dyn FnMut(ReadOf)) -> Report 
     let rules = Rule::ALL.map(|rule| {
         let [wrong, open] = broken.get(&rule).copied().unwrap_or_default();
         let status = if !lacking.is_empty() {
-            let why = format!("`contains` lacks {}", lacking.join(", "));
+            let why = lacking.join("; ");
             let why = if recording.dropped > 0 {
                 "records are missing".to_owned()
             } else {
@@ -1222,9 +966,23 @@ pub fn check_each(recording: Recording, each: &mut dyn FnMut(ReadOf)) -> Report 
             order.unknown_waits
         ));
     }
+    if recording.unknown_fences > 0 {
+        unchecked.push(format!(
+            "{} fences of a submission that is not in the file",
+            recording.unknown_fences
+        ));
+    }
+    let mut notes = recording.notes.clone();
+    if let Some(found) = checker.facts.contradictions {
+        notes.push(format!(
+            "{} times a hash differs from the one before, although no write lies in between, first \
+             in line {} after line {}; nothing is certain about what these ranges held",
+            found.count, found.second, found.first
+        ));
+    }
     Report {
         name: recording.name.clone(),
-        notes: recording.notes.clone(),
+        notes,
         textures: recording.textures.len(),
         levels: recording.levels.len(),
         rules: rules.into(),

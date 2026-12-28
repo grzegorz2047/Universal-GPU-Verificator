@@ -12,12 +12,16 @@ pub enum Why {
     Incomplete,
     /// The read is only possible.
     PossibleRead,
+    /// The work waited for a submission that is not in the file.
+    UnknownWait,
     /// Two hashes of a range differ, and no write in between was recorded.
     Contradiction,
     /// The order of two queues, or of a queue and the application, is not known.
     Order,
     /// A write is only possible.
     PossibleWrite,
+    /// A hash covers one of two states, and no hash shows whether they have the same bytes.
+    NoHash,
     /// Nobody knows which part of the level was written or read.
     SomePart,
     /// The range is larger than the level, and only a part of it is wrong.
@@ -40,12 +44,14 @@ pub enum Why {
 
 impl Why {
     /// All of them.
-    pub const ALL: [Self; 14] = [
+    pub const ALL: [Self; 16] = [
         Self::Incomplete,
         Self::PossibleRead,
+        Self::UnknownWait,
         Self::Contradiction,
         Self::Order,
         Self::PossibleWrite,
+        Self::NoHash,
         Self::SomePart,
         Self::Loose,
         Self::Newer,
@@ -62,11 +68,13 @@ impl Why {
         match self {
             Self::Incomplete => "wrong as far as the file shows, but it is not complete",
             Self::PossibleRead => "wrong if it is read, but the read is only possible",
+            Self::UnknownWait => "it ran after a submission that is not in the file",
             Self::Contradiction => {
                 "a write is missing: two hashes differ, and nothing lies between"
             }
             Self::Order => "the order of the work is not known",
             Self::PossibleWrite => "a write is only possible",
+            Self::NoHash => "no two hashes show whether the bytes differ",
             Self::SomePart => "nobody knows which part was written or read",
             Self::Loose => "the range is larger than the level",
             Self::Newer => "the level holds a newer state than the read asked for",
@@ -127,6 +135,7 @@ struct Entry {
     somewhere: bool,
     /// The write copied bytes, so they can be the same as those with another name.
     moving: bool,
+    zeros: bool,
 }
 
 /// All names.
@@ -159,6 +168,7 @@ impl Names {
             line,
             somewhere: false,
             moving: false,
+            zeros: val == ZEROS,
         });
         val
     }
@@ -166,6 +176,25 @@ impl Names {
     /// The name of a new write.
     pub fn write(&mut self, line: u32) -> Val {
         self.add(Kind::Plain, line)
+    }
+
+    /// The name of a new write of zeros. They are the same bytes as all others, but newer.
+    pub fn zeros(&mut self, line: u32) -> Val {
+        let val = self.add(Kind::Plain, line);
+        self.all[val.0 as usize].zeros = true;
+        val
+    }
+
+    pub fn is_zeros(&self, val: Val) -> bool {
+        // The names of the next levels of a write are given later than the first one.
+        self.all
+            .get(val.0 as usize)
+            .is_some_and(|entry| entry.zeros)
+    }
+
+    /// Whether both names mean the same bytes for certain.
+    pub fn is_same(&self, a: Named, b: Named) -> bool {
+        a == b || self.is_zeros(a.0) && self.is_zeros(b.0)
     }
 
     /// The name of a new write to a part that nobody knows.
@@ -232,6 +261,12 @@ impl Names {
             }
             _ => None,
         })
+    }
+
+    /// The base, and the writes that perhaps changed it.
+    pub fn parts(&self, name: Named) -> impl Iterator<Item = Named> + '_ {
+        let writes = self.writes(name.0).map(move |by| (by, name.1));
+        writes.chain([self.base(name)])
     }
 
     /// Whether nobody knows to which part the newest write went.

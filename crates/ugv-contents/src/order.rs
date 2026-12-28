@@ -30,6 +30,8 @@ pub(crate) struct Order {
     pub stuck: usize,
     /// Waits for a submission that is not in the file.
     pub unknown_waits: usize,
+    /// Which units ran after such a submission. Nobody knows what it did.
+    pub strange: Vec<bool>,
 }
 
 /// Adds to `all` what is in `more`.
@@ -116,10 +118,14 @@ impl Order {
             }
         }
         let mut unknown_waits = 0;
+        let mut strange = vec![false; nodes];
         for wait in &recording.waits {
             match groups.get(&(wait.awaited, wait.submission)) {
                 Some(group) => edge(group[group.len() - 1] as usize, wait.unit as usize),
-                None => unknown_waits += 1,
+                None => {
+                    unknown_waits += 1;
+                    strange[wait.unit as usize] = true;
+                }
             }
         }
 
@@ -140,6 +146,7 @@ impl Order {
             }
             for to in &next[node] {
                 let to = *to as usize;
+                strange[to] |= strange[node];
                 join(&mut counts[to * queues..(to + 1) * queues], &all);
                 open[to] -= 1;
                 if open[to] == 0 {
@@ -193,6 +200,7 @@ impl Order {
             stuck: units.len() - sorted.len(),
             sorted,
             unknown_waits,
+            strange,
         }
     }
 

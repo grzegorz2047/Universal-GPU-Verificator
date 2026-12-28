@@ -789,6 +789,35 @@ impl Machine {
         cells.map(later).collect()
     }
 
+    /// Whether work uses cells that belong to its levels. The range of a loose level has others,
+    /// too, but nobody records work that is only about those, or a copy that brings them.
+    pub fn is_meant(&self, work: Work, texture: usize, level: usize, part: Part) -> bool {
+        let of = |texture: usize, level: usize| self.textures[texture].real[level];
+        let (from, to) = self.textures[texture].levels[level];
+        let (a, b) = match part {
+            Part::Cells(a, b) => (a, b),
+            _ => (0, to - from),
+        };
+        let real = of(texture, level);
+        let used = (a.max(real.0), b.min(real.1));
+        let is_empty = used.0 >= used.1;
+        match work {
+            Work::Read { .. } | Work::GpuWrite | Work::GpuSame | Work::GpuZeros => !is_empty,
+            Work::GpuCopy(..) if is_empty => false,
+            Work::GpuCopy(source, from, at, converts)
+            | Work::FillCopy(source, from, at, converts) => {
+                let (first, last) = of(source, from);
+                let used = (at + used.0 - a, at + used.1.max(used.0) - a);
+                if converts {
+                    at < last && first < at + b - a
+                } else {
+                    is_empty || first <= used.0 && used.1 <= last
+                }
+            }
+            _ => true,
+        }
+    }
+
     /// Notes whether a read of these cells of a level gets the right bytes, and if not, why.
     fn note(
         &mut self,
@@ -800,11 +829,7 @@ impl Machine {
         let held = &self.textures[texture].held[level];
         let from = self.textures[texture].levels[level].0;
         let (first, last) = self.textures[texture].real[level];
-        let mut cells = a.max(first)..b.min(last);
-        if cells.is_empty() {
-            // The recording says that this part is used, so some of the level is there.
-            cells = a..b;
-        }
+        let cells = a.max(first)..b.min(last);
         let wrong: Vec<usize> = cells.filter(|at| held[*at] != should[*at]).collect();
         self.truth.insert(key, wrong.is_empty());
         if wrong.is_empty() {
@@ -857,7 +882,16 @@ impl Machine {
             let size = to - from;
             let (a, b) = match op.part {
                 Part::All => (0, size),
-                Part::Some => self.rng.range(size),
+                Part::Some => {
+                    let (a, b) = self.rng.range(size);
+                    let (first, last) = self.textures[op.texture].real[level];
+                    // Work on an unknown part of a level is work on the level.
+                    if b <= first || last <= a {
+                        (first, last)
+                    } else {
+                        (a, b)
+                    }
+                }
                 Part::Cells(a, b) => (a, b),
             };
             // What it should hold, and what it holds, for each cell of the part.
@@ -872,7 +906,10 @@ impl Machine {
                 Work::ReadBack(stage) => {
                     let held = self.textures[op.texture].held[level].clone();
                     if self.copies.contains_key(&stage) {
-                        self.copies.insert(stage, Some((from, held)));
+                        // Only what really belongs to the level comes back.
+                        let (first, last) = self.textures[op.texture].real[level];
+                        let held = held[first..last].to_vec();
+                        self.copies.insert(stage, Some((from + first, held)));
                     }
                     continue;
                 }
@@ -900,6 +937,7 @@ impl Machine {
                     let level = level + i;
                     let source = self.textures[texture].levels[level].0;
                     let held = self.textures[texture].held[level].clone();
+                    let real = self.textures[texture].real[level];
                     let should = match op.work {
                         Work::GpuCopy(..) => self.should(source, &op.snaps[i]),
                         _ => held.clone(),
@@ -923,6 +961,12 @@ impl Machine {
                     for cell in 0..b - a {
                         let skipped = if op.part == Part::Some { a } else { 0 };
                         let source = (at + skipped + cell).min(held.len() - 1);
+                        // A copy that converts reads the level, and nothing else in its range.
+                        let source = if converts {
+                            source.clamp(real.0, real.1 - 1)
+                        } else {
+                            source
+                        };
                         news.push((change(should[source], cell), change(held[source], cell)));
                     }
                 }
@@ -932,7 +976,12 @@ impl Machine {
                 op.work,
                 Work::GpuWrite | Work::GpuSame | Work::GpuZeros | Work::GpuCopy(..)
             );
+            let (first, last) = self.textures[op.texture].real[level];
             for (at, (should, holds)) in (a..b).zip(news) {
+                // The rest of the range belongs to others.
+                if is_gpu && !(first..last).contains(&at) {
+                    continue;
+                }
                 self.textures[op.texture].held[level][at] = holds;
                 self.had.insert((op.texture, level, at, holds));
                 if matches!(op.work, Work::GpuCopy(..)) {

@@ -98,10 +98,10 @@ level is meant. `"part":"some"` means that nobody knows which part. `list` may b
 | Type | Keys | Meaning |
 |---|---|---|
 | `texture` | `id`, `levels`, `name`? | It exists and holds nothing yet. For each level `[start,bytes]` in the application's memory, in any order; ranges may overlap. Array layers count as further levels |
-| | `loose`? | The ranges are larger than the levels, for example because small levels share a block. `true` for all levels, or `[first,last]` |
+| | `loose`? | The ranges are larger than the levels, for example because small levels share a block. `true` for all levels, or `[first,last]`. What the GPU writes to such a level goes to a part of the range that nobody knows, for every other level there. A `part` of it has to contain something of the level |
 | | `older`? | `true`: it existed before the recording, so its content is not known |
 | `released` | `id` | It is gone. The `id` can be used again |
-| `written` | `start`, `bytes` | The application's processor wrote there |
+| `written` | `start`, `bytes` | The application's processor wrote there. 0 bytes are refused, here and in all other records |
 | | `zeros`?, `possible`? | It wrote only zeros. Perhaps nothing changed, or only a part: for example, only the page is known |
 | | `queue`?, `list`? | Not the processor wrote there, but work on the GPU, straight into the memory: [see below](#work-that-writes-into-the-memory-itself) |
 | `hash` | `start`, `bytes`, `hash`, `zeros`? | The bytes that are there now have this hash, and all of them are zero, or not: [see below](#hashes). `hash` is any text. With `zeros`, it may be missing |
@@ -112,12 +112,13 @@ level is meant. `"part":"some"` means that nobody knows which part. `list` may b
 | | `possible`? | `true`: it is only bound, or a view of it exists somewhere. It is never a fault |
 | `read-back`, `written-back` | `texture`, `level`, `queue`, `list`?, `stage`; `stage` | The GPU copies a level into a buffer; the program writes this buffer into the application's memory |
 | `submitted`, `discarded`, `fence-completed` | as in `FORMAT.md`; no `delay_ns` needed | A submission number is used once for each queue. There can be 64 queues |
-| `queue-waits` | `queue`, `for`, `submission` | What is submitted to `queue` from here on runs after this submission of queue `for` |
+| `queue-waits` | `queue`, `for`, `submission` | What is submitted to `queue` from here on runs after this submission of queue `for`. A queue that waits for itself is refused. Leave out a wait for work from before the recording: if the file never shows the submission, all reads that come after it are open |
 | `decided` | `texture`, `levels`, `what`, `why`?, `other`? | A decision of the program, in its own words. It explains a fault and never makes or clears one |
 | `frame` | `frame` | A number for the report |
 
 A copy moves bytes unchanged. If it does not, because the two textures see memory in different ways,
-it says `"converts":true`.
+it says `"converts":true`. A copy between a `loose` level and one that is not brings the bytes of the range as they lie
+there; if that is not so, it converts, too.
 
 `stage` is a name for the data, not for the buffer. It may be used again: a `filled` gets what was `staged`
 last with this number **before its own line**, and a later `staged` does not change it, even if the
@@ -159,27 +160,28 @@ decision are one entry with counts; without a decision, there is one entry for e
 
 ### Hashes
 
-A write that is only `possible` makes a level that was sent before neither right nor old, but open. A
-`hash` settles that, if there was another one for the same range before, with the state that was sent:
+Without any hash, two writes count as different. That is a convention: nobody records a write to say that nothing
+changed. As soon as a hash covers a state, the hashes decide about it, and only **two hashes of one range** prove
+something: one of the state that the level holds, computed when that was in the memory, and one of the state that it
+should hold. The range has to be that of the level or lie inside it.
 
-* **An equal hash** undoes all that was written to the range since then, also writes that were
-  not called possible. The level is right again.
-  Only if work on the GPU wrote there in between, the case is open: the same bytes, written again, are newer.
-* **Another hash** makes it certain that something changed. All levels whose range includes that of the
-  hash, and that hold the earlier state, are old.
-* If a range had the same bytes twice and something else in between, a level that holds what was there
-  in between is open, unless that state has a hash as well.
+* **Equal**: the level is right there, whatever was written in between.
+* **Different**: the level is wrong for certain, if nothing uncertain lies between the hash and what it is used for.
+* **Only one of them**, or none of exactly the same range: open ("no two hashes show whether the bytes differ").
+  `"zeros"` counts like a hash, and all zeros are the same.
 
-A later write that is only possible makes such a level open again, since it can have brought the earlier bytes
-back, until there is a new hash. So a hash at each read settles more than one at each upload.
+So a program that decides by hashes records one for each state that it sends, and one for the state at a read. For
+each upload it computes one anyway. A program that has only a hash at each upload finds an old level only after the
+next hash.
 
-Record the hash right after computing it. A hash of a larger range than the level says nothing if it
-differs. If a copy moved bytes from one range to another, their hashes are compared, too, but only an equal one
-counts. Two ranges with the same hash had the same bytes in each part, too. If a level holds only such a part, and
-the rest has changed since then, it is open and not old.
+The checker does not conclude anything from several hashes together: that A equals B here and B equals C there, that a
+range that was copied has the hash of its source, or that a small range is equal because a larger one is. All that is
+open. A write that is only `possible` after a hash makes the case open again, until there is a new hash.
 
-If two hashes of a range differ, and no write lies in between, a write is missing in the recording. Nobody knows
-then when it happened. The report has a note with both lines, and what was sent before the second hash is open.
+If the **same** state of a range has two hashes that differ, a write is missing in the recording. The report has a
+note with both lines, and all that depends on this state is open, before the second hash and after it. The same goes for
+every place in the recording where a copy between levels went: it can have brought the changed bytes along.
+Contradictions that need more than two hashes to be seen are not noticed.
 
 ### Work that writes into the memory itself
 
@@ -188,6 +190,12 @@ This is a `written` with a `queue` and, if you have any, a `list`. It happens wh
 like all other work on the GPU. An upload for which the **processor** reads the memory sees it only after a
 `fence-completed` that shows it finished. If the work was submitted and there was no fence yet, nobody knows, and
 the case is open. The same goes if the processor writes there before the fence.
+
+### A recording that starts in the middle
+
+A `fence-completed` for a submission that is not in the file is accepted and counted: that work came before. A
+`written-back` of a copy that is not in the file is accepted, too, but nobody knows which range it changed. So
+`write-backs` counts as missing then. Give a texture that existed before `"older":true`.
 
 ## What comes first
 
@@ -233,7 +241,9 @@ fault or a right level into an open case, never the other way round. The reasons
 * the level holds a **newer** state than the one in the line of the read;
 * the content comes from before the recording or from a copy that converts, or the application never
   wrote to the range;
-* two hashes contradict each other, [as above](#hashes).
+* a hash covers one of the two states, but no two hashes show whether they differ, [as above](#hashes);
+* two hashes of the same state contradict each other;
+* the work ran after a submission that the file never shows.
 
 `contains` is required and lists what is recorded **completely**. If a name is missing:
 
@@ -241,13 +251,18 @@ fault or a right level into an open case, never the other way round. The reasons
 |---|---|
 | `textures` | records with an unknown `id`, a level that does not exist, or a size that does not fit are counted and not checked. Otherwise they are an error. A known `id` can belong to a new texture, so all three rules are `SKIPPED` |
 | `writes`, `fills`, `gpu-writes`, `submissions` | all three rules are `SKIPPED`, with this reason. What looks wrong is open |
-| `write-backs` | an upload from a range that the GPU wrote before is open |
-| `waits`, `fences` | with several queues, more orders stay unknown, and so more cases are open |
+| `write-backs` | for a range that a level drew to anywhere in the file, an upload after that is open, and hashes prove nothing there: neither a fault nor a right level. It is assumed that the program writes back only what the application's GPU work wrote. If a list that is submitted again could hold a `read-back`, see below |
+| `waits`, `fences` | with several queues, more orders stay unknown, and so more cases are open. Without `waits`, work of queues that really wait for each other forever counts as work that ran |
 | `reads` | what is recorded is checked; the report says that there were more reads |
 | `reads` or `write-backs`, and a list is submitted twice | it could be a new list with the same number, so all three rules are `SKIPPED`. Use each number once, or write `discarded` before a new list |
 
 If records were `dropped`, or if `end` gives another number of records than there are, everything counts as
 missing. If the last line is cut off or `end` is missing, that is a warning, and all lines before it count.
+
+In a recording with `SKIPPED` rules, "right" means only: as far as the file shows.
+
+If the file ends before the submissions of all queues, work of another queue that is not in the file could still have come
+in between. A recording that is cut off is checked as if there was none.
 
 The exit status is 0 if no rule was broken, 1 if one was, and 2 if the file is refused. Look for `SKIPPED`
 and for the open cases: 0 says nothing about them.
@@ -278,40 +293,40 @@ for a program with a queue of its own for uploads, the second one for a single q
 <!-- mistakes -->
 | Mistake | Wrong reads | Named, with the right reason | With another reason | Open | Called right | Right, but open |
 |---|---|---|---|---|---|---|
-| replaced as soon as another texture overlaps the range, although only unread levels do | 18,484 / 18,509 | 18,475 / 18,500 | 9 / 9 | 0 / 0 | 0 / 0 | 0 / 0 |
-| a finer level was written before the view that needs it, and never sent | 5,797 / 6,412 | 5,797 / 6,412 | 0 / 0 | 0 / 0 | 0 / 0 | 0 / 0 |
+| replaced as soon as another texture overlaps the range, although only unread levels do | 18,484 / 18,509 | 18,363 / 18,396 | 9 / 9 | 112 / 104 | 0 / 0 | 0 / 0 |
+| a finer level was written before the view that needs it, and never sent | 5,797 / 6,412 | 5,651 / 6,273 | 0 / 0 | 146 / 139 | 0 / 0 | 0 / 0 |
 | of two textures in use, the older one wins | 15,938 / 15,938 | 15,938 / 15,938 | 0 / 0 | 0 / 0 | 0 / 0 | 0 / 0 |
 | the newer one wins, although only the older one is read | 14,065 / 14,067 | 14,065 / 14,067 | 0 / 0 | 0 / 0 | 0 / 0 | 0 / 0 |
 | comes back into use, marked as sent | 37,246 / 29,239 | 37,246 / 29,239 | 0 / 0 | 0 / 0 | 0 / 0 | 0 / 0 |
-| an upload taken off the list stays marked as done | 10,997 / 9,995 | 10,997 / 9,995 | 0 / 0 | 0 / 0 | 0 / 0 | 0 / 0 |
-| an upload has the old memory, and the new state is marked | 540 / 787 | 540 / 787 | 0 / 0 | 0 / 0 | 0 / 0 | 0 / 0 |
+| an upload taken off the list stays marked as done | 10,997 / 9,995 | 10,943 / 9,924 | 0 / 0 | 54 / 71 | 0 / 0 | 0 / 0 |
+| an upload has the old memory, and the new state is marked | 540 / 787 | 433 / 641 | 0 / 0 | 107 / 146 | 0 / 0 | 0 / 0 |
 | a copy reads a level that was never sent | 611 / 611 | 609 / 609 | 2 / 2 | 0 / 0 | 0 / 0 | 0 / 0 |
 | an old upload replaces what the GPU wrote | 11,330 / 11,330 | 11,330 / 11,330 | 0 / 0 | 0 / 0 | 0 / 0 | 0 / 0 |
 <!-- end of mistakes -->
 
-A read with "another reason" is a fault, but the report names a rule that does not fit the mistake. In the cases
-that were looked at, an older state had come into the range by a copy on the GPU from another place. The report
-then says "never arrived", although "old" would be right.
+A read with "another reason" is a fault, but the report names a rule that does not fit the mistake. Open are the
+reads where a hash covers one of the two states and not the other one. This program records a hash when bytes were
+written that were there before.
 
 **Mistakes that nobody had thought of.** Somebody who knew only the simulated program, and not the checker,
 made up fifteen more, in 600 runs each with 63,902 certain reads. The checker was finished before. Later it was
-changed because of the random recordings below and of a review, and these numbers of faults stayed the same:
+changed because of the recordings below and of two reviews, which made more cases open:
 
 <!-- more mistakes -->
 | Mistake | Wrong reads | Named, with the right reason | With another reason | Open | Called right | Right, but open |
 |---|---|---|---|---|---|---|
 | the draws do not wait for the queue of the uploads | 30,229 / 0 | 0 / 0 | 0 / 0 | 30,229 / 0 | 0 / 0 | 12,727 / 0 |
-| the uploads do not wait for the draws before them | 11,189 / 0 | 0 / 0 | 0 / 0 | 11,189 / 0 | 0 / 0 | 14,511 / 0 |
+| the uploads do not wait for the draws before them | 11,189 / 0 | 0 / 0 | 0 / 0 | 11,189 / 0 | 0 / 0 | 14,877 / 0 |
 | the upload takes the memory, although the GPU has a newer state | 3,483 / 3,483 | 3,483 / 3,483 | 0 / 0 | 0 / 0 | 0 / 0 | 0 / 0 |
 | the copy for a write-back is made before the draw | 2,569 / 3,078 | 2,569 / 3,078 | 0 / 0 | 0 / 0 | 0 / 0 | 0 / 0 |
-| a staged copy ends too early | 683 / 3,553 | 683 / 3,553 | 0 / 0 | 0 / 0 | 0 / 0 | 0 / 0 |
+| a staged copy ends too early | 683 / 3,553 | 655 / 3,396 | 28 / 157 | 0 / 0 | 0 / 0 | 0 / 0 |
 | a staging buffer is used again too early | 216 / 3,292 | 216 / 3,292 | 0 / 0 | 0 / 0 | 0 / 0 | 0 / 0 |
 | the last level is forgotten | 26,339 / 26,339 | 26,339 / 26,339 | 0 / 0 | 0 / 0 | 0 / 0 | 0 / 0 |
-| a new texture takes over the content of an old one at its address | 2,420 / 2,392 | 2,420 / 2,392 | 0 / 0 | 0 / 0 | 0 / 0 | 0 / 0 |
-| the end of a write is rounded down | 6,150 / 6,297 | 6,150 / 6,297 | 0 / 0 | 0 / 0 | 0 / 0 | 0 / 0 |
-| only the last of several writes is sent | 162 / 165 | 161 / 164 | 1 / 1 | 0 / 0 | 0 / 0 | 0 / 0 |
+| a new texture takes over the content of an old one at its address | 2,420 / 2,392 | 1,994 / 1,992 | 0 / 0 | 426 / 400 | 0 / 0 | 0 / 0 |
+| the end of a write is rounded down | 6,150 / 6,297 | 5,587 / 5,728 | 0 / 0 | 563 / 569 | 0 / 0 | 0 / 0 |
+| only the last of several writes is sent | 162 / 165 | 98 / 102 | 1 / 1 | 63 / 62 | 0 / 0 | 161 / 186 |
 | the GPU reads the memory itself, too late | 7,211 / 4,992 | 4 / 4 | 0 / 0 | 7,207 / 4,988 | 0 / 0 | 1,623 / 2,244 |
-| new data is sent behind the draw | 4,111 / 4,544 | 3,922 / 4,485 | 189 / 59 | 0 / 0 | 0 / 0 | 0 / 0 |
+| new data is sent behind the draw | 4,111 / 4,544 | 3,922 / 4,303 | 189 / 59 | 0 / 182 | 0 / 0 | 0 / 0 |
 | all levels are marked as sent, not only the visible ones | 561 / 624 | 559 / 622 | 2 / 2 | 0 / 0 | 0 / 0 | 0 / 0 |
 | overlapping textures share one mark for changes | 195 / 61 | 195 / 61 | 0 / 0 | 0 / 0 | 0 / 0 | 0 / 0 |
 | small levels are thought to stay when a texture is evicted | 15,790 / 11,330 | 15,790 / 11,330 | 0 / 0 | 0 / 0 | 0 / 0 | 0 / 0 |
@@ -327,42 +342,68 @@ correctly has many open cases with these two reasons, a wait is missing**, in th
 <!-- hashes -->
 | Mistake | Wrong reads | Named, hash at each upload | Named, hash at each read | Called right | Right, but open |
 |---|---|---|---|---|---|
-| replaced as soon as another texture overlaps the range, although only unread levels do | 5,579 / 5,579 | 99.1 % | 99.8 % | 0 / 0 | 78 / 0 |
-| a finer level was written before the view that needs it, and never sent | 1,516 / 1,516 | 94.6 % | 99.9 % | 0 / 0 | 2 / 0 |
-| of two textures in use, the older one wins | 4,869 / 4,869 | 100.0 % | 100.0 % | 0 / 0 | 0 / 0 |
-| the newer one wins, although only the older one is read | 4,401 / 4,401 | 100.0 % | 100.0 % | 0 / 0 | 0 / 0 |
-| comes back into use, marked as sent | 8,696 / 8,696 | 100.0 % | 100.0 % | 0 / 0 | 0 / 0 |
-| an upload taken off the list stays marked as done | 2,229 / 2,229 | 100.0 % | 100.0 % | 0 / 0 | 0 / 0 |
-| an upload has the old memory, and the new state is marked | 589 / 589 | 47.2 % | 99.7 % | 0 / 0 | 218 / 0 |
-| a copy reads a level that was never sent | 169 / 169 | 91.1 % | 95.9 % | 0 / 0 | 0 / 0 |
-| an old upload replaces what the GPU wrote | 2,537 / 2,537 | 95.2 % | 95.2 % | 0 / 0 | 0 / 0 |
+| replaced as soon as another texture overlaps the range, although only unread levels do | 5,579 / 5,579 | 99.1 % | 99.8 % | 0 / 0 | 94 / 16 |
+| a finer level was written before the view that needs it, and never sent | 1,516 / 1,516 | 94.6 % | 99.9 % | 0 / 0 | 9 / 7 |
+| of two textures in use, the older one wins | 4,869 / 4,869 | 100.0 % | 100.0 % | 0 / 0 | 18 / 18 |
+| the newer one wins, although only the older one is read | 4,401 / 4,401 | 100.0 % | 100.0 % | 0 / 0 | 18 / 18 |
+| comes back into use, marked as sent | 8,696 / 8,696 | 100.0 % | 100.0 % | 0 / 0 | 16 / 16 |
+| an upload taken off the list stays marked as done | 2,229 / 2,229 | 100.0 % | 100.0 % | 0 / 0 | 17 / 17 |
+| an upload has the old memory, and the new state is marked | 589 / 589 | 47.2 % | 99.7 % | 0 / 0 | 236 / 20 |
+| a copy reads a level that was never sent | 169 / 169 | 91.1 % | 95.3 % | 0 / 0 | 17 / 17 |
+| an old upload replaces what the GPU wrote | 2,537 / 2,537 | 0.0 % | 0.0 % | 0 / 0 | 6 / 6 |
 <!-- end of hashes -->
 
-The rest is open, because the state that was sent, or the one that was read, has no hash.
+The rest is open, because the state that was sent, or the one that was read, has no hash. The last mistake is never
+named: the old state has a hash, and what the GPU wrote has none, so nothing shows that the bytes differ. A program
+that wants to find it needs a `written-back` and a `hash` after such work.
 
-**Random recordings.** The second test makes recordings without any sense, in which every kind of record meets every
-other one, and compares each answer with the bytes: 200,000 seeds in five mixtures, with 2,192,428 reads. None of
-the wrong ones was called right, and none of the right ones wrong. 45 % are open, because these recordings are made
-to be unclear. The same is done without one kind of record, or without half of it, and with writes that are not in
-the file although it claims to be complete.
+**All possible runs.** For short recordings there is [an exact judge](../crates/ugv-contents/tests/exact/mod.rs). It
+shares no code with the checker, and goes through everything that can have happened: each order that the queues allow,
+each choice for a write that is only possible, for an unknown part and for a `loose` level, and what a kind that is not
+in the file can hide. An answer of the checker is accepted only if it is so in all of these runs. The judge takes one
+thing from this document: that two writes without a hash differ. It looked at all 184,470 recordings of up to five
+steps out of fifteen, of which 1,007 cannot happen at all, and at 5,895 random ones with up to ten steps:
 
-This test is only as good as its mixtures. An earlier version ran 300,000 seeds without a complaint, and a reader
-still found fourteen recordings with a wrong answer, because it never made such mixtures. **So expect that some are
-left**, above all where hashes, partial writes, write-backs and jobs that write into the memory come together. All
-causes that were found are now small files in [a test](../crates/ugv-contents/tests/files.rs). The last repairs were
-made after a failure in about 15,000 seeds, and 40,000 of the 200,000 were new after them.
+```bash
+LONG=1 cargo test --release -p ugv-contents --test small short -- --nocapture
+CASES=0..20000 cargo test --release -p ugv-contents --test small random -- --nocapture
+FILES=some/folder cargo test --release -p ugv-contents --test small files -- --ignored --nocapture
+```
+
+**Random recordings.** Another test makes longer recordings without any sense, in which every kind of record meets
+every other one, and compares each answer with the bytes: 600,000 seeds in five mixtures, with 6,617,442 reads.
+None of the wrong ones was called right, and none of the right ones wrong. Many are open, because these recordings are
+made to be unclear: 45 % in four mixtures, and 72 % in the fifth one, where writes are missing although the file claims
+to be complete. The same is done without one kind of record, or without half of it.
+
+These tests are only as good as their mixtures. Twice, a reader still found recordings with a wrong answer after
+hundreds of thousands of seeds without a complaint. That is why the judge was written, and why the checker now
+concludes so little from hashes. **Expect that some are left**, above all in long recordings where partial writes,
+write-backs, `loose` levels and jobs that write into the memory come together.
 
 **Size.** Three large recordings, on an ordinary computer:
 
 | Recording | File | Time | Memory |
 |---|---|---|---|
 | 20,000 textures, 200,000 uploads, 2,000,000 reads | 140 MB | 2.5 s | 240 MB |
-| 200,000 levels, writes only known by page and all of them possible, a hash for each, work on the GPU | 123 MB | 3.8 s | 600 MB |
-| one level of 16,384 pages, which change one by one in 3,600 frames, and a read in each | 1.6 MB | 10.7 s | 40 MB |
+| 200,000 levels, writes only known by page and all of them possible, a hash for each, work on the GPU | 123 MB | 4 s | 600 MB |
+| one level of 16,384 pages, which change one by one in 3,600 frames, and a read in each | 1.6 MB | 14 s | 40 MB |
 
 The last one is the slowest kind: each read looks at all pages of its level.
 
-**Rules switched off.** 53 parts of the checker were switched off, one at a time. Each time, at least one test failed.
+**Rules switched off.** 60 parts of the checker were switched off, one at a time. The everyday tests noticed 51 of them,
+and 10,000 random recordings two more. **Nobody noticed the other seven**, so no test guards them:
+
+* two levels that nobody filled are not known to be equal;
+* what should be in a `loose` level counts as known only if hashes cover all of it, not a part;
+* after two hashes contradicted each other, the next one can do so again;
+* a state with two such hashes proves nothing;
+* work that follows, after work that waited for something unknown is open, too;
+* a `written-back` can be missing for a level from before the recording;
+* a list number that comes again can be a new list with work by the GPU.
+
+All seven only turn a certain answer into an open one. Some of them were added because of single random recordings, which
+the shorter counts do not contain.
 
 ## What part 2 will add
 
@@ -382,9 +423,9 @@ right. No record of part 1 changes. If `bound` never occurs, nothing changes.
   wrong pixels is not known.
 * A write while another thread reads the same bytes. Record such a write twice, before its first byte and
   after its last one.
-* Two writes of the same bytes count as different, unless a hash shows that they are equal. If a program skips an
-  upload because the bytes have not changed, record a `hash` of the **same range** before and after, or it is blamed.
-  Hashes of ranges that only overlap are not compared.
+* Two writes of the same bytes count as different, unless a hash covers one of them. If a program skips an upload
+  because the bytes have not changed, record a `hash` of the **same range** before and after, or it is blamed. Hashes
+  of ranges that only overlap, or that lie elsewhere, are not compared.
 * Without `write-backs` in the recording, nobody can tell that a write-back brought old content into the memory. A
   level that holds what was there before it can then be called right.
 * If more than eight writes could be the last one, or copies form a chain that is too long to follow, the

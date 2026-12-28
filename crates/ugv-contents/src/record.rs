@@ -3,7 +3,7 @@
 use crate::line::Moment;
 use crate::names::{Names, Val};
 use crate::space::Snap;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 
 /// A kind of record that a recording can contain completely.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -209,18 +209,6 @@ pub(crate) struct Fact {
     pub snap: u32,
 }
 
-/// Between two lines, a range came back to the bytes that it had. What happened to it in between
-/// is not certain, even if it was called so.
-pub(crate) struct Loop {
-    pub from: u64,
-    pub to: u64,
-    pub after: u32,
-    pub until: u32,
-    pub val: Val,
-    /// Any name from before the end can mean the same bytes, not only those from in between.
-    pub all: bool,
-}
-
 pub(crate) struct Decision {
     pub line: u32,
     /// The first and the last level, in the list of all levels.
@@ -272,9 +260,6 @@ pub struct Recording {
     pub(crate) writes: Vec<(u32, u64, u64)>,
     /// What is known about each range that has a hash, in the order of the file.
     pub(crate) facts: BTreeMap<(u64, u64), Vec<Fact>>,
-    /// Names that turned out to be other names, in these ranges.
-    pub(crate) aliases: HashMap<Val, Vec<(u64, u64, Val)>>,
-    pub(crate) loops: Vec<Loop>,
     pub(crate) decisions: Vec<Decision>,
     /// The line and the number of each frame.
     pub(crate) frames: Vec<(u32, u64)>,
@@ -282,6 +267,11 @@ pub struct Recording {
     pub(crate) unknown: u64,
     /// Whether one of these was a write by the GPU.
     pub(crate) unknown_write: bool,
+    /// The line that submits a list again, although it could be a new one, and the kind of record
+    /// that would tell.
+    pub(crate) unknown_list: Option<(u32, Kind)>,
+    /// How many fences belong to submissions that are not in the file.
+    pub(crate) unknown_fences: u64,
 }
 
 impl Recording {
