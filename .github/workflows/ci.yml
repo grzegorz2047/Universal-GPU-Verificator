@@ -58,6 +58,13 @@ jobs:
         # The tests above do the same with fewer seeds on both systems.
         if: runner.os == 'Linux'
         run: cargo test --release -p ugv-frames --test truth --test knowledge --locked -- --ignored --nocapture --test-threads 1
+      - name: How often a wrong level of a texture is found, and never a right one blamed
+        # The tests above do the same with fewer seeds on both systems.
+        if: runner.os == 'Linux'
+        run: |
+          CASES=300..5000 cargo test --release -p ugv-contents --test streaming --locked -- --nocapture --test-threads 1
+          CASES=1000..100000 cargo test --release -p ugv-contents --test soup --locked -- --nocapture
+          cargo test --release -p ugv-contents --test size --locked -- --ignored --nocapture
       - name: Calibrate the harness with the reference implementation
         run: ./target/release/ugv calibrate --json calibrate.json --live-recording live-reference.ugv
       - name: Check the two attached examples
@@ -116,6 +123,14 @@ jobs:
           ./target/release/ugv frames compare good-frames.jsonl bad-frames.jsonl --json frames.json | tee frames.txt
           grep -A1 "^IT BEGINS HERE" frames.txt | grep 'pass 13 "light"'
           ./target/release/ugv frames check bad-frames.jsonl | tee -a frames.txt
+      - name: Find the texture level that holds old data
+        run: |
+          # The second example of the document.
+          awk '/^```/ { n++; next } n == 5' docs/CONTENTS.md > contents.jsonl
+          if ./target/release/ugv contents check contents.jsonl --json contents.json > contents.txt; then
+            echo "the old level was not found"; exit 1
+          fi
+          grep 'texture 1 "wall", level 1: old since line 14' contents.txt
       - uses: actions/upload-artifact@v4
         with:
           name: reports-${{ matrix.os }}
@@ -131,6 +146,8 @@ jobs:
             forecast.html
             frames.json
             frames.txt
+            contents.json
+            contents.txt
             good-frames.jsonl
             bad-frames.jsonl
       - uses: actions/upload-artifact@v4
@@ -156,7 +173,7 @@ jobs:
       - uses: actions/download-artifact@v4
       - name: Compare the results byte by byte
         run: |
-          for report in calibrate compare runs forecast frames; do
+          for report in calibrate compare runs forecast frames contents; do
             for os in ubuntu-latest windows-latest; do
               jq .result "reports-$os/$report.json" > "$report-$os.json"
             done
@@ -167,6 +184,6 @@ jobs:
           diff -r c-results-ubuntu-latest c-results-windows-latest
           sha256sum c-results-*/*
           # What a reader sees has to be the same, too.
-          for file in runs.txt runs.html forecast.txt forecast.html frames.txt good-frames.jsonl bad-frames.jsonl; do
+          for file in runs.txt runs.html forecast.txt forecast.html frames.txt contents.txt good-frames.jsonl bad-frames.jsonl; do
             cmp "reports-ubuntu-latest/$file" "reports-windows-latest/$file"
           done

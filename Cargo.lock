@@ -282,12 +282,21 @@ dependencies = [
  "clap",
  "serde",
  "serde_json",
+ "ugv-contents",
  "ugv-core",
  "ugv-frames",
  "ugv-judge",
  "ugv-reference",
  "ugv-runs",
  "ugv-trace",
+]
+
+[[package]]
+name = "ugv-contents"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
